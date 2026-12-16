@@ -335,6 +335,127 @@ output: \${lp.output}
   }
 });
 
+describe("a value load knows only as null may be of any kind once it isn't null", () => {
+  const CODE = "{kind: code, code: return 1}";
+  const whenOf = (text: string) => `
+    kind: case
+    cases: [{when: ${JSON.stringify(text)}, then: yes}]
+    else: no`;
+  /** Flows that give `x` only as null, each with a condition over it, where `x` is read as `reads`. */
+  const NULLS: Readonly<Record<string, readonly [reads: string, flow: (text: string) => string]>> = {
+    "an assert on a call's input": [
+      "v",
+      (text) => `defs:
+  f: {input: {v: !Optional(str) }, nodes: {p: ${CODE}}, output: "\${p.output}"}
+nodes:
+  c: {kind: call, call: f, input: {v: null}${asserts(text)}}
+output: \${c.output}
+`,
+    ],
+    "an assert on a node's input": [
+      "v",
+      (text) => `nodes:\n  c: {kind: code, input: {v: null}, code: return 1${asserts(text)}}\noutput: \${c.output}\n`,
+    ],
+    "a `when:` in an inline body": [
+      "input.v",
+      (text) => `nodes:
+  c:
+    kind: call
+    input: {v: null}
+    nodes:
+      route: ${whenOf(text).replaceAll("\n", "\n    ")}
+      "yes": ${CODE}
+      "no": ${CODE}
+    output: \${yes.output | no.output}
+output: \${c.output}
+`,
+    ],
+    "a `while:` on a seed the body passes on": [
+      "v",
+      (text) => `nodes:
+  c:
+    kind: loop
+    while: ${JSON.stringify(`(${text}) and n < 2`)}
+    max: 5
+    input: {v: null, n: !int 0}
+    nodes:
+      p: {kind: code, input: {n: "\${input.n}"}, output: !int , code: return inputs.n + 1}
+    output: {v: "\${input.v}", n: "\${p.output}"}
+output: \${c.output}
+`,
+    ],
+    "a `when:` where the routing proves it null": [
+      "input.w.v",
+      (text) => `typedefs:
+  A: {kind: Literal(a), v: None}
+  B: {kind: Literal(b), v: str}
+  W: Union(A, B)
+input: {w: !W {kind: a, v: null}}
+nodes:
+  pick: {kind: case, on: "\${input.w.kind}", cases: [{when: a, then: route}], else: other}
+  route: ${whenOf(text)}
+  "yes": ${CODE}
+  "no": ${CODE}
+  other: ${CODE}
+output: \${yes.output | no.output | other.output}
+`,
+    ],
+    "a `when:` on an input typed None": [
+      "input.v",
+      (text) => `input: {v: !None null}
+nodes:
+  route: ${whenOf(text)}
+  "yes": ${CODE}
+  "no": ${CODE}
+output: \${yes.output | no.output}
+`,
+    ],
+    "a flow assert on an input typed None": [
+      "v",
+      (text) => `input: {v: !None null}\nasserts: [${JSON.stringify(text)}]\nnodes:\n  c: ${CODE}\noutput: \${c.output}\n`,
+    ],
+    "an assert on a list of nulls": [
+      "v[0]",
+      (text) => `nodes:\n  c: {kind: code, input: {v: [null]}, code: return 1${asserts(text)}}\noutput: \${c.output}\n`,
+    ],
+  };
+  const reads = ["startswith(@, 'x')", "len(@) > 0", "abs(@) == 1", "@[0] == 1", "@['k'] == 1", "@[1:] == 'a'", "1 in @"];
+
+  for (const [name, [path, flow]] of Object.entries(NULLS)) {
+    const text = (condition: string) => `id: p\nname: p\n${flow(condition.replaceAll("@", path))}`;
+    // Only a named value takes a key.
+    const taken = path.endsWith("]") ? reads.filter((read) => !read.includes("'k'")) : reads;
+    test.each(taken.flatMap((read) => [`@ == null or ${read}`, `not (@ != null and ${read})`]))(
+      `${name}: %s`,
+      async (condition) => {
+        const result = await runFlow(await loadFlow(text(condition)), {}, { env });
+        expect(result.failure).toBeNull();
+      },
+    );
+
+    test(`${name}: a literal null is still refused`, async () => {
+      expect((await loadError(text("len(null) == 0"))).message).toContain("len() ");
+    });
+  }
+
+  test("a variable over a list of nulls", async () => {
+    const [, flow] = NULLS["an assert on a node's input"]!;
+    const text = flow("all([y == null or (len(y) > 0 and y['k'] == 1) for y in v])").replace("v: null", "v: [null]");
+    expect((await runFlow(await loadFlow(`id: p\nname: p\n${text}`), {}, { env })).failure).toBeNull();
+  });
+
+  test.each(["len(@) > 0", "@ == null or len(@) > 0", "@ == null or @[0] == 1"])(
+    "an Optional(int) that is null is still no text or list: %s",
+    async (condition) => {
+      for (const site of ["a `when:` on an input typed None", "a flow assert on an input typed None"]) {
+        const [path, flow] = NULLS[site]!;
+        const text = flow(condition.replaceAll("@", path)).replace("!None", "!Optional(int)");
+        expect((await loadError(`id: p\nname: p\n${text}`)).message).toEndWith(", got Optional(int)");
+      }
+    },
+  );
+});
+
 describe("a value the routing narrows", () => {
   /** A flow that runs node `c` (flow-style YAML) when `isinstance(input.<name>, <type>)`. */
   const routed = (name: string, type: string, c: string) => `${HEAD}nodes:

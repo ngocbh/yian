@@ -165,6 +165,8 @@ export function builtinFieldErrors(
  * @param typeFn Resolves a constructor name to its type; `null` leaves them unknown.
  * @param declared Resolves a reference path to its declared, un-narrowed type, which alone decides
  *   what is a dict.
+ * @param anyNull Whether a value load knows only as null is of unknown kind, as in a condition: a
+ *   check such as `x == null or len(x) > 0` guards it.
  * @returns One message per argument, in source order.
  */
 export function builtinArgumentErrors(
@@ -172,9 +174,10 @@ export function builtinArgumentErrors(
   refType: RefType,
   typeFn: TypeFn | null,
   declared: RefType,
+  anyNull = false,
 ): string[] {
   const errors: string[] = [];
-  const typing = siteTyping(refType, declared, typeFn);
+  const typing = siteTyping(refType, declared, typeFn, anyNull);
   visitScoped(tree, typing, (node, scope) => {
     const callSuffix = node.data === "refcall" ? callSuffixOf(node) : undefined;
     const name = String(node.children[0]);
@@ -214,6 +217,7 @@ export function builtinArgumentErrors(
  * @param typeFn Resolves a constructor name to its type; `null` leaves them unknown.
  * @param declared Resolves a reference path to its declared, un-narrowed type, which alone decides
  *   what is a dict.
+ * @param anyNull As `builtinArgumentErrors`'.
  * @returns One message per problem, in source order.
  */
 export function subscriptErrors(
@@ -221,9 +225,10 @@ export function subscriptErrors(
   refType: RefType,
   typeFn: TypeFn | null,
   declared: RefType,
+  anyNull = false,
 ): string[] {
   const errors: string[] = [];
-  const typing = siteTyping(refType, declared, typeFn);
+  const typing = siteTyping(refType, declared, typeFn, anyNull);
   visitScoped(tree, typing, (node, scope) => {
     const kindsOf = (part: ExprNode) => {
       if (part instanceof Tree && part.data === "omitted") return null;
@@ -297,15 +302,27 @@ interface Typing {
   dictOf(node: ExprNode, scope: Scope): Type | null;
   /**
    * Whether `node` is a dict-typed operand whose value is of unknown kind: a union's field that
-   * another member leaves untyped. Run time reads it as a dict when it is a record.
+   * another member leaves untyped. Run time reads it as a dict when it is a record. With `anyNull`,
+   * so is one load knows only as null.
    */
   mayBeDict(node: ExprNode, scope: Scope): boolean;
 }
 
-/** The `Typing` of a site whose references `refType` types as narrowed and `declared` as declared. */
-function siteTyping(refType: RefType, declared: RefType, typeFn: TypeFn | null): Typing {
+/**
+ * The `Typing` of a site whose references `refType` types as narrowed and `declared` as declared.
+ * With `anyNull`, a value whose only type is null has an unknown one, but for a literal `null`.
+ */
+function siteTyping(refType: RefType, declared: RefType, typeFn: TypeFn | null, anyNull: boolean): Typing {
   const fn = typeFn ?? (() => null);
-  const typeOf = (node: ExprNode, scope: Scope) => argumentType(node, refType, fn, scope.vars);
+  const onlyNull = (typ: Type | null) => anyNull && typ?.kind === ValueKind.NONE;
+  const known: RefType = (path) => {
+    const typ = refType(path);
+    return onlyNull(typ) ? null : typ;
+  };
+  const typeOf = (node: ExprNode, scope: Scope) => {
+    const typ = argumentType(node, known, fn, scope.vars);
+    return node instanceof Tree && onlyNull(typ) ? null : typ;
+  };
   const declaredOf = (node: ExprNode, scope: Scope) => inferExprType(node, declared, fn, scope.declared);
   /** The declared dict type of a dict-typed operand, and the kinds its value may have; `null` when unknown. */
   const operand = (node: ExprNode, scope: Scope) => {
@@ -321,7 +338,9 @@ function siteTyping(refType: RefType, declared: RefType, typeFn: TypeFn | null):
       const found = operand(node, scope);
       return found?.kinds && !found.kinds.has("list") && !found.kinds.has("str") ? found.typ : null;
     },
-    mayBeDict: (node, scope) => operand(node, scope)?.kinds === null,
+    mayBeDict: (node, scope) =>
+      operand(node, scope)?.kinds === null ||
+      (isNamedOperand(node) && onlyNull(argumentType(node, refType, fn, scope.vars))),
   };
 }
 

@@ -5,7 +5,8 @@
  *
  * A reference has the type run time reads it with (`compile/declared_types`), or a narrower one the
  * CASE routing its node proves. So a part is refused only when run time would refuse every value it
- * may have, and a value is a dict here exactly when it is one at run time.
+ * may have, and a value is a dict here exactly when it is one at run time. A value load knows only
+ * as null, such as an option that is switched off, may be of any kind: a null check guards its reads.
  *
  * It runs on the compiled flow, whose contracts, wiring and type tables are final: run time keeps
  * the types it derives from them.
@@ -76,8 +77,8 @@ export function checkConditions(
   for (const condition of conditions) {
     const { tree, where, range } = condition;
     const [first, ...others] = evaluations(flow, condition, narrowing, localContracts).map(({ refType, declared }) => [
-      ...builtinArgumentErrors(tree, refType, typeFn, declared),
-      ...subscriptErrors(tree, refType, typeFn, declared),
+      ...builtinArgumentErrors(tree, refType, typeFn, declared, true),
+      ...subscriptErrors(tree, refType, typeFn, declared, true),
     ]);
     const problem = first!.find((each) => others.every((problems) => problems.includes(each)));
     if (problem !== undefined) throw diagnostics.error(`${where}: ${problem}`, { range });

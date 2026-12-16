@@ -15,6 +15,7 @@ import { outputContractOrigin, Parameter } from "../../src/nodes/contracts.ts";
 import { runFlow } from "../../src/run.ts";
 import {
   buildValueAs,
+  canonicalTypeLabel,
   codePointCount,
   cutText,
   FileRef,
@@ -305,6 +306,29 @@ test("a union of large records shows a bounded no-member message", () => {
   expect(message.startsWith("value matches no member of ")).toBe(true);
   expect(message).toContain(" more characters)");
   expect(message.length).toBeLessThanOrEqual(2 * MESSAGE_BOUND);
+});
+
+test.each([-1, 0, 1])("a no-member message cuts a label as `cutText` does, at a member's length + %d", (more) => {
+  // The labels hold surrogate pairs, and the members' stand in the union's.
+  const record = (name: string) => {
+    const fields = Array.from({ length: 12 }, (_, i): [string, Type] => [`${name}${i}`, Type.scalar(ValueKind.STRING)]);
+    const nested = new Type({ kind: ValueKind.OBJECT, fields: new Map(fields), required: new Set() });
+    return new Type({ kind: ValueKind.OBJECT, fields: new Map([[name, nested]]), required: new Set([name]) });
+  };
+  const members = [record("😀😀"), record("🚀")];
+  const typ = new Type({ kind: ValueKind.OBJECT, members });
+  const cap = codePointCount(canonicalTypeLabel(members[1]!)) + more;
+  reload((name) => (name === "YIAN_MAX_SHOWN_VALUE_CHARS" ? String(cap) : undefined));
+  const shown = (type: Type) => cutText(canonicalTypeLabel(type), cap);
+  let error: unknown;
+  try {
+    buildValueAs(typ, {});
+  } catch (caught) {
+    error = caught;
+  }
+  const reasons = ["😀😀", "🚀"].map((name, i) => `${shown(members[i]!)}: record missing required fields: ["${name}"]`);
+  expect((error as Error).message).toBe(`value matches no member of ${shown(typ)}: ${reasons.join("; ")}`);
+  expect([typ, ...members].map((type) => shown(type).endsWith("more characters)"))).toEqual([true, true, more < 0]);
 });
 
 test("unknown inputs list within the cap", () => {

@@ -34,6 +34,7 @@ import {
   Type,
   TypeCheckError,
   typeEquals,
+  TypePairs,
   ValueKind,
   writeAsText,
 } from "../typesys/values.ts";
@@ -217,9 +218,17 @@ const STRING_STORED: ReadonlySet<ValueKind> = new Set([ValueKind.DATE, ValueKind
  * @returns `"fits"`, `"narrower"`, or `"disjoint"`.
  */
 export function typeRelation(inferred: Type, declared: Type): TypeRelation {
+  return relate(inferred, declared, new TypePairs());
+}
+
+/** What `relateNonNull` found for each pair of types so far, for the pair's other places in the two types. */
+type Relations = TypePairs<TypeRelation>;
+
+/** `typeRelation`, with what is `known` so far. */
+function relate(inferred: Type, declared: Type, known: Relations): TypeRelation {
   if (inferred.kind === ValueKind.NONE) return acceptsNone(declared) ? "fits" : "disjoint";
   if (declared.kind === ValueKind.NONE) return "disjoint";
-  const relation = relateNonNull(inferred, declared);
+  const relation = relateNonNull(inferred, declared, known);
   if (relation === "fits" && inferred.nullable && !declared.nullable) return "narrower";
   return relation;
 }
@@ -269,10 +278,15 @@ function sameMemory(a: Type, b: Type): boolean {
 }
 
 /** Classify the non-null values of `inferred` against `declared`. */
-function relateNonNull(inferred: Type, declared: Type): TypeRelation {
+function relateNonNull(inferred: Type, declared: Type, known: Relations): TypeRelation {
+  return known.get(inferred, declared) ?? known.set(inferred, declared, computeNonNull(inferred, declared, known));
+}
+
+/** `relateNonNull` without the look at `known` for the two types themselves. */
+function computeNonNull(inferred: Type, declared: Type, known: Relations): TypeRelation {
   if (inferred.kind === ValueKind.INBOX || declared.kind === ValueKind.INBOX) {
     if (inferred.kind !== declared.kind) return "disjoint";
-    return typeRelation(inferred.element!, declared.element!);
+    return relate(inferred.element!, declared.element!, known);
   }
   if (inferred.kind === ValueKind.MEMORY || declared.kind === ValueKind.MEMORY) {
     return sameMemory(inferred, declared) ? "fits" : "disjoint";
@@ -283,16 +297,16 @@ function relateNonNull(inferred: Type, declared: Type): TypeRelation {
   }
   if (inferred.kind === ValueKind.ANY) return requiresFile(declared) ? "disjoint" : "narrower";
   if (inferred.members !== undefined || declared.members !== undefined) {
-    return relateUnion(inferred, declared);
+    return relateUnion(inferred, declared, known);
   }
   const inferredIsList = isListKind(inferred.kind);
   const declaredIsList = isListKind(declared.kind);
   if (inferredIsList || declaredIsList) {
     if (!(inferredIsList && declaredIsList)) return "disjoint";
     // The empty list is shared by every pair of list types; it is not overlap.
-    return typeRelation(listElement(inferred), listElement(declared));
+    return relate(listElement(inferred), listElement(declared), known);
   }
-  if (isDictType(inferred) || isDictType(declared)) return relateDict(inferred, declared);
+  if (isDictType(inferred) || isDictType(declared)) return relateDict(inferred, declared, known);
 
   const relation = relateKinds(inferred.kind, declared.kind);
   if (relation === "disjoint") return relation;
@@ -300,7 +314,7 @@ function relateNonNull(inferred: Type, declared: Type): TypeRelation {
     relation,
     relateBounds(inferred, declared),
     relateTags(inferred, declared),
-    relateFields(inferred, declared),
+    relateFields(inferred, declared, known),
   );
 }
 
@@ -312,12 +326,12 @@ function relateNonNull(inferred: Type, declared: Type): TypeRelation {
  * when it fits any member. The results then combine as alternatives: fits when every member
  * fits, disjoint when every member is disjoint, and narrower otherwise.
  */
-function relateUnion(inferred: Type, declared: Type): TypeRelation {
+function relateUnion(inferred: Type, declared: Type, known: Relations): TypeRelation {
   const inferredMembers = inferred.members ?? [inferred];
   const declaredMembers = declared.members ?? [declared];
   const relations = new Set(
     inferredMembers.map((member) =>
-      strongest(...declaredMembers.map((option) => relateNonNull(member, option))),
+      strongest(...declaredMembers.map((option) => relateNonNull(member, option, known))),
     ),
   );
   if (relations.size === 1) return [...relations][0]!;
@@ -335,18 +349,18 @@ function relateUnion(inferred: Type, declared: Type): TypeRelation {
  * dict shares with another dict, or with a record that has fields but requires none, is not
  * overlap, as the empty list isn't; it is a field-less record's only value, so that one counts.
  */
-function relateDict(inferred: Type, declared: Type): TypeRelation {
+function relateDict(inferred: Type, declared: Type, known: Relations): TypeRelation {
   if (inferred.kind !== ValueKind.OBJECT || declared.kind !== ValueKind.OBJECT) return "disjoint";
   if (isPlainObject(declared)) return "fits";
   if (isPlainObject(inferred)) return "narrower";
   // Each key both sides may hold: whether either side requires it, and how its values relate.
   let keys: [required: boolean, relation: TypeRelation][];
   if (isDictType(inferred) && isDictType(declared)) {
-    keys = [[false, typeRelation(inferred.element, declared.element)]];
+    keys = [[false, relate(inferred.element, declared.element, known)]];
   } else {
     const [record, value] = isDictType(declared) ? [inferred, declared.element] : [declared, inferred.element!];
     keys = [...record.fields!].map(([name, field]) => {
-      const relation = record === inferred ? typeRelation(field, value) : typeRelation(value, field);
+      const relation = record === inferred ? relate(field, value, known) : relate(value, field, known);
       const bothNone = relation === "disjoint" && acceptsNone(field) && acceptsNone(value);
       return [record.required?.has(name) === true, bothNone ? "narrower" : relation];
     });
@@ -422,7 +436,7 @@ function tagsMeetKind(tags: ReadonlySet<string>, kind: ValueKind): TypeRelation 
 }
 
 /** Compare record fields, treating both records as closed. */
-function relateFields(inferred: Type, declared: Type): TypeRelation {
+function relateFields(inferred: Type, declared: Type, known: Relations): TypeRelation {
   const declaredFields = declared.fields;
   if (declaredFields === undefined) return "fits";
   const inferredFields = inferred.fields;
@@ -437,7 +451,7 @@ function relateFields(inferred: Type, declared: Type): TypeRelation {
   for (const [name, inferredField] of inferredFields) {
     const declaredField = declaredFields.get(name);
     if (declaredField === undefined) continue;
-    let fieldRelation = typeRelation(inferredField, declaredField);
+    let fieldRelation = relate(inferredField, declaredField, known);
     if (fieldRelation === "disjoint") {
       // Two records still share values when both may omit the field or both may hold `None`
       // there.

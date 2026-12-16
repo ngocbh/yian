@@ -249,3 +249,20 @@ test.each<[string, string, TypeRelation]>([
   const ty = (text: string): Type => HAND_BUILT[text] ?? t(text);
   expect(typeRelation(ty(inferred), ty(declared))).toBe(expected);
 });
+
+test.each([
+  ["fits", "int", "float"],
+  ["narrower", "float", "int"],
+  ["disjoint", "int", "str"],
+] as const)("30 levels of unions that share the level below are related once for each pair: %s", (expected, inner, outer) => {
+  // Each level's two members hold the level below, so a walk of every path would visit the innermost pair 4^30 times.
+  const nested = (leaf: string): Type => {
+    const defs: Record<string, unknown> = { U30: { f: leaf } };
+    for (let i = 29; i >= 0; i--) {
+      Object.assign(defs, { [`P${i}`]: { x: `U${i + 1}`, z: "int" }, [`Q${i}`]: { x: `U${i + 1}`, z: "str" } });
+      defs[`U${i}`] = `Union(P${i}, Q${i})`;
+    }
+    return typeFor("U0", readTypedefs(defs));
+  };
+  expect(typeRelation(nested(inner), nested(outer))).toBe(expected);
+});

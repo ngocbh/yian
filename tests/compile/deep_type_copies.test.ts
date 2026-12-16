@@ -3,8 +3,8 @@
  *
  * Copying a compiled flow gives fresh nodes that share their types. A 100-level `output:` record
  * on a CODE node runs, runs learnably, and resumes under 10 nested `defs:` calls, and runs under
- * 50; a union nested at every level runs; and a deeper record allowed by a raised type limit fails
- * its output contract instead of overflowing.
+ * 50; a union nested at every level runs, also when both its members hold the level below; and a
+ * deeper record allowed by a raised type limit fails its output contract instead of overflowing.
  */
 
 import { afterAll, expect, test } from "bun:test";
@@ -175,6 +175,49 @@ test(
     const loaded = await loadConformanceFlow(text, { env });
 
     expectSucceeded(await runFlow(loaded, { n: 99n }, { env, numWorkers: 0 }), expected);
+  },
+  TIMEOUT,
+);
+
+test.each([
+  ["tagged", ["{k: Literal(a), x: NEXT}", "{k: Literal(b), x: NEXT}"], { k: "b" }],
+  ["untagged", ["{p: int, x: NEXT}", "{q: int, x: NEXT}"], { q: 1n }],
+  ["told apart only after the level below", ["{x: NEXT, z: int}", "{x: NEXT, z: str}"], { z: "s" }],
+] as const)(
+  "30 levels of unions whose two members hold the level below load and run: %s",
+  async (_, members, second) => {
+    // In well under a second; a walk of every path would visit the innermost type 2^30 times.
+    const typedefs = ["  U30: {f: object}"];
+    let value: Record<string, unknown> = { f: { n: 1n } };
+    for (let i = 29; i >= 0; i--) {
+      const [p, q] = members.map((member) => member.replace("NEXT", `U${i + 1}`));
+      typedefs.push(`  P${i}: ${p}`, `  Q${i}: ${q}`, `  U${i}: Union(P${i};Q${i})`);
+      value = { x: value, ...second };
+    }
+    const text =
+      [
+        "id: nested",
+        "name: nested",
+        "typedefs:",
+        ...typedefs,
+        "input:",
+        "  u: !U0",
+        "defs:",
+        "  d:",
+        "    input:",
+        "      p: !U0",
+        "    nodes:",
+        "      a: !U0 ${input.p}",
+        "    output: !U0 ${a.output}",
+        "nodes:",
+        "  r: {kind: case, cases: [{when: 'isinstance(input.u, P0)', then: p}], else: q}",
+        "  p: !P0 ${input.u}",
+        "  q: {kind: call, call: d, input: {p: '${input.u}'}}",
+        "output: !U0 ${q.output}",
+      ].join("\n") + "\n";
+    const loaded = await loadConformanceFlow(text, { env });
+
+    expectSucceeded(await runFlow(loaded, { u: value }, { env, log: join(dir, `${Object.keys(second)[0]}.jsonl`), numWorkers: 0 }), value);
   },
   TIMEOUT,
 );

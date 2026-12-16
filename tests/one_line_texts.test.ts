@@ -477,7 +477,7 @@ const BARE_NAMES: Record<string, [count: number, why: string]> = {
   "tools/module_thread.ts": [2, "a host's errors"],
   "tools/module_worker.ts": [3, "a flow's own module's errors; a validator's goes through `validatorFailure`"],
   "tools/registry.ts": [14, "a granted tool's name, a check's own error, and a validator's message on one line"],
-  "typesys/values.ts": [4, "a check's own error, a bound, and the keys that order a type's fields"],
+  "typesys/values.ts": [3, "a check's own error, and a bound"],
 };
 
 /** How many matches of `pattern` the code of each module `read` selects has, by file. */

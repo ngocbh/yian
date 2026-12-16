@@ -13,7 +13,8 @@
  * (`{"type": "int", "value": "1"}`, a float as its IEEE-754 big-endian hex), and only counts are
  * raw JSON ints. The fingerprint is SHA-256 over that text. A digest writes each `Type`'s manifest
  * once and reuses its text, since a type never changes once built: a run's growths repeat the
- * same types in every fragment.
+ * same types in every fragment. A type whose text is longer than `MAX_TYPE_TEXT` adds only that
+ * text's SHA-256.
  *
  * Knows about: diagnostics, expr (`Verbatim`), nodes, tools (grants), typesys and compile/model.
  */
@@ -259,6 +260,13 @@ class ManifestContext {
 
 /** Each type's manifest as a digest wrote it, kept for the next digest that reads the type. */
 const typeTexts = new WeakMap<Type, CanonicalText>();
+
+/**
+ * The longest text, in UTF-16 code units, that a type adds to a digest; a longer one stands as its
+ * own SHA-256. A type that holds a shared type twice at each level has a text that doubles at each
+ * level. Part of every fingerprint, so changing it changes that of a flow with such a type.
+ */
+const MAX_TYPE_TEXT = 2 ** 20;
 
 /** Name `value`'s type for a message, `null` for `null`. */
 function typeName(value: unknown): string {
@@ -537,7 +545,8 @@ function canonicalValue(value: unknown, ctx: ManifestContext, path: string): Jso
  * canonical order so authored order is not identity. A memory type projects as its name, its item
  * record and its nullability only, never the instance bound to it, so a host memory type gives
  * the same manifest however its name was registered. For a digest it is the type's written text,
- * a `CanonicalText`, kept in `typeTexts` the first time a digest writes the type.
+ * a `CanonicalText`, kept in `typeTexts` the first time a digest writes the type; past
+ * `MAX_TYPE_TEXT`, the text's SHA-256.
  *
  * @throws RangeError for a cyclic type or a field policy mismatch.
  * @throws TypeError or RangeError as `validateShape` does, for a bounded or union type.
@@ -556,6 +565,7 @@ function typeManifest(value: Type | null | undefined, ctx: ManifestContext, path
     // Not kept: the digest's own write refuses it, after the rest of the manifest, as before.
     return manifest;
   }
+  if (text.length > MAX_TYPE_TEXT) text = canonicalJson({ sha256: sha256(text) });
   const out = new CanonicalText(text);
   typeTexts.set(value, out);
   return out as unknown as JsonValue;
@@ -1024,7 +1034,12 @@ function flowManifestOf(flow: unknown, ctx: ManifestContext, path: string, topol
 
 /** Return lowercase SHA-256 over a manifest's RFC 8785 text. */
 function digest(value: JsonValue): string {
-  return createHash("sha256").update(canonicalJson(value), "utf8").digest("hex");
+  return sha256(canonicalJson(value));
+}
+
+/** Return lowercase SHA-256 over `text`'s UTF-8 bytes. */
+function sha256(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
 /**

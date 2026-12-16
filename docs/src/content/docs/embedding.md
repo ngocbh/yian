@@ -12,7 +12,7 @@ runs on disk, move messages and answers into them, and watch what they do. Insta
 | Import | What it's for |
 |---|---|
 | `@ngocbh/yian` | Load and run flows: `loadFlow`, `runFlow`, `advance`; `inputSchema`, `checkInputs`, `signInputs` and its error `SigningRefused`, and `memoryUses` (see [Check inputs before a run](#check-inputs-before-a-run)); the host calls `send`, `withdraw`, `close`, `complete`, `release`, `interrupt`, `cancel`, `pendingCalls` and their errors `DeliveryRefused` and `RunBusyError`; `RebindRefused` (see [Rebind a connection](#rebind-a-connection)); `nodeView`, which reads one node of a run log (see [Inspect runs](#inspect-runs)); the types of the [`beforeToolCall`](#gate-tool-calls) hook (`BeforeToolCall`, `GatedCall`, `GateContext`, `GateDecision`, `ToolSource`, `FlowCallScope`); host tools (`tool`, `ToolContext`, `pending`, the tool errors) and `toolGroups` (see [Tool sets](#tool-sets)); memories (`FileMemory`, `VectorDBMemory`, `MemoryBase`, `MemoryBusyError`, `ChangeIdReusedError`); `LoadError`, `Failure`, `Diagnostic`, and `FLOW_TEMPLATE`, the code of a load refused because the flow is a [flow template](/flows/#flow-templates) (`compose.flow_template`); `inspectTemplate`, which lists a flow template's holes (see [Inspect a flow template](#inspect-a-flow-template)); `authoredText` and `escapeAuthorTags` (see [Label speakers for an outside agent](#label-speakers-for-an-outside-agent)) |
-| `@ngocbh/yian/run` | Everything about runs: `runFlow`, `advance`, `inputSchema`, `checkInputs`, `signInputs` and `SigningRefused`, `memoryUses`, the host calls and their errors, `RebindRefused`, `holdNotes` and its `NoteHold`, `cancelBackground` and its `CancelBackgroundOptions`, `disposeBackground`, `backgroundCalls`, `owedNotes`, `endedByInterrupt` (see [Tell whether an interrupt ended a turn](#tell-whether-an-interrupt-ended-a-turn)), plus `RunResult`, `runLogPath`, `writeRunMedia`, `copyRunMedia`, `readRunMedia`, `inspectRun`, `loadRecordedFlow`, the types `RunFlowOptions`, `AdvanceOptions`, `BackgroundRunOptions`, `ReleaseOptions`, `MemoryDrift`, `EventHook`, `StreamHook` and the `beforeToolCall` types; for hosts that show runs, `LiveChannel`, `iterRunRecords`, `iterRunRecordsBackwards`, `runRecordAt`, `foldRunLog`, `agentCalls`, `agentCall`, `actionText`, `nodeView`, `updateRunIndex` and `readRunIndex`; `takeInboxes`, which reads a wait's `inbox` (one name, or the list a take of several reads) as a list; for runs that start flows of their own, `ChildFlows` and `childFlows`, and the checks they make of labels, `labelRefusal`, `labelsAlike` and `labelClashes` (see [Child flows](#child-flows)) |
+| `@ngocbh/yian/run` | Everything about runs: `runFlow`, `advance`, `inputSchema`, `checkInputs`, `signInputs` and `SigningRefused`, `memoryUses`, the host calls and their errors, `RebindRefused`, `holdNotes` and its `NoteHold`, `cancelBackground` and its `CancelBackgroundOptions`, `disposeBackground`, `backgroundCalls`, `owedNotes`, `endedByInterrupt` (see [Tell whether an interrupt ended a turn](#tell-whether-an-interrupt-ended-a-turn)), plus `RunResult`, `runLogPath`, `writeRunMedia`, `copyRunMedia`, `readRunMedia`, `inspectRun`, `loadRecordedFlow`, the types `RunFlowOptions`, `AdvanceOptions`, `BackgroundRunOptions`, `ReleaseOptions`, `MemoryDrift`, `EventHook`, `StreamHook` and the `beforeToolCall` types; for hosts that show runs, `LiveChannel`, `iterRunRecords`, `iterRunRecordsBackwards`, `runRecordAt`, `foldRunLog`, `agentCalls`, `agentCall`, `actionText`, `nodeView`, `nodeViews`, `updateRunIndex` and `readRunIndex`; `takeInboxes`, which reads a wait's `inbox` (one name, or the list a take of several reads) as a list; for runs that start flows of their own, `ChildFlows` and `childFlows`, and the checks they make of labels, `labelRefusal`, `labelsAlike` and `labelClashes` (see [Child flows](#child-flows)) |
 | `@ngocbh/yian/tools` | Tools without the run API: `registerTool`, `registeredTools`, `invokeTool`, `mcpServer` and the `Mcp*` errors, `toolGroups`, `pending`, `isPending`, the ask handler types `AskHandler` and `AskRequest`, and the `beforeToolCall` types |
 | `@ngocbh/yian/skills` | `loadSkills`, `loadSkillDir`, `defaultSkillRoots`, `Skill`, `SkillError` |
 | `@ngocbh/yian/platform` | yian's file lock and SQLite wrapper, for hosts that lock files the same way: `lockFile`, `waitForLock`, `isLocked`, `FileLockError`, `openSqlite`, `sqliteErrorCode`; and `syncFolder`, which makes a folder's new entries durable |
@@ -1975,6 +1975,7 @@ leave out a server the run opens on first use, such as one a person turned off, 
 | `foldRunLog(log)` | Each record with the value it wrote |
 | `agentCalls(log)`, `agentCall(log, { nodeId, n })` | The agents' model calls, each with the tool calls its reply asked for, and one call's full request and reply |
 | `nodeView(log, nodeId, attempt)` | One start of any node: its kind, status, times, inputs and outputs (see below) |
+| `nodeViews(log, onView)` | The same for every start, or the ones you name, in one replay |
 | `updateRunIndex(runsDir)`, `readRunIndex(runsDir)` | An `index.sqlite` with one row per run folder, which you can delete and rebuild. An update rebuilds a damaged one with a warning, and a read gives `[]` until then. An update with nothing new takes no write lock, and one that writes commits every 200 runs; `{ runIds }` updates only those runs, as when one ends. `readRunIndex(runsDir, { result: false })` leaves out each row's `result` |
 
 `inspectRun(log).wakeAt` is the earliest deadline of a waiting run: a host that keeps runs
@@ -2083,6 +2084,20 @@ says why: `kind` and `inputs` are `null`, each `type` is `null`, and an output t
 as pointers has a `null` value with that reason. A log of another schema throws
 `RunLogSchemaError`. An agent's model calls are `agentCalls` and `agentCall`.
 
+Each `nodeView` call replays the log from its start, so to show many nodes, read them all in one replay:
+
+```ts check=fragment
+import { nodeViews } from "@ngocbh/yian/run";
+
+await nodeViews(log, (view) => show(view.nodeId, view.status, view.outputs));
+// Only some of them, such as a loop and the turn that wrote its output.
+await nodeViews(log, show, { attempts: [{ nodeId: "count", attempt: 1 }, { nodeId: "count~2", attempt: 1 }] });
+```
+
+Each view comes as the replay reaches the end of its attempt, or its start when it hasn't ended: in the log's order,
+not that of `attempts`. yian doesn't keep a view after your function returns, so keep only what you show. Nothing
+else runs until the replay ends, so read a long log in a worker thread.
+
 `iterRunRecordsBackwards` takes `iterRunRecords`' `kinds`, `payloads` and `maxLineBytes`. Each
 entry's `offset` is the cursor for the page before it, so a chat can show its newest turns and
 fetch older ones as the user scrolls:
@@ -2118,7 +2133,7 @@ it is moving can pass `{ lockProbe: false }`: each row then has the status its r
 
 `iterRunRecords` holds one line in memory at a time, so a huge line takes that much. Pass
 `maxLineBytes` to cap it. `inspectRun`, `loadRecordedFlow`, `foldRunLog`, `agentCalls`,
-`agentCall`, `nodeView`, `pendingCalls` and `updateRunIndex` take it in their options too. A longer
+`agentCall`, `nodeView`, `nodeViews`, `pendingCalls` and `updateRunIndex` take it in their options too. A longer
 line isn't parsed: it is read through to its newline, in memory that stays within a small multiple
 of the limit however the line nests, and throws `RunLogLineTooLongError`, whose message names the
 line and the limit. The error holds the line's `offset`, `end` and `length`, and its `seq`,

@@ -38,7 +38,7 @@
  * reads its attempts, reply and tool results, and re-exports `actionText` (`llm/body.ts`), the text
  * the model read for an `action` part; for hosts that show one node of any kind, `nodeView`,
  * which reads one attempt's kind, status, times, inputs and outputs (`NodeView`, `NodeValue`,
- * `NodeStatus`).
+ * `NodeStatus`), and `nodeViews`, which reads many in one replay.
  *
  * A run binds each memory input to the instance its host passes (`runtime/memories.ts`): before
  * `RunStarted` it opens and snapshots each into the value START's inputs record, and a resume
@@ -4707,16 +4707,35 @@ export interface NodeView {
   readonly missing: string | null;
 }
 
+/** One start of a node: `attempt` counts the node's starts from 1. */
+export interface NodeAttempt {
+  /** The node, as the log names it. */
+  readonly nodeId: string;
+  readonly attempt: number;
+}
+
 /** What the log records of one attempt of a node, without its flow. */
-interface AttemptRecords {
+interface AttemptRecords extends NodeAttempt {
   readonly start: RunLogEntry;
-  readonly status: NodeStatus;
+  status: NodeStatus;
   /** The record that ended the attempt, or `null`. */
-  readonly end: RunLogEntry | null;
-  readonly failure: Failure | null;
-  readonly route: string | null;
+  end: RunLogEntry | null;
+  failure: Failure | null;
+  route: string | null;
   /** The attempt's success, or `null`. */
-  readonly success: NodeSucceededRecord | null;
+  success: NodeSucceededRecord | null;
+}
+
+/** What `nodeView` and `nodeViews` read a log with. */
+export interface NodeViewOptions {
+  /** The environment the load reads `YIAN_*` values from (default `processEnv`). */
+  env?: Env | null;
+  /** The flow, required when the run's flow was built in code, refused otherwise. */
+  flow?: ComposedFlow | null;
+  /** As `foldRunLog`'s. */
+  codeRoot?: string | null;
+  /** The most bytes a line may hold, as `iterRunRecords` takes it; a longer line throws `RunLogLineTooLongError`. */
+  maxLineBytes?: number | null;
 }
 
 /**
@@ -4736,16 +4755,11 @@ interface AttemptRecords {
  * and any output the log holds as a value (read without its type, so a file inside a record stays
  * its recorded mapping), and `kind`, the inputs, the types and a derived output are `null`.
  *
- * An AGENT's model calls are `agentCalls` and `agentCall`.
+ * An AGENT's model calls are `agentCalls` and `agentCall`. For several attempts, `nodeViews` replays the log once.
  *
  * @param log The JSONL run log.
  * @param nodeId The node, as the log names it.
  * @param attempt Which of the node's starts, from 1.
- * @param options.env The environment the load reads `YIAN_*` values from (default `processEnv`).
- * @param options.flow The flow, required when the run's flow was built in code, refused otherwise.
- * @param options.codeRoot As `foldRunLog`'s.
- * @param options.maxLineBytes The most bytes a line may hold, as `iterRunRecords` takes it; a longer
- *   line throws `RunLogLineTooLongError`.
  * @returns The attempt's view.
  * @throws RangeError when `attempt` isn't a positive integer, the log has no such start of
  *   `nodeId`, or the run's flow was built in code and `options.flow` is missing; `foldRunLog`'s
@@ -4760,41 +4774,72 @@ export async function nodeView(
   log: string,
   nodeId: string,
   attempt: number,
-  options: {
-    env?: Env | null;
-    flow?: ComposedFlow | null;
-    codeRoot?: string | null;
-    maxLineBytes?: number | null;
-  } = {},
+  options: NodeViewOptions = {},
 ): Promise<NodeView> {
-  if (!Number.isSafeInteger(attempt) || attempt < 1) throw new YianRangeError("attempt must be a positive integer");
+  let found: NodeView;
+  await nodeViews(log, (view) => (found = view), { ...options, attempts: [{ nodeId, attempt }] });
+  return found!;
+}
+
+/**
+ * Read many attempts of the run log at `log` in one replay, each as `nodeView` gives it: every attempt the log
+ * holds, or those of `options.attempts`.
+ *
+ * `onView` gets each view as the replay reaches the record that ended the attempt, or its start when nothing did:
+ * so in the log's order, not that of `attempts`. No view is kept here once `onView` returns. The replay is one
+ * synchronous stretch, so a promise `onView` returns isn't awaited.
+ *
+ * @param options.attempts The attempts to read, each once (default `null`, all of them); the replay ends with
+ *   the last.
+ * @throws What `nodeView` throws, for any of `attempts` before the first view; and what `onView` throws, which
+ *   ends the replay.
+ *
+ * @example
+ * await nodeViews(log, (view) => show(view.nodeId, view.status, view.outputs));
+ */
+export async function nodeViews(
+  log: string,
+  onView: (view: NodeView) => void,
+  options: NodeViewOptions & { attempts?: readonly NodeAttempt[] | null } = {},
+): Promise<void> {
   const env = options.env ?? processEnv;
   const root = resolvedRoot(options.codeRoot);
+  for (const { attempt } of options.attempts ?? []) {
+    if (!Number.isSafeInteger(attempt) || attempt < 1) throw new YianRangeError("attempt must be a positive integer");
+  }
   const entries = [...iterRunRecords(log, { maxLineBytes: options.maxLineBytes ?? null })];
   const start = startRecord(entries[0]?.envelope);
-  const records = attemptRecords(entries, nodeId, attempt);
-  if (records === null) {
-    throw new YianRangeError(`run log ${log} has no attempt ${attempt} of node ${reprText(nodeId)}`);
+  let attempts = attemptRecords(entries);
+  if (options.attempts != null) {
+    const byNode = Map.groupBy(attempts, ({ nodeId }) => nodeId);
+    const wanted = options.attempts.map(({ nodeId, attempt }) => {
+      const found = byNode.get(nodeId)?.[attempt - 1];
+      if (found === undefined) throw new YianRangeError(`run log ${log} has no attempt ${attempt} of node ${reprText(nodeId)}`);
+      return found;
+    });
+    attempts = [...new Set(wanted)];
   }
-  const seen = {
+  if (start.flow === null && options.flow == null) {
+    throw new YianRangeError(`run log ${log}: this run's flow was built in code; pass it as flow`);
+  }
+  // The record each view is whole at.
+  const last = ({ start, end }: AttemptRecords) => (end ?? start).seq;
+  attempts.sort((a, b) => last(a) - last(b) || a.start.seq - b.start.seq);
+  if (attempts.length === 0) return;
+  const seen = ({ nodeId, attempt, status, start, end, failure, route }: AttemptRecords) => ({
     nodeId,
     attempt,
-    status: records.status,
-    startedAt: records.start.at,
-    endedAt: records.end?.at ?? null,
-    failure: records.failure,
-    route: records.route,
-  };
-  if (start.flow === null && options.flow == null) {
-    throw new YianRangeError(`run log ${log}: this run's flow was built in code; pass it to nodeView as flow`);
-  }
-  const fromRecords = (missing: string): NodeView => ({
-    ...seen,
-    kind: null,
-    inputs: null,
-    outputs: recordedOutputs(entries, records.success, missing),
-    missing,
+    status,
+    startedAt: start.at,
+    endedAt: end?.at ?? null,
+    failure,
+    route,
   });
+  const fromRecords = (missing: string) => {
+    for (const each of attempts) {
+      onView({ ...seen(each), kind: null, inputs: null, outputs: recordedOutputs(entries, each.success, missing), missing });
+    }
+  };
   let flow: ComposedFlow;
   try {
     flow = await withEnv(env, () => {
@@ -4815,36 +4860,45 @@ export async function nodeView(
     const recorded = reprText(start.flowFingerprint);
     return fromRecords(`the run's flow compiles to fingerprint ${reprText(fingerprint)}, not the recorded ${recorded}`);
   }
-  let kind: string | null = null;
-  let bound: Pick<NodeView, "inputs" | "missing"> = { inputs: null, missing: null };
-  let outputs: NodeValue[] = [];
-  let starts = 0;
-  const last = (records.end ?? records.start).seq;
+  const starting = new Map(attempts.map((each) => [each.start.seq, each]));
+  // What each attempt bound, until it ends.
+  const bound = new Map<AttemptRecords, Pick<NodeView, "kind" | "inputs" | "missing">>();
+  const upTo = last(attempts.at(-1)!) + 1;
+  let next = 0;
   withEnv(env, () =>
-    replayRunLog(flow, MemoryRunLog.fromRecords(entries.slice(0, last + 1).map((entry) => entry.envelope)), {
+    replayRunLog(flow, MemoryRunLog.fromRecords(entries.slice(0, upTo).map((entry) => entry.envelope)), {
       onPrepared: (prepared, state) => {
-        const { record } = prepared;
-        if (record instanceof NodeStartedRecord && record.nodeId === nodeId && ++starts === attempt) {
-          const node = state.flow.nodes.get(nodeId)!;
-          kind = node.kind;
-          bound = boundInputs(node, state);
-        } else if (records.success !== null && prepared.expectedSequence === last) {
-          const node = state.flow.nodes.get(nodeId)!;
-          outputs = acceptedCommits(prepared).map(({ seq, value }) =>
-            seq === records.success!.commit
-              ? { name: "output", type: typeLabel(nodeOutputType(state.flow, node)), value: value.value, missing: null }
-              : { name: NEW_MESSAGES, type: typeLabel(newMessagesType()), value: value.value, missing: null },
-          );
+        const seq = prepared.expectedSequence;
+        const started = starting.get(seq);
+        if (started !== undefined) {
+          const node = state.flow.nodes.get(started.nodeId)!;
+          bound.set(started, { kind: node.kind, ...boundInputs(node, state) });
+        }
+        for (; next < attempts.length && last(attempts[next]!) === seq; next++) {
+          const each = attempts[next]!;
+          const inputs = bound.get(each)!;
+          bound.delete(each);
+          onView({ ...seen(each), ...inputs, outputs: acceptedOutputs(each, prepared, state) });
         }
       },
     }),
   );
-  return { ...seen, kind, ...bound, outputs };
+}
+
+/** The outputs the success of `attempt` accepts, which `prepared` is when it has one: its output, then an AGENT's new messages. */
+function acceptedOutputs({ nodeId, success }: AttemptRecords, prepared: PreparedTransition, state: RunState): NodeValue[] {
+  if (success === null) return [];
+  const output = nodeOutputType(state.flow, state.flow.nodes.get(nodeId)!);
+  return acceptedCommits(prepared).map(({ seq, value }) =>
+    seq === success.commit
+      ? { name: "output", type: typeLabel(output), value: value.value, missing: null }
+      : { name: NEW_MESSAGES, type: typeLabel(newMessagesType()), value: value.value, missing: null },
+  );
 }
 
 /**
- * Return what `entries`, a run log's records, hold of start `attempt` of `nodeId`: the start, and
- * the record that ended it with its status, failure and case; `null` when there is no such start.
+ * Return what `entries`, a run log's records, hold of each start of each node, in the order they started: the start,
+ * and the record that ended it with its status, failure and case.
  *
  * The rules mirror the run reducer's (`runtime/state.ts`), read from the records alone so they hold
  * when the flow doesn't load: a start puts the node in flight, a wait takes it out until its wake,
@@ -4852,53 +4906,55 @@ export async function nodeView(
  * a failure in a flow call or an interrupt of its agent retires the call's scope (`retireScope`),
  * and a cancel or a run failure ends the run with it unfinished.
  */
-function attemptRecords(entries: readonly RunLogEntry[], nodeId: string, attempt: number): AttemptRecords | null {
-  let starts = 0;
-  const at = entries.findIndex(({ envelope: { record } }) => {
-    if (record instanceof NodeStartedRecord && record.nodeId === nodeId) starts += 1;
-    return starts === attempt;
-  });
-  if (at === -1) return null;
-  const start = entries[at]!;
-  // A flow call's scope, and the scopes under an interrupted agent, hold the nodes under them.
-  const inScope = (scope: string) => nodeId.startsWith(`${scope}/`);
-  let status: NodeStatus = "running";
-  for (const entry of entries.slice(at + 1)) {
+function attemptRecords(entries: readonly RunLogEntry[]): AttemptRecords[] {
+  const attempts: AttemptRecords[] = [];
+  const starts = new Map<string, number>();
+  // The attempt of each node that has one going.
+  const open = new Map<string, AttemptRecords>();
+  const settle = (nodeId: string, status: NodeStatus, end: RunLogEntry | null, more: Partial<AttemptRecords> = {}) => {
+    const attempt = open.get(nodeId);
+    if (attempt === undefined) return;
+    Object.assign(attempt, { status, end, ...more });
+    open.delete(nodeId);
+  };
+  // A flow call's scope, and the scopes under an interrupted agent, hold the nodes under them; `null` holds all.
+  const settleScope = (scope: string | null, end: RunLogEntry, failure: Failure | null = null) => {
+    for (const nodeId of open.keys()) {
+      if (scope !== null && !nodeId.startsWith(`${scope}/`)) continue;
+      if (failure?.nodeId === nodeId) settle(nodeId, "failed", end, { failure });
+      else settle(nodeId, "ended", end);
+    }
+  };
+  for (const entry of entries) {
     const { record } = entry.envelope;
-    const ended = (ending: NodeStatus, more: Partial<AttemptRecords> = {}): AttemptRecords => ({
-      start,
-      status: ending,
-      end: entry,
-      failure: null,
-      route: null,
-      success: null,
-      ...more,
-    });
-    if (record instanceof NodeStartedRecord && record.nodeId === nodeId) {
-      return { ...ended("restarted"), end: null };
-    } else if (record instanceof NodeWaitingRecord && record.nodeId === nodeId) {
-      status = "waiting";
-    } else if (record instanceof NodeWokenRecord && record.nodeId === nodeId) {
-      status = "running";
-    } else if (record instanceof NodeSucceededRecord && record.nodeId === nodeId) {
-      return ended("succeeded", { success: record });
-    } else if (record instanceof NodeRoutedRecord && record.nodeId === nodeId) {
-      return ended("routed", { route: record.handle, failure: record.terminalFailure });
-    } else if (record instanceof NodeExpandedRecord && record.spawnerId === nodeId && record.callId === null) {
-      return ended("expanded");
+    if (record instanceof NodeStartedRecord) {
+      const { nodeId } = record;
+      settle(nodeId, "restarted", null);
+      const attempt = (starts.get(nodeId) ?? 0) + 1;
+      starts.set(nodeId, attempt);
+      const started: AttemptRecords = { nodeId, attempt, start: entry, status: "running", end: null, failure: null, route: null, success: null };
+      attempts.push(started);
+      open.set(nodeId, started);
+    } else if (record instanceof NodeWaitingRecord || record instanceof NodeWokenRecord) {
+      const waiting = open.get(record.nodeId);
+      if (waiting !== undefined) waiting.status = record instanceof NodeWaitingRecord ? "waiting" : "running";
+    } else if (record instanceof NodeSucceededRecord) {
+      settle(record.nodeId, "succeeded", entry, { success: record });
+    } else if (record instanceof NodeRoutedRecord) {
+      settle(record.nodeId, "routed", entry, { route: record.handle, failure: record.terminalFailure });
+    } else if (record instanceof NodeExpandedRecord) {
+      if (record.callId === null) settle(record.spawnerId, "expanded", entry);
     } else if (record instanceof NodeFailedRecord) {
       // A failure outside a flow call fails the run; inside one, it ends the call's scope. One that
       // names the agent itself (the scope couldn't grow) fails only the call: the agent goes on.
-      const { failure, scope } = record;
-      if (failure.nodeId === nodeId && (scope === null || inScope(scope))) return ended("failed", { failure });
-      if (scope === null || inScope(scope)) return ended("ended");
-    } else if (record instanceof InterruptedRecord && record.nodes.some(inScope)) {
-      return ended("ended");
+      settleScope(record.scope, entry, record.failure);
+    } else if (record instanceof InterruptedRecord) {
+      for (const agent of record.nodes) settleScope(agent, entry);
     } else if (record instanceof RunCancelledRecord || record instanceof RunFailedRecord) {
-      return ended("ended");
+      settleScope(null, entry);
     }
   }
-  return { start, status, end: null, failure: null, route: null, success: null };
+  return attempts;
 }
 
 /**

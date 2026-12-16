@@ -181,7 +181,7 @@ layer's.
 | `input` | The inputs the run recorded |
 | `events` | The events of this call |
 | `waits` | What a waiting run waits on: `node`, `callId`, `tool`, `inbox` (a list, for a take of several inboxes), `deadline`, `settled`, and `held` (whether [`beforeToolCall`](#gate-tool-calls) held the call) |
-| `unread` | At the end of a run, the messages no take read, as send seqs by inbox |
+| `unread` | At the end of a run, the messages nothing read, as send seqs by inbox: those still queued, and those given to a `take` whose node hadn't succeeded when the run ended |
 | `background` | A waiting run's open [background calls](/agents/#background-calls), or at a terminal status the calls the run's end cancelled: `handle`, `inbox`, `tool`, `label`, `node`, `owner`, `startedAt` (epoch ms), `state` (see [Background calls' lifetime](#background-calls-lifetime)), `outcome`, `delivered`, and `live` (whether its owner's lease is held) |
 | `crashedAttempts` | Node attempts a resume ran again after a crash, by node id |
 | `memoryDrift` | After `advance` recovers a crash or a stop, each memory that changed since the run started, the run's own writes included: `input`, `identity`, and the `recorded` and `current` versions |

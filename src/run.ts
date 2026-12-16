@@ -229,7 +229,7 @@ import {
   applyWaitsRecord,
   type Call,
   dueTimeouts,
-  unreadEvents,
+  unreadAtEnd,
   type WaitInfo,
   WaitsState,
   wakeableNodes,
@@ -454,8 +454,9 @@ export class RunResult {
    */
   readonly waits: readonly WaitInfo[];
   /**
-   * The send seqs no take read, by inbox, at a terminal status; empty while the run waits (they
-   * may still be read) and for an inbox with none.
+   * The send seqs nothing read, by inbox, at a terminal status: those still queued, and those given to
+   * a take whose node hadn't succeeded when the run ended. Empty while the run waits (they may still be
+   * read); an inbox with none is left out.
    */
   readonly unread: ReadonlyMap<string, readonly number[]>;
   /**
@@ -6164,7 +6165,7 @@ function resultFromState(
     crashedAttempts: new Map(state.crashedAttempts),
     memoryDrift,
   };
-  const unread = new Map(unreadEvents(state.waits));
+  const unread = unreadAtEnd(state.waits);
   const calls = [...state.background.calls.values()];
   // The calls the run's end cancelled, which the host tells the person of.
   const ended = { unread, background: callInfos(calls.filter((call) => call.why === "run_end"), key, true) };

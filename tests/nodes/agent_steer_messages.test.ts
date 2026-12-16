@@ -29,7 +29,7 @@ import { userMessage } from "../../src/nodes/agent/structured.ts";
 import type { Output, SteerInbox } from "../../src/nodes/base.ts";
 import { Binding, NodeSteps } from "../../src/nodes/contracts.ts";
 import { FunctionTool } from "../../src/tools/function_tools.ts";
-import { replayRunLog, type RunFlowOptions, send } from "../../src/run.ts";
+import { agentCall, agentCalls, nodeView, replayRunLog, type RunFlowOptions, send } from "../../src/run.ts";
 import { JsonlRunLog, NodeStepRecord, PoolCommitRecord, readRunLog } from "../../src/runtime/log.ts";
 import type { RunState } from "../../src/runtime/state.ts";
 import { withWarnings } from "../../src/platform.ts";
@@ -645,6 +645,82 @@ output: \${chat.output}
   ]);
 });
 
+/** An agent with the input `event`, a dict, beside a steer inbox of notes whose author may be absent. */
+const eventFlow = (asserts = "") => `
+id: named
+name: named
+llm_config: {provider: anthropic, model: claude-test}
+typedefs:
+  Note: {text: str, by: Optional(str)}
+input:
+  scores: !dict(str;int)
+  notes: !Inbox(Note)
+nodes:
+  chat:
+    kind: agent
+    steer_inbox:
+      from: \${input.notes}
+      render: "\${event.text}, by \${event.by :- 'nobody'}"
+    input: {event: "\${input.scores}"}
+    system_prompt: "Score \${event['b']}."
+    prompt: "Say \${event['a']}."
+    output: !str
+${asserts}
+output: {reply: "\${chat.output}", said: "\${chat.new_messages}"}
+`;
+
+test.each([
+  ["the prompts", ""],
+  ["the prompts and the asserts", "    asserts: [\"event['a'] == 1\", \"output == 'done' and event['b'] == 2\"]"],
+])("an input named `event` and the steer event keep their own types: %s", async (_label, asserts) => {
+  const log = freshLog();
+  const onEvent = (event: RunEvent) => {
+    if (event instanceof RunStarted) void send(log, "notes", { text: "be brief" });
+  };
+  const model = new ScriptedModel([textReply("done")], CONFIG);
+  const inputs = { scores: { a: 1n, b: 2n } };
+  const result = await runWith(await loadFlow(eventFlow(asserts)), inputs, model, { log, onEvent });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  expect(sent(model.requests[0]!)).toEqual([
+    ["system", ["Score 2."]],
+    ["user", ["Say 1."]],
+    ["user", ["be brief, by nobody"]],
+  ]);
+  const said = (result.output as { said: { parts: { text: string }[] }[] }).said;
+  expect(said.map((message) => message.parts.map((part) => part.text))).toEqual([["be brief, by nobody"], ["done"]]);
+  // What a host reads back has the same types.
+  const view = await nodeView(log, "chat", 1, { env: NO_ENV });
+  expect(view.inputs!.map(({ name, type }) => [name, type])).toEqual([["event", "dict(str,int)"]]);
+  const call = await agentCall(log, agentCalls(log)[0]!, { env: NO_ENV });
+  expect(call.digestMismatch).toBe(false);
+  expect(call.request!.messages.map(({ parts }) => parts.map((part) => (part as TextPart).text))).toEqual([
+    ["Say 1."],
+    ["be brief, by nobody"],
+  ]);
+});
+
+test("an input named `event`: a run that crashed after the steer resumes with the same request", async () => {
+  const flow = await loadFlow(eventFlow());
+  const inputs = { scores: { a: 1n, b: 2n } };
+  const whole = freshLog();
+  const steered = (log: string) => (event: RunEvent) => {
+    if (event instanceof RunStarted) void send(log, "notes", { text: "be brief" });
+  };
+  await runWith(flow, inputs, new ScriptedModel([textReply("done")], CONFIG), { log: whole, onEvent: steered(whole) });
+  const steer = stepsOf(whole).find(({ kind }) => kind === "steer")!.seq;
+  const log = freshLog();
+  await crashAfter(steer + 1, () =>
+    runWith(flow, inputs, new ScriptedModel([textReply("done")], CONFIG), { log, onEvent: steered(log) }),
+  );
+  const model = new ScriptedModel([textReply("done")], CONFIG);
+  const resumed = await resumeWith(flow, log, model);
+  expect(resumed.status, resumed.failure?.message).toBe("succeeded");
+  expect(sent(model.requests[0]!).slice(1)).toEqual([
+    ["user", ["Say 1."]],
+    ["user", ["be brief, by nobody"]],
+  ]);
+});
+
 test("an agent without steer_inbox never reads; the take after it gets the event", async () => {
   const log = freshLog();
   const tool = lookup(() => void send(log, "notes", "for the take"));
@@ -969,7 +1045,7 @@ function rebuiltSteer(
 }
 
 test("render: reads a declared field of the event that is absent as null", () => {
-  expect(rebuiltSteer("${event.opt :- 'd'}", { text: "x" }, new Map([["event", EV]]))).toEqual(["d"]);
+  expect(rebuiltSteer("${event.opt :- 'd'}", { text: "x" }, new Map([[STEER_INBOX_KEY, EV]]))).toEqual(["d"]);
 });
 
 test("render: over an untyped event falls back to default rendering on an absent key", () => {

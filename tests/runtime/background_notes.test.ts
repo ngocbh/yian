@@ -1,8 +1,8 @@
 /** The texts of a background call's notes, cut to fit the run's limits. */
 
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 
-import { cancelNote, endNote } from "../../src/runtime/background_notes.ts";
+import { cancelNote, endNote, endNoteElsewhere } from "../../src/runtime/background_notes.ts";
 import { canonicalTyped } from "../../src/runtime/log.ts";
 import { eventBytes } from "../../src/typesys/json.ts";
 import { builtinType } from "../../src/typesys/types.ts";
@@ -46,6 +46,53 @@ test("the end note names its label, handle, outcome and time, and is cut to fit 
   const tight = endNote(call, { outcome: "done", text: "ok", result: "ok" }, { ...limits, maxEventBytes: 120 });
   expect(eventSize(tight.message)).toBeLessThanOrEqual(120);
   expect(tight.text).toMatch(/^build 1 \(handle .*\n… cut at \d+ characters$/s);
+});
+
+describe("an end note for another run's agent", () => {
+  const call = { label: "build 1", handle: H, startedAt: 0 };
+  const REST = "; background_wait with its handle returns all of it";
+  const MB = 1024 * 1024;
+
+  test.each([
+    ["by its characters", "x".repeat(20), { noteChars: 10, maxEventBytes: MB }],
+    ["to no characters", "x".repeat(20), { noteChars: 0, maxEventBytes: MB }],
+    ["between blank lines", "a\n\nb\n\nc\n\nd", { noteChars: 4, maxEventBytes: MB }],
+    ["by the event's bytes", "é".repeat(5000), { noteChars: 16_000, maxEventBytes: 2_000 }],
+    ["after a lone surrogate", `\ud800${"😀".repeat(20)}`, { noteChars: 10, maxEventBytes: MB }],
+    ["though its result quotes a cut note", `x\n… cut at 1 characters${REST}`, { noteChars: 30, maxEventBytes: MB }],
+  ])("cut %s, ends with where it was cut", (_name, text, limits) => {
+    // A run id, which a handle starts with, may hold a blank line.
+    for (const [from, now] of [[call, 40_000], [call, null], [{ ...call, handle: `a\n\nb/${H}` }, 40_000]] as const) {
+      const note = endNote(from, { outcome: "done", text, result: text }, { ...limits, now });
+      expect(note.text).toEndWith(REST);
+      const cut = note.text.slice(0, -REST.length);
+      expect(endNoteElsewhere(from, note.message, note.result, limits)).toEqual({ message: { ...note.message, parts: [{ type: "text", text: cut }] }, cut: true });
+    }
+  });
+
+  test.each(["ok", "", "a\n\nb", `x\n… cut at 1 characters${REST}`])("is the same when it holds its whole result, as %j", (text) => {
+    const limits = { noteChars: 16_000, maxEventBytes: MB };
+    for (const from of [call, { ...call, handle: `a\n\nb/${H}` }]) {
+      const note = endNote(from, { outcome: "done", text, result: text }, { ...limits, now: null });
+      expect(endNoteElsewhere(from, note.message, note.result, limits)).toEqual({ message: note.message, cut: false });
+    }
+  });
+
+  test("keeps its text when the event had no room for the way to the rest", () => {
+    const limits = { noteChars: 16_000, maxEventBytes: 160 };
+    const { message, text, result } = endNote(call, { outcome: "done", text: "x".repeat(50), result: "x".repeat(50) }, { ...limits, now: null });
+    expect(text).toMatch(/\n\nx+\n… cut at \d+ characters$/);
+    expect(endNoteElsewhere(call, message, result, limits)).toEqual({ message, cut: true });
+  });
+
+  test("keeps its text when its head was cut, or when it isn't what yian writes of the result", () => {
+    const tight = { noteChars: 16_000, maxEventBytes: 120 };
+    const head = endNote(call, { outcome: "done", text: "ok", result: "ok" }, { ...tight, now: 40_000 });
+    expect(endNoteElsewhere(call, head.message, head.result, tight)).toEqual({ message: head.message, cut: true });
+    const limits = { noteChars: 10, maxEventBytes: MB };
+    const { message } = endNote(call, { outcome: "done", text: "x".repeat(20), result: "" }, { ...limits, now: null });
+    expect(endNoteElsewhere(call, message, "y".repeat(20), limits)).toEqual({ message, cut: true });
+  });
 });
 
 test("a lone surrogate in a call's text or result is made U+FFFD, so the note can be written", () => {

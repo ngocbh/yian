@@ -861,16 +861,21 @@ const calls = backgroundCalls(log); // [{ handle, state: "open", live: false, ..
   `inspectRun(log).background` gives every call of the run.
 - `owedNotes(log)` lists the notes those calls owe, as a [resume](#after-a-restart) would send them
   and in that order. It is for a host that replaces a run instead of resuming it: give them to the
-  new run's agent. Each is `{handle, label, kind, inbox, seq, key, quiet, withdrawn, message}`:
-  `kind` is `end` for how the call ended, `cancel` for a cancel note, or `note` for one the call
-  sent while it ran. `message` is the `Message` its send would carry, cut to the run's limits,
-  `inbox` and `key` are that send's, and `quiet` says whether the agent reads it only with its next
-  turn.
+  new run's agent. Each is
+  `{handle, label, kind, inbox, seq, key, quiet, withdrawn, message, whole}`: `kind` is `end` for
+  how the call ended, `cancel` for a cancel note, or `note` for one the call sent while it ran.
+  `message` is the `Message` its send would carry, cut to the run's limits, `inbox` and `key` are
+  that send's, and `quiet` says whether the agent reads it only with its next turn.
   - `seq` is the note's place in the log: sort by it to place the notes among
     `inspectRun(log).unread`.
   - `withdrawn` marks a note the log already holds as a send, at that `seq`, that a hold took back.
     If your host also carries withdrawn sends, leave out those of background calls, whose
     `pool_commit` has `background`: a note held twice was sent twice, and this list has it once.
+  - A result too long for its end note is cut there, and `whole` holds all of it, cut only to fit
+    `YIAN_MAX_EVENT_BYTES`: give the new agent a way to it, such as a file. The note doesn't say
+    that [`background_wait`](/agents/#background-calls) returns the rest, as a resume's does, since
+    the new run has no such call. `whole` is `null` when nothing was cut, and for a cut note the
+    call sent while it ran, which the log holds only as it was sent.
   - It can't say how an `open` call ended, since yian doesn't know: a resume would run it again or
     call it lost. Tell the new agent of the open calls yourself, from `backgroundCalls`.
   - A call whose inbox is closed gives none.
@@ -1940,7 +1945,7 @@ leave out a server the run opens on first use, such as one a person turned off, 
 |---|---|
 | `inspectRun(log)` | Where a run stands, without the lock: `status` (`running`, `succeeded`, `failed`, `cancelled`, `unstarted`, `waiting`, `stopped`, `crashed`), `stop` (why a `stopped` run stopped: its `reason`, and the `connection`, `code` and `memory` of a [connection's fault](/reference/#host-faults), else `null`), `inFlight`, `waits`, `ready`, `wakeAt`, `unread`, the messages nothing has read yet as `{inbox, seq, by}`, `closedInboxes`, and `background`, the run's [background calls](#background-calls-lifetime). Pass `{ flow }` (from `loadRecordedFlow`) for an exact `status` |
 | `backgroundCalls(log)` | The run's background calls a host must still mind, and whether each owner's lease is held (see [Background calls' lifetime](#background-calls-lifetime)) |
-| `owedNotes(log)` | The notes those calls owe their agents, as a resume would send them. Pass `{ ended: true }` for those a run that ended still owed |
+| `owedNotes(log)` | The notes those calls owe their agents, as a resume would send them, with the whole result of one it cut. Pass `{ ended: true }` for those a run that ended still owed |
 | `loadRecordedFlow(log)` | The flow the log recorded |
 | `iterRunRecords(log)` | The log's records, one by one, while another process may still be writing |
 | `iterRunRecordsBackwards(log)` | The same records newest first, read from the end, so a long run's latest records show without reading it all |

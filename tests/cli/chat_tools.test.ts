@@ -1,5 +1,6 @@
 // The chat assistant's file tools, confined to the folder the chat started in.
 
+import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -489,6 +490,15 @@ describe("checkFocus", () => {
     );
     expect((await checkFocus(path, NO_ENV)).inbox).toBe(true);
   });
+
+  test.skipIf(process.platform === "win32")("a pipe or a device gives no text, and why, without a wait", async () => {
+    const fifo = join(root, "fifo.yaml");
+    execFileSync("mkfifo", [fifo]);
+    for (const path of [fifo, "/dev/zero"]) {
+      const { text, check } = await checkFocus(path, NO_ENV);
+      expect([text, check.error]).toEqual(["", `can't read ${path}: not a regular file`]);
+    }
+  }, 10_000);
 
   test("cuts a long flow's text, with a note, but checks all of it", async () => {
     const path = join(root, "long.yaml");

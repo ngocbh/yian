@@ -9,9 +9,10 @@
 
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -55,6 +56,7 @@ import {
   warn,
   withWarnings,
 } from "../src/platform.ts";
+import { type TestPipe, testPipe } from "./helpers/pipes.ts";
 import { testNode } from "./helpers/test_node.ts";
 
 const realSetTimeout = globalThis.setTimeout;
@@ -1084,12 +1086,60 @@ describe("readRegularFile", () => {
     expect((await readRegularFile("/proc/self/status", 4))!.bytes.length).toBe(5);
   });
 
-  test("returns null for a folder, and for a FIFO without waiting for a writer", async () => {
+  test("returns null for a folder, for a socket, and for a FIFO without waiting for a writer", async () => {
     expect(await readRegularFile(dir, 4)).toBeNull();
+    if (process.platform !== "win32") {
+      const server = net.createServer().listen(path.join(dir, "s"));
+      await once(server, "listening");
+      for (const pipeLimit of [undefined, 4]) expect(await readRegularFile(path.join(dir, "s"), 4, { pipeLimit })).toBeNull();
+      server.close();
+    }
     const fifo = path.join(dir, "pipe");
     if (spawnSync("mkfifo", [fifo]).status !== 0) return;
     expect(await readRegularFile(fifo, 4)).toBeNull();
   }, 5000);
+
+  describe.skipIf(process.platform === "win32")("with pipes", () => {
+    let pipe: TestPipe;
+
+    beforeEach(() => {
+      pipe = testPipe(path.join(dir, "pipe"));
+    });
+
+    afterEach(() => pipe.close());
+
+    test("reads a pipe until its writer closes it, with the event loop free meanwhile", async () => {
+      let ticks = 0;
+      const ticking = setInterval(() => ticks++, 10);
+      setTimeout(() => pipe.send("01", { open: true }), 100);
+      setTimeout(() => pipe.send("23"), 300);
+      const head = await readRegularFile(pipe.path, 2, { pipeLimit: 20 });
+      clearInterval(ticking);
+      expect([Buffer.from(head!.bytes).toString(), head!.pipe]).toEqual(["0123", true]);
+      expect(ticks).toBeGreaterThan(10);
+    }, 10_000);
+
+    test("stops one byte past the pipe's limit, the writer's end still open", async () => {
+      pipe.send("0123456789", { open: true });
+      const head = await readRegularFile(pipe.path, 20, { pipeLimit: 4 });
+      expect(Buffer.from(head!.bytes).toString()).toBe("01234");
+    }, 10_000);
+
+    test("a signal ends the wait with its reason", async () => {
+      const stop = new AbortController();
+      const reason = new Error("stopped");
+      setTimeout(() => stop.abort(reason), 50);
+      const read = readRegularFile(pipe.path, 4, { pipeLimit: 4, signal: stop.signal });
+      expect(await read.catch((error: unknown) => error)).toBe(reason);
+    }, 10_000);
+
+    test("a pipe without a writer reads as empty; a device and a folder are still refused", async () => {
+      pipe.close();
+      expect((await readRegularFile(pipe.path, 4, { pipeLimit: 4 }))!.bytes).toHaveLength(0);
+      expect(await readRegularFile("/dev/zero", 4, { pipeLimit: 4 })).toBeNull();
+      expect(await readRegularFile(dir, 4, { pipeLimit: 4 })).toBeNull();
+    }, 10_000);
+  });
 });
 
 describe("resolvedPath", () => {
@@ -1871,6 +1921,7 @@ describe("the built output on Node", () => {
       const sample = "const n: number = inputs.n;\nreturn (n as number) * 2;";
       // One process for every check, so Node starts once; it reports a JSON object.
       const script = `
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 const p = await import(${JSON.stringify(BUILT_URL)});

@@ -15,7 +15,7 @@
  * or a tool writes to fd 1 (Node and Bun have no `dup2` to point fd 1 at stderr in-process).
  */
 
-import { spawn } from "node:child_process";
+import { type IOType, spawn, type StdioOptions } from "node:child_process";
 import { createWriteStream, existsSync, writeSync } from "node:fs";
 import type { Socket } from "node:net";
 import { constants } from "node:os";
@@ -979,6 +979,25 @@ function isRunJson(args: readonly string[]): boolean {
 }
 
 /**
+ * Exported for tests. The `run --json` child's descriptors: its fd 3 and fd 4 are pipes, and one that FLOW or
+ * `--inputs` names in `args`, as the shell does for `<(command)`, keeps its number. Bun passes a child no
+ * descriptor it isn't told of.
+ */
+export function childStdio(args: readonly string[]): StdioOptions {
+  const stdio: (IOType | number)[] = ["inherit", 2, "inherit", "pipe", "pipe"];
+  const valued = COMMANDS["run"]!.spec.options.filter((option) => option.type !== "boolean" && option.name !== "inputs");
+  for (const [i, arg] of args.entries()) {
+    const fd = Number(/^(?:--inputs=)?\/dev\/fd\/(\d+)$/.exec(arg)?.[1] ?? 0);
+    if (fd <= LIFELINE_FD || !existsSync(`/dev/fd/${fd}`)) continue;
+    // The value of another option, such as `--log`.
+    if (valued.some(({ name, short }) => [`--${name}`, `-${short}`].includes(args[i - 1]!))) continue;
+    while (stdio.length <= fd) stdio.push("ignore");
+    stdio[fd] = fd;
+  }
+  return stdio;
+}
+
+/**
  * Run `args` in a child of this runtime marked `JSON_CHILD`, whose fd 1 is this process's fd 2,
  * copy its fd 3 to stdout, and exit as it did. The child's fd 4 is a pipe this process holds open
  * and never writes to, so its end tells the child this process died without forwarding a stop; the
@@ -1023,7 +1042,7 @@ async function runJsonParent(args: readonly string[]): Promise<never> {
   // On before the spawn, so a stop during it isn't the default action; it reaches the child after.
   for (const name of signals) process.on(name, onStop);
   const command = childCommand(args, compiled);
-  const child = spawn(process.execPath, command, { stdio: ["inherit", 2, "inherit", "pipe", "pipe"] });
+  const child = spawn(process.execPath, command, { stdio: childStdio(args) });
   const lifeline = child.stdio[LIFELINE_FD] as Socket | null;
   // A process the run started may hold the lifeline's other end; the child's exit is its end.
   child.once("exit", () => lifeline?.destroy());

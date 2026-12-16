@@ -6,11 +6,14 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:
 import { EventEmitter, getEventListeners } from "node:events";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
+  closeSync,
+  constants,
   copyFileSync,
   cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -32,7 +35,7 @@ import {
   skillsCheck,
 } from "../../src/cli/run.ts";
 import { defaultRunsDir, parseKv } from "../../src/cli/startup.ts";
-import { childCommand, main } from "../../src/cli/index.ts";
+import { childCommand, childStdio, main } from "../../src/cli/index.ts";
 import { LICENSES } from "../../src/cli/licenses.ts";
 import { userMcpConfig } from "../../src/cli/mcp_config.ts";
 import { defaultSkillRoots } from "../../src/compose/skills.ts";
@@ -55,6 +58,7 @@ import { JsonlRunLog, NodeStartedRecord, NodeStepRecord, readRunLog, RunStartedR
 import { FileRef } from "../../src/typesys/values.ts";
 import { compiled, openSqlite, VERSION } from "../../src/platform.ts";
 import { NO_ENV } from "../helpers/run_state_fixtures.ts";
+import { type TestPipe, testPipe } from "../helpers/pipes.ts";
 import { FakeInput, FakeOutput } from "./terminal_both_runtimes.ts";
 import { parseJson } from "../../src/typesys/json.ts";
 import { type Schema, validate } from "../helpers/schema.ts";
@@ -107,7 +111,7 @@ describe("parseKv", () => {
 });
 
 describe("readInputsJson", () => {
-  test("inputs json must be an object", () => {
+  test("inputs json must be an object", async () => {
     for (const [text, kind] of [
       ["null", "null"],
       ["[1, 2]", "array"],
@@ -117,25 +121,25 @@ describe("readInputsJson", () => {
       ["2.5", "number"],
       ["true", "boolean"],
     ]) {
-      expect(() => readInputsJson(inputsFile(text!))).toThrow(
+      await expect(readInputsJson(inputsFile(text!))).rejects.toThrow(
         new UsageError(`Invalid value for --inputs: must contain a JSON object, got ${kind}`),
       );
     }
   });
 
-  test("invalid JSON names its line and column", () => {
-    expect(() => readInputsJson(inputsFile("{bad"))).toThrow(
+  test("invalid JSON names its line and column", async () => {
+    await expect(readInputsJson(inputsFile("{bad"))).rejects.toThrow(
       new UsageError(
         "Invalid value for --inputs: invalid JSON at line 1, column 2: " +
           "Expecting property name enclosed in double quotes",
       ),
     );
     // Line numbers count `\r\n` and a lone `\r` as one break each.
-    expect(() => readInputsJson(inputsFile('{\r\n"a": 1,\r"b" 2}'))).toThrow(
+    await expect(readInputsJson(inputsFile('{\r\n"a": 1,\r"b" 2}'))).rejects.toThrow(
       new UsageError("Invalid value for --inputs: invalid JSON at line 3, column 5: Expecting ':' delimiter"),
     );
     // A leading BOM is kept, so the text is not valid JSON.
-    expect(() => readInputsJson(inputsFile("\ufeff{\"a\": 1}"))).toThrow(
+    await expect(readInputsJson(inputsFile("\ufeff{\"a\": 1}"))).rejects.toThrow(
       new UsageError(
         "Invalid value for --inputs: invalid JSON at line 1, column 1: " +
           "Unexpected UTF-8 BOM (decode using utf-8-sig)",
@@ -143,16 +147,16 @@ describe("readInputsJson", () => {
     );
   });
 
-  test("inputs file must be utf8", () => {
+  test("inputs file must be utf8", async () => {
     // A UTF-16 export is a usage error, not a decoding crash.
     const utf16 = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('{"topic": "rivers"}', "utf16le")]);
     const path = inputsFile(utf16);
     const message = `Invalid value for --inputs: ${reprText(path)} is not UTF-8 text`;
-    expect(() => readInputsJson(path)).toThrow(new UsageError(message));
+    await expect(readInputsJson(path)).rejects.toThrow(new UsageError(message));
   });
 
-  test("reads an object, ints as bigints", () => {
-    expect(readInputsJson(inputsFile('{"topic": "rivers", "n": 3, "x": 1.5}'))).toEqual({
+  test("reads an object, ints as bigints", async () => {
+    expect(await readInputsJson(inputsFile('{"topic": "rivers", "n": 3, "x": 1.5}'))).toEqual({
       topic: "rivers",
       n: 3n,
       x: 1.5,
@@ -161,11 +165,11 @@ describe("readInputsJson", () => {
 });
 
 describe("mergeInputs", () => {
-  test("flag overrides json", () => {
+  test("flag overrides json", async () => {
     const path = inputsFile('{"topic": "rivers", "n": 1}');
-    expect(mergeInputs(path, ["topic=mountains"])).toEqual({ topic: "mountains", n: 1n });
-    expect(mergeInputs(undefined, ["topic=mountains"])).toEqual({ topic: "mountains" });
-    expect(mergeInputs(undefined, [])).toEqual({});
+    expect(await mergeInputs(path, ["topic=mountains"])).toEqual({ topic: "mountains", n: 1n });
+    expect(await mergeInputs(undefined, ["topic=mountains"])).toEqual({ topic: "mountains" });
+    expect(await mergeInputs(undefined, [])).toEqual({});
   });
 });
 
@@ -2582,6 +2586,137 @@ describe.skipIf(process.platform === "win32")("a FIFO at a run log's path", () =
   }, 25_000);
 });
 
+describe.skipIf(process.platform === "win32")("a pipe or a device as FLOW or --inputs", () => {
+  /** The flow and the inputs the pipes give, and what the run prints. */
+  const INPUTS = '{"topic": "clouds"}';
+  const PRINTED = '{"topic":"clouds"}\n';
+  let pipes: TestPipe[];
+
+  beforeEach(() => {
+    pipes = [];
+  });
+
+  afterEach(() => {
+    for (const each of pipes) each.close();
+  });
+
+  /** A named pipe that has a writer, closed after the test. */
+  const pipe = (name: string): TestPipe => {
+    const made = testPipe(join(tmp, name));
+    pipes.push(made);
+    return made;
+  };
+
+  test("a device, and a pipe nobody has open for writing, are refused at once, each in words", () => {
+    const flow = file("flow.yaml", ECHO_FLOW);
+    const fifo = join(tmp, "fifo");
+    execFileSync("mkfifo", [fifo]);
+    const empty = "an empty pipe: nobody has it open for writing, or its command wrote nothing";
+    for (const [path, why] of [["/dev/zero", "not a file or a pipe"], [fifo, empty]] as const) {
+      const ran = (...args: string[]) => {
+        const { status, signal, stdout, stderr } = runEntrySync(args);
+        return [status, signal, stdout, stderr.slice(stderr.indexOf("\nError: ") + 1)];
+      };
+      expect(ran("run", path)).toEqual([1, null, "", `can't read ${path}: ${why}\n`]);
+      expect(ran("check", path)).toEqual([1, null, "", `${path}:\ncan't read ${path}: ${why}\n`]);
+      expect(ran("run", flow, "-q", "--inputs", path)).toEqual([2, null, "", `Error: Invalid value for --inputs: '${path}' is ${why}\n`]);
+    }
+  }, 120_000);
+
+  test("a pipe is read to its end, however late and in however many parts its writer sends it", async () => {
+    const env = { HOME: tmp };
+    for (const name of ["run", "check", "inputs"]) {
+      const { path, send } = pipe(name);
+      const text = name === "inputs" ? INPUTS : ECHO_FLOW;
+      setTimeout(() => send(text.slice(0, 10), { open: true }), 150);
+      setTimeout(() => send(text.slice(10)), 300);
+      const { io, stdout, stderr } = testIo(env);
+      const argv = {
+        run: ["run", path, "-q", "--input", "topic=clouds"],
+        check: ["check", path],
+        inputs: ["run", file("flow.yaml", ECHO_FLOW), "-q", "--inputs", path],
+      }[name]!;
+      expect(await main(argv, io), stderr()).toBe(0);
+      expect(stdout()).toBe(name === "check" ? `${path}: ok\n` : PRINTED);
+    }
+  });
+
+  test("a writer that ends halfway leaves text that isn't JSON", async () => {
+    const { path, send } = pipe("inputs");
+    send(INPUTS.slice(0, 10));
+    const { io, stderr } = testIo({ HOME: tmp });
+    expect(await main(["run", file("flow.yaml", ECHO_FLOW), "--inputs", path], io)).toBe(2);
+    expect(stderr()).toContain("Invalid value for --inputs: invalid JSON at line 1, column 11");
+  });
+
+  test("a pipe that gives more than 64 MiB is refused, read no further; a file may hold more", async () => {
+    const { path } = pipe("endless");
+    const writer = spawn("sh", ["-c", 'exec head -c 1000000000 /dev/zero > "$1"', "sh", path], { stdio: "ignore" });
+    const ended = new Promise((resolve) => writer.once("exit", resolve));
+    const { io, stderr } = testIo({ HOME: tmp });
+    expect(await main(["run", path], io)).toBe(1);
+    expect(stderr()).toBe(`can't read ${path}: a pipe that gives more than 64 MiB\n`);
+    // With no reader left, the writer ends at its next write.
+    for (const each of pipes) each.close();
+    await ended;
+    // The topic is the last of 65 MiB.
+    const large = inputsFile(" ".repeat(65 * 1024 * 1024) + INPUTS);
+    expect(await readInputsJson(large)).toEqual({ topic: "clouds" });
+  }, 60_000);
+
+  test.each(["FLOW", "--inputs"])("a stop while %s's writer is waited for ends the command: exit 130, no document", async (which) => {
+    const { path, send } = pipe("slow");
+    send("{", { open: true });
+    const { io, stdout, stderr } = testIo({ HOME: tmp });
+    const stop = new AbortController();
+    const argv = which === "FLOW" ? [path] : [file("flow.yaml", ECHO_FLOW), "--inputs", path];
+    const running = main(["run", ...argv, "-q", "--json"], { ...io, stop: stop.signal });
+    setTimeout(() => stop.abort(new HostStop("SIGTERM")), 150);
+    expect(await running).toBe(130);
+    expect([stdout(), stderr()]).toEqual(["", "cancelled by user\n"]);
+  });
+});
+
+describe.skipIf(process.platform === "win32")("a pipe as FLOW is read once", () => {
+  test("at a terminal, where the command first looks whether to chat with the flow", async () => {
+    const pipe = testPipe(join(tmp, "pipe"));
+    pipe.send(ECHO_FLOW);
+    const { io, stdout, stderr } = testIo();
+    const tty = { ...io, stdin: new FakeInput(), stderrStream: new FakeOutput() };
+    const code = await main(["run", pipe.path, "-q", "--log", join(tmp, "run.jsonl"), "--input", "topic=clouds"], tty);
+    pipe.close();
+    expect(code, stderr()).toBe(0);
+    expect(stdout()).toBe('{"topic":"clouds"}\n');
+  });
+
+  test("by the child of --json, which gets each pipe the shell made, as `<(command)` does", () => {
+    const pipes = [ECHO_FLOW, '{"topic": "clouds"}'].map((text, i) => {
+      const pipe = testPipe(join(tmp, `pipe${i}`));
+      const fd = openSync(pipe.path, constants.O_RDONLY | constants.O_NONBLOCK);
+      pipe.send(text);
+      return { pipe, fd };
+    });
+    const runtime = process.versions.bun !== undefined ? ["--no-install", "--no-env-file"] : [];
+    const args = ["run", "--json", "-q", "/dev/fd/8", "--inputs=/dev/fd/9"];
+    const ran = spawnSync(process.execPath, [...runtime, CLI_ENTRY, ...args], {
+      cwd: tmp,
+      env: { HOME: tmp },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe", ...Array<"ignore">(5).fill("ignore"), ...pipes.map(({ fd }) => fd)],
+      timeout: 20_000,
+      killSignal: "SIGKILL",
+    });
+    for (const { pipe, fd } of pipes) {
+      pipe.close();
+      closeSync(fd);
+    }
+    expect([ran.status, ran.stdout], ran.stderr).toEqual([
+      0,
+      '{"format":"yian.cli.v1","output":{"topic":"clouds"},"status":"succeeded"}\n',
+    ]);
+  }, 25_000);
+});
+
 describe("childCommand", () => {
   test("a binary re-runs itself with the marker; a script passes its runtime flags and its path", () => {
     const args = ["run", "flow.yaml", "--json"];
@@ -2597,6 +2732,35 @@ describe("childCommand", () => {
   test("outside a binary, compiled is false", () => {
     expect(compiled).toBe(false);
   });
+});
+
+test.skipIf(process.platform === "win32")("the --json child gets a descriptor that FLOW or --inputs names, and no other", () => {
+  const fd = openSync(file("in.json", "{}"), "r");
+  const path = `/dev/fd/${fd}`;
+  const gets = (...args: string[]) => (childStdio(["run", "--json", ...args]) as unknown[])[fd] === fd;
+  try {
+    for (const args of [[path], ["-q", path], ["--", path], ["f.yaml", "--inputs", path], ["f.yaml", `--inputs=${path}`]]) {
+      expect(gets(...args), args.join(" ")).toBe(true);
+    }
+    for (const args of [
+      ["--input", `q=${path}`],
+      [`--input=q=${path}`],
+      ["-i", `q=${path}`],
+      ["-i", path],
+      ["--log", path],
+      [`--log=${path}`],
+      ["--model", path],
+      ["--fill", `a=${path}`],
+      ["--memory", `notes=${path}`],
+      ["--inputs", `./x${path}`],
+      ["--inputs", `${path}/x`],
+    ]) {
+      expect(gets("f.yaml", ...args), args.join(" ")).toBe(false);
+    }
+  } finally {
+    closeSync(fd);
+  }
+  expect(gets(path), "once it is closed").toBe(false);
 });
 
 describe("the entry's run --json", () => {

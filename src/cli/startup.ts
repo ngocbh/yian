@@ -10,7 +10,7 @@
 
 import { chmodSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import { knownCallTimeRequests } from "../compile/llm_cascade.ts";
@@ -439,25 +439,21 @@ export function decodeFlowText(bytes: Uint8Array, path: string): string {
  * `env` (the account's home directory when it is unset or empty).
  *
  * `~/.yian` and `~/.yian/runs` are created with mode 0700, or set to it if they exist; the run's
- * folder must be new and is created with mode 0700. The folder above each one created is synced.
- * The file itself is not created: the run log creates it exclusively, owner-only.
+ * folder must be new and is created with mode 0700, as a missing home and the folders above it are.
+ * The folder above each one created is synced. The file itself is not created: the run log creates
+ * it exclusively, owner-only.
  *
  * @throws {Error} When a directory can't be created, changed or synced, a non-directory holds the
  *   path of `~/.yian` or `~/.yian/runs`, or anything holds the run folder's path.
  */
 export function defaultRunLogPath(runId: string, env: Env): string {
-  const runsDir = defaultRunsDir(env);
+  // Resolved, so the first folder `mkdirSync` reports making is `dir` or above it.
+  const runsDir = resolve(defaultRunsDir(env));
   for (const dir of [dirname(runsDir), runsDir]) {
-    let made = true;
-    try {
-      mkdirSync(dir, { mode: 0o700 });
-    } catch (error) {
-      const taken = (error as NodeJS.ErrnoException).code === "EEXIST";
-      if (!taken || !statSync(dir, { throwIfNoEntry: false })?.isDirectory()) throw error;
-      made = false;
-    }
+    const first = mkdirSync(dir, { recursive: true, mode: 0o700 });
     chmodSync(dir, 0o700);
-    if (made) syncFolder(dirname(dir));
+    if (first === undefined) continue;
+    for (let made = dir; made !== dirname(first); made = dirname(made)) syncFolder(dirname(made));
   }
   return runLogPath(runsDir, runId);
 }

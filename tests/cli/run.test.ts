@@ -18,6 +18,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -943,6 +944,14 @@ describe("run outcomes", () => {
     expect(code).toBe(0);
     expect(stdout).toBe('{"topic":"clouds"}\n');
     expect(stderr).toContain("✓ echo");
+  });
+
+  test("a home folder that doesn't exist yet is made, private", async () => {
+    const home = join(tmp, "gone", "home");
+    const { io, stdout, stderr } = testIo({ HOME: home });
+    expect(await main(["run", file("flow.yaml", ECHO_FLOW), "--input", "topic=clouds"], io), stderr()).toBe(0);
+    expect(stdout()).toBe('{"topic":"clouds"}\n');
+    expect(statSync(home).mode & 0o777).toBe(0o700);
   });
 
   test("a string output prints as is", async () => {

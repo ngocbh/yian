@@ -376,8 +376,8 @@ export interface PipeOptions {
   readonly signal?: AbortSignal | undefined;
 }
 
-/** The most MiB read of a file: about the longest text Node holds. */
-const MAX_FILE_MIB = 512;
+/** The most MiB read of a file, as the longest text Node holds is just short of 512 MiB. */
+const MAX_FILE_MIB = 511;
 /** The most MiB read of a pipe, as one may never end. */
 const MAX_PIPE_MIB = 64;
 

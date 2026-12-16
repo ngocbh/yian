@@ -208,7 +208,8 @@ function parseHttpDate(text: string): number | null {
  *   refused.
  * - 401 auth, 402 quota, 403 permission, 404 not found, 408 timeout.
  * - 429: quota when the body says "insufficient_quota", "usage_limit_reached" or
- *   "usage_not_included", else rate limit.
+ *   "usage_not_included"; context length when it says that the request itself is over the limit
+ *   (`isOverLimit`); else rate limit.
  * - 529, or a 503 whose body says "overloaded": overloaded.
  * - Any other 5xx: server.
  * - 3xx: redirect.
@@ -235,7 +236,8 @@ export function kindForStatus(status: number, body: string): ErrorKind {
     case 408:
       return "timeout";
     case 429:
-      return QUOTA_CODES.some((code) => lowered.includes(code)) ? "quota" : "rate_limit";
+      if (QUOTA_CODES.some((code) => lowered.includes(code))) return "quota";
+      return isOverLimit(body) ? "context_length" : "rate_limit";
     case 529:
       return "overloaded";
   }
@@ -249,6 +251,16 @@ export function kindForStatus(status: number, body: string): ErrorKind {
   if (status >= 400 && status < 500) return "bad_request";
   // A 1xx or 2xx never reaches here from the executor; treat it as a broken reply.
   return "protocol";
+}
+
+/**
+ * Return whether a rate-limit error's `text` says that the request alone is over the account's
+ * limit, so it can't succeed at any time: OpenAI's "Request too large for <model> ... The input or
+ * output tokens must be reduced in order to run successfully."
+ */
+export function isOverLimit(text: string): boolean {
+  const lowered = text.toLowerCase();
+  return lowered.includes("request too large") && lowered.includes("must be reduced");
 }
 
 /** Return whether a JSON error body names a content-filter code in one of the fields providers use. */
@@ -290,8 +302,8 @@ export interface ErrorFromResponseOptions {
  * Build the error for a non-2xx HTTP reply; `body` must already be stripped of
  * credentials. The kind comes from `kindForStatus`. `retryable` follows openai's
  * `_should_retry`: a finite retry-after over `MAX_RETRY_AFTER_SECONDS` refuses, then
- * `x-should-retry` decides, then a quota or refused error refuses, then 408, 409, 429 and 5xx
- * retry.
+ * `x-should-retry` decides, then a quota, context-length or refused error refuses, then 408, 409,
+ * 429 and 5xx retry.
  */
 export function errorFromResponse(
   status: number,
@@ -335,7 +347,7 @@ function isRetryable(status: number, kind: ErrorKind, headers: Headers, retryAft
   const shouldRetry = headers.get("x-should-retry");
   if (shouldRetry === "true") return true;
   if (shouldRetry === "false") return false;
-  if (kind === "quota" || kind === "refused") return false;
+  if (kind === "quota" || kind === "context_length" || kind === "refused") return false;
   return [408, 409, 429].includes(status) || status >= 500;
 }
 

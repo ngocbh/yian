@@ -39,6 +39,7 @@ import {
 } from "../../src/llm/messages.ts";
 import { OpenAIChat, PROTOCOL } from "../../src/llm/protocols/openai_chat.ts";
 import type { JsonObject, JsonValue } from "../../src/typesys/json.ts";
+import { LIMIT_REACHED, TOO_LARGE } from "./request_errors.ts";
 
 const USAGE: JsonObject = {
   prompt_tokens: 21,
@@ -822,6 +823,21 @@ describe("error chunks", () => {
     const forbidden = await failure([errorChunk({ code: 403, message: "Forbidden." })]);
     expect(forbidden.kind).toBe("permission");
     expect(forbidden.message).toBe("xai stream failed (permission): Forbidden.");
+  });
+
+  test("a rate limit for a request over the account's limit is context_length, as on the HTTP path", async () => {
+    for (const code of ["rate_limit_exceeded", 429]) {
+      const error = await failure([errorChunk({ code, type: "tokens", message: TOO_LARGE })]);
+      expect(error.kind).toBe("context_length");
+      expect(error.retryable).toBe(false);
+      expect(error.message).toBe(`xai stream failed (context_length): ${TOO_LARGE}`);
+      const passing = await failure([errorChunk({ code, type: "tokens", message: LIMIT_REACHED })]);
+      expect(passing.kind).toBe("rate_limit");
+      expect(passing.retryable).toBe(true);
+    }
+    // The text alone decides nothing.
+    const error = await failure([errorChunk({ code: "server_error", message: TOO_LARGE })]);
+    expect(error.kind).toBe("server");
   });
 
   test("codes that aren't strings or ints in 400-599, and no code, are server errors", async () => {

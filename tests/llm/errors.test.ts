@@ -13,6 +13,8 @@ import {
   type ErrorKind,
 } from "../../src/llm/errors.ts";
 import { REDACTED, redactKeys } from "../../src/llm_clients/redact.ts";
+import type { JsonObject } from "../../src/typesys/json.ts";
+import { LIMIT_REACHED, TOO_LARGE } from "./request_errors.ts";
 
 /** Return the error for a reply from provider `p` with `status`, header record `headers` and `body`. */
 function reply(status: number, headers: Record<string, string> = {}, body = "") {
@@ -227,6 +229,39 @@ describe("kinds", () => {
       "protocol",
     ]);
     expect(Object.isFrozen(ERROR_KINDS)).toBe(true);
+  });
+});
+
+/** Return `error` wrapped as the body of an HTTP reply. */
+function errorBody(error: JsonObject): string {
+  return JSON.stringify({ error });
+}
+
+describe("a request over the account's limit", () => {
+  const body = JSON.stringify({ error: { message: TOO_LARGE, type: "tokens", param: null, code: "rate_limit_exceeded" } });
+
+  test("OpenAI's 429 is context_length, not retried, with the provider's text", () => {
+    const err = reply(429, {}, body);
+    expect(err.kind).toBe("context_length");
+    expect(err.retryable).toBe(false);
+    expect(err.message).toBe(`p returned HTTP 429 (context_length): ${TOO_LARGE}`);
+    // A wait doesn't help, and only the server's own word brings a retry, as for a quota.
+    expect(reply(429, { "retry-after": "5" }, body).retryable).toBe(false);
+    expect(reply(429, { "x-should-retry": "true" }, body).retryable).toBe(true);
+  });
+
+  test("a 429 for a limit that passes stays rate_limit and is retried", () => {
+    const passing = [LIMIT_REACHED, "Request too large for this minute.", "The output tokens must be reduced."];
+    for (const message of passing) {
+      const err = reply(429, {}, JSON.stringify({ error: { message, type: "tokens", code: "rate_limit_exceeded" } }));
+      expect([message, err.kind, err.retryable]).toEqual([message, "rate_limit", true]);
+    }
+  });
+
+  test("a spent quota wins, and the same text on other statuses changes nothing", () => {
+    expect(kindForStatus(429, errorBody({ message: TOO_LARGE, code: "insufficient_quota" }))).toBe("quota");
+    const others = [400, 401, 403, 413, 500].map((status) => kindForStatus(status, body));
+    expect(others).toEqual(["bad_request", "auth", "permission", "bad_request", "server"]);
   });
 });
 

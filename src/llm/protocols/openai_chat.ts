@@ -68,6 +68,7 @@ import {
   eventData,
   holdReasoning,
   httpCodeKind,
+  namedCodeKind,
   notIntMessage,
   OPENAI_STREAM_ERROR_KINDS,
   tokenCount,
@@ -79,8 +80,7 @@ import {
 export const PROTOCOL = "openai_chat";
 // The wire field a reasoning record names when its text may be echoed.
 const ECHOED_FIELD = "reasoning_content";
-// Error chunk codes: the OpenAI stream table, plus OpenRouter's content filter codes. Any other
-// code, or none, is a server error.
+// Error chunk codes: the OpenAI stream table, plus OpenRouter's content filter codes.
 const CHUNK_ERROR_KINDS: ReadonlyMap<string, ErrorKind> = new Map<string, ErrorKind>([
   ...OPENAI_STREAM_ERROR_KINDS,
   ["content_filter", "refused"],
@@ -454,12 +454,9 @@ export class OpenAIChat implements SseProtocol {
     const message = typeof rawMessage === "string" ? rawMessage : "";
     const code = error["code"];
     // Classified as the HTTP path classifies the same body, so a content-filter code in it counts.
-    let kind = httpCodeKind(code, { error });
-    if (kind === null) {
-      // An error without a string code may still name its kind in `type` (`invalid_request_error`).
-      const name = typeof code === "string" ? code : error["type"];
-      kind = (typeof name === "string" ? CHUNK_ERROR_KINDS.get(name) : undefined) ?? "server";
-    }
+    // An error without a string code may still name its kind in `type` (`invalid_request_error`).
+    const name = typeof code === "string" ? code : error["type"];
+    const kind = httpCodeKind(code, { error }) ?? namedCodeKind(CHUNK_ERROR_KINDS, name, message);
     return new ProviderError(kind, `${this.provider} stream failed (${kind}): ${message || "no message"}`);
   }
 

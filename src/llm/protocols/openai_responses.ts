@@ -62,6 +62,7 @@ import {
 import {
   checkMedia,
   eventData,
+  namedCodeKind,
   notIntMessage,
   OPENAI_STREAM_ERROR_KINDS,
   tokenCount,
@@ -443,9 +444,9 @@ export class OpenAIResponses implements SseProtocol {
   #streamFailure(error: JsonObject): ProviderError {
     // An error without a string code may still name its kind in `type` (`invalid_request_error`).
     const code = typeof error["code"] === "string" ? error["code"] : error["type"];
-    const kind = (typeof code === "string" ? OPENAI_STREAM_ERROR_KINDS.get(code) : undefined) ?? "server";
     const rawMessage = error["message"];
     const message = typeof rawMessage === "string" && rawMessage ? rawMessage : "no message";
+    const kind = namedCodeKind(OPENAI_STREAM_ERROR_KINDS, code, message);
     const prefix = this.subscription ? "OpenAI subscription" : this.provider;
     return new ProviderError(kind, `${prefix} stream failed (${kind}): ${message}`);
   }

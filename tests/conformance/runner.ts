@@ -3957,7 +3957,9 @@ function againRead(entries: readonly Value[][], entry: Value[] | undefined): Val
  * Return how the resume of a cut after record `k` of `records`, run `runId`'s, names the calls the uncut run
  * made after it. An agent cut off after its start's `llm_config` step records another as it starts again, and
  * a `calls_started` step for each call it sends again (`resent` counts them by node), so each of its
- * later steps is as many higher, and a call id holds its reply's step.
+ * later steps is as many higher, and a call id holds its reply's step. One that opens interrupted records no
+ * other `llm_config` step, unless its output is structured and it called a model. Either way it calls no
+ * model again, so it has no later call to name.
  */
 function renumbered(records: readonly RecordEnvelope[], k: number, runId: string, resent: ReadonlyMap<string, number>): CallIds {
   // Each running agent's last step, once this start of it recorded its config.

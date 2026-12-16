@@ -3,14 +3,16 @@
  * each declared input bound as the node bound it at that start, its output and an AGENT's new
  * messages as its success accepted them (derived ones rebuilt), a failure and a route's case. A
  * memory input reads as the value the run recorded, never from its store. When the recorded flow
- * no longer loads, what the log holds still reads, and the rest is `null` with the reason.
+ * no longer loads, what the log holds still reads, and the rest is `null` with the reason. `nodeViews`
+ * gives the same view of each of many attempts, in one replay.
  */
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 
 import { ComposedFlow } from "../src/compose/build/pipeline.ts";
 import { loadFlow } from "../src/compose/loader.ts";
@@ -20,14 +22,17 @@ import {
   advance,
   cancel,
   complete,
+  interrupt,
   type NodeView,
   nodeView,
+  type NodeViewOptions,
+  nodeViews,
   pendingCalls,
   runFlow,
   type RunFlowOptions,
   send,
 } from "../src/run.ts";
-import { iterRunRecords } from "../src/runtime/log.ts";
+import { iterRunRecords, MemoryRunLog } from "../src/runtime/log.ts";
 import { pending } from "../src/tools/context.ts";
 import { FunctionTool } from "../src/tools/function_tools.ts";
 import { MemoryRef } from "../src/typesys/values.ts";
@@ -63,6 +68,16 @@ function values(view: NodeView, side: "inputs" | "outputs") {
   expect(list).not.toBeNull();
   for (const each of list!) expect(each.missing).toBeNull();
   return list!.map(({ name, type, value }) => [name, type, value]);
+}
+
+/** Every view `nodeViews` gives of the log at `log`, in its order; asserts each is what `nodeView` gives. */
+async function everyView(log: string, options: NodeViewOptions = { env }): Promise<NodeView[]> {
+  const views: NodeView[] = [];
+  await nodeViews(log, (view) => views.push(view), options);
+  const starts = [...iterRunRecords(log)].filter(({ kind }) => kind === "node_started");
+  expect(views).toHaveLength(starts.length);
+  for (const view of views) expect(view).toEqual(await nodeView(log, view.nodeId, view.attempt, options));
+  return views;
 }
 
 const TOTALS = `
@@ -357,6 +372,87 @@ output: \${helper.output}
   const end = await nodeView(log, "helper/shout#0/__end__", 1, { env });
   expect(values(end, "inputs")).toEqual([["result", "str", "HI"]]);
   expect(values(end, "outputs")).toEqual([["output", "str", "HI"]]);
+  // The call's flow grew from the agent, which went on.
+  expect((await everyView(log)).map(({ nodeId, status }) => [nodeId, status])).toEqual([
+    ["__start__", "succeeded"],
+    ["helper/shout#0/__start__", "succeeded"],
+    ["helper/shout#0/loud", "succeeded"],
+    ["helper/shout#0/__end__", "succeeded"],
+    ["helper", "succeeded"],
+    ["__end__", "succeeded"],
+  ]);
+});
+
+const ASKING = `
+id: asking
+name: asking
+llm_config: {provider: openai, model: test-model}
+input:
+  steer: !Inbox(str)
+  other: !Inbox(str)
+defs:
+  check:
+    description: Ask and check.
+    input:
+      text: !str
+    nodes:
+      asked: {kind: call, call: ask, input: {prompt: "\${input.text}"}}
+      checked:
+        kind: code
+        input: {answer: !str "\${asked.output}"}
+        output: !str
+        code: |
+          if (inputs.answer === "no") throw new Error("it said no");
+          return inputs.answer;
+    output: \${checked.output}
+nodes:
+  helper:
+    kind: agent
+    prompt: go
+    steer_inbox: \${input.steer}
+    tools: [check]
+    output: !Optional(str)
+  # Its id starts as the agent's does.
+  helpers:
+    kind: call
+    call: take
+    input: {from: "\${input.other}", take: all}
+output: {helper: "\${helper.output}", helpers: "\${helpers.output.events}"}
+`;
+
+test("a flow call that fails or is interrupted ends the nodes under it alone: its agent, and any other node, go on", async () => {
+  const tools = { ask: () => pending() };
+  const asking = async () => {
+    const model = new ScriptedModel([callReply(["check", { text: "ok?" }, "c1"]), textReply("done")]);
+    const { log, result } = await run(ASKING, {}, { tools, models: serving(model, env) });
+    expect(result.status, result.failure?.message).toBe("waiting");
+    return { log, go: () => advance({ log, env, tools, models: serving(model, env) }) };
+  };
+  /** The status of each node at the log's end, and of those that ended, when. */
+  const statuses = async (log: string) =>
+    Object.fromEntries((await everyView(log)).map(({ nodeId, status, endedAt }) => [nodeId.replace("helper/check#0/", "/"), [status, endedAt]]));
+  const ended = (log: string, kind: string, nodeId: string | null) => at(log, kind, nodeId);
+
+  const failed = await asking();
+  await complete(failed.log, pendingCalls(failed.log)[0]!.callId, { output: "no" }, { env });
+  expect((await failed.go()).status).toBe("waiting");
+  expect(await statuses(failed.log)).toMatchObject({
+    "/asked": ["succeeded", ended(failed.log, "node_succeeded", "helper/check#0/asked")],
+    "/checked": ["failed", ended(failed.log, "node_failed", "helper/check#0/checked")],
+    helper: ["succeeded", ended(failed.log, "node_succeeded", "helper")],
+    helpers: ["waiting", null],
+  });
+
+  const stopped = await asking();
+  await interrupt(stopped.log, "steer", { env });
+  const cut = ended(stopped.log, "interrupted", null);
+  expect(await statuses(stopped.log)).toMatchObject({ "/asked": ["ended", cut], helper: ["waiting", null], helpers: ["waiting", null] });
+  expect((await stopped.go()).status).toBe("waiting");
+  expect(await statuses(stopped.log)).toMatchObject({
+    "/asked": ["ended", cut],
+    helper: ["succeeded", ended(stopped.log, "node_succeeded", "helper")],
+    helpers: ["waiting", null],
+  });
 });
 
 const PLACE = `
@@ -434,6 +530,10 @@ test("a take waits until a send wakes it, and its events are rebuilt from the se
   const view = await nodeView(log, "heard", 1, { env });
   expect([view.status, view.endedAt]).toEqual(["succeeded", at(log, "node_succeeded", "heard")]);
   expect(view.outputs.map(({ name, value }) => [name, value])).toEqual([["output", { events: ["hi"], closed: false }]]);
+  // Woken, and not yet ended.
+  const woken = [...iterRunRecords(log)].find(({ kind }) => kind === "node_woken")!;
+  writeFileSync(log, readFileSync(log, "utf8").split("\n").slice(0, woken.seq + 1).join("\n") + "\n");
+  expect((await everyView(log)).at(-1)).toMatchObject({ nodeId: "heard", status: "running", endedAt: null });
 });
 
 test("a node the run's cancel ends has ended, at the cancel's time", async () => {
@@ -544,6 +644,8 @@ output: \${second.output}
   expect([retried.attempt, retried.status, retried.startedAt]).toEqual([2, "succeeded", restarted]);
   expect(values(retried, "inputs")).toEqual([["n", "int", 2n]]);
   expect(values(retried, "outputs")).toEqual([["output", "int", 4n]]);
+  const seconds = (await everyView(log)).filter(({ nodeId }) => nodeId === "second");
+  expect(seconds).toEqual([crashed, retried]);
 });
 
 test("with the code root gone, a recorded value reads; inputs and derived values are null with why", async () => {
@@ -595,6 +697,7 @@ output: \${wrap.output}
   // A child START's commit holds no value, only the commits its binding read.
   const start = await nodeView(log, "wrap/__start__", 1, { env });
   expect(start.outputs).toEqual([{ name: "output", type: null, value: null, missing: view.missing }]);
+  expect((await everyView(log)).map(({ missing }) => missing)).toEqual(Array(7).fill(view.missing));
 });
 
 test("an attempt the log doesn't hold is refused", async () => {
@@ -719,6 +822,7 @@ test("a recorded flow that compiles to another fingerprint reads from the record
   expect(view.missing).toContain("fingerprint");
   expect([view.kind, view.inputs, view.status]).toEqual([null, null, "succeeded"]);
   expect(view.outputs).toEqual([{ name: "output", type: null, value: 12n, missing: null }]);
+  expect(await everyView(log)).toContainEqual(view);
 });
 
 test("a run whose flow was built in code reads with it as flow, and without it says to pass it", async () => {
@@ -726,5 +830,154 @@ test("a run whose flow was built in code reads with it as flow, and without it s
   const log = runLog();
   await runFlow(built, { price: 10, note: "tea" }, { env, log });
   expect(values(await nodeView(log, "total", 1, { env, flow: built }), "outputs")).toEqual([["output", "int", 12n]]);
-  await expect(nodeView(log, "total", 1, { env })).rejects.toThrow("pass it to nodeView as flow");
+  expect(await everyView(log, { env, flow: built })).toHaveLength(4);
+  const refusal = "this run's flow was built in code; pass it as flow";
+  await expect(nodeView(log, "total", 1, { env })).rejects.toThrow(refusal);
+  await expect(nodeViews(log, () => {}, { env })).rejects.toThrow(refusal);
+});
+
+const CONFORMANCE = fileURLToPath(new URL("./conformance", import.meta.url));
+
+/** The golden logs of the conformance cases, as `<group>/<case>.log.jsonl`. */
+const GOLDEN = readdirSync(join(CONFORMANCE, "cases"), { recursive: true, encoding: "utf8" })
+  .filter((name) => name.endsWith(".log.jsonl"))
+  .sort();
+
+/** Write the golden log `name` to a fresh run folder, with values for those it masks (`masked` in the runner); return its path and the run's environment. */
+function goldenLog(name: string) {
+  const log = runLog();
+  const time = "2026-01-02T03:04:05.678Z";
+  const text = readFileSync(join(CONFORMANCE, "cases", name), "utf8")
+    .replaceAll('"key":"system.today","kind":"date","node_id":"__start__","value":"<masked>"', '"key":"system.today","kind":"date","node_id":"__start__","value":"2026-01-02"')
+    .replaceAll('"dir":"<masked>"', `"dir":${JSON.stringify(CONFORMANCE)}`)
+    .replaceAll("<masked>", time);
+  writeFileSync(log, text);
+  const { defaults } = JSON.parse(text.slice(0, text.indexOf("\n"))).payload as { defaults: Record<string, number> };
+  const vars = Object.fromEntries(Object.entries(defaults).map(([key, value]) => [`YIAN_${key}`, String(value)]));
+  return { log, env: hostEnv(root, vars) };
+}
+
+test.each(GOLDEN)("nodeViews gives each attempt of a conformance log what nodeView gives: %s", async (name) => {
+  const { log, env } = goldenLog(name);
+  const views = await everyView(log, { env });
+  // Each is rebuilt through the flow, but for the cases whose tool module isn't in the fixtures: from the records alone.
+  expect(views.filter(({ kind }) => kind === null)).toEqual(name.includes("/tool_modules__") ? views : []);
+});
+
+test("nodeViews replays the log once, and gives each view at the record that ended its attempt", async () => {
+  const { log } = await run(COUNTDOWN, { start: 2 });
+  const replays = spyOn(MemoryRunLog, "fromRecords");
+  try {
+    const views: NodeView[] = [];
+    await nodeViews(log, (view) => views.push(view), { env });
+    expect(replays).toHaveBeenCalledTimes(1);
+    const ends = [...iterRunRecords(log)].filter(({ kind }) => kind === "node_succeeded" || kind === "node_expanded");
+    expect(views.map(({ nodeId, endedAt }) => [nodeId, endedAt])).toEqual(ends.map(({ nodeId, at }) => [nodeId, at]));
+  } finally {
+    replays.mockRestore();
+  }
+});
+
+test("nodeViews reads the attempts asked for, each once, and no further than the last of them", async () => {
+  const { log } = await run(TOTALS, { price: 10, note: "tea" });
+  const read = async (...attempts: [string, number][]) => {
+    const views: NodeView[] = [];
+    await nodeViews(log, (view) => views.push(view), { env, attempts: attempts.map(([nodeId, attempt]) => ({ nodeId, attempt })) });
+    return views;
+  };
+  const [total, summary] = [await nodeView(log, "total", 1, { env }), await nodeView(log, "summary", 1, { env })];
+  // In the log's order.
+  expect(await read(["summary", 1], ["total", 1], ["summary", 1])).toEqual([total, summary]);
+  expect(await read()).toEqual([]);
+  await expect(read(["total", 1], ["total", 2])).rejects.toThrow("has no attempt 2 of node 'total'");
+  await expect(read(["total", 1.5])).rejects.toThrow("attempt must be a positive integer");
+
+  // The record after `total` ended is now one the replay refuses: its success again.
+  const lines = readFileSync(log, "utf8").split("\n");
+  const ended = [...iterRunRecords(log)].find(({ kind, nodeId }) => kind === "node_succeeded" && nodeId === "total")!;
+  lines[ended.seq + 1] = lines[ended.seq]!.replace(`"seq":${ended.seq}`, `"seq":${ended.seq + 1}`);
+  writeFileSync(log, lines.join("\n"));
+  expect(await read(["total", 1])).toEqual([total]);
+  const views: NodeView[] = [];
+  await expect(nodeViews(log, (view) => views.push(view), { env })).rejects.toThrow(RangeError);
+  expect(views.map(({ nodeId }) => nodeId)).toEqual(["__start__", "total"]);
+});
+
+test("what nodeViews' callback throws ends the replay", async () => {
+  const { log } = await run(TOTALS, { price: 10, note: "tea" });
+  let views = 0;
+  const reading = nodeViews(
+    log,
+    () => {
+      views++;
+      throw new Error("seen enough");
+    },
+    { env },
+  );
+  await expect(reading).rejects.toThrow("seen enough");
+  expect(views).toBe(1);
+});
+
+/** Two MAPs over each of two lists, the run's input and a node's output, and an END that reads them too. */
+const SHARED_LISTS = `
+id: shared_lists
+name: shared_lists
+input:
+  teams: !list(list(str))
+defs:
+  greet:
+    input:
+      team: !list(str)
+    nodes:
+      line:
+        kind: code
+        input:
+          team: \${input.team}
+        output: !list(str)
+        code: return inputs.team.map((name) => "hi " + name)
+    output: \${line.output}
+nodes:
+  sorted:
+    kind: code
+    input:
+      teams: \${input.teams}
+    output: !list(list(str))
+    code: return inputs.teams.toReversed()
+  given: {kind: map, over: "\${input.teams}", call: greet, input: {team: "\${item}"}}
+  given_again: {kind: map, over: "\${input.teams}", call: greet, input: {team: "\${item}"}, depends_on: [given]}
+  made: {kind: map, over: "\${sorted.output}", call: greet, input: {team: "\${item}"}}
+  made_again: {kind: map, over: "\${sorted.output}", call: greet, input: {team: "\${item}"}, depends_on: [made]}
+output:
+  teams: \${input.teams}
+  sorted: \${sorted.output}
+  given: \${given_again.output}
+  made: \${made_again.output}
+`;
+
+/** Change `value` in place, at every depth. */
+function scramble(value: unknown): void {
+  if (typeof value !== "object" || value === null) return;
+  for (const part of Object.values(value)) scramble(part);
+  if (Array.isArray(value)) value.splice(0, 1, "changed", "changed");
+  else for (const key of Object.keys(value)) (value as Record<string, unknown>)[key] = "changed";
+}
+
+test("a callback that changes a view's values in place changes no later view", async () => {
+  const { log, result } = await run(SHARED_LISTS, { teams: [["bo", "cy"], ["di"]] });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  const views = await everyView(log);
+  const shown = (view: NodeView) => view.nodeId === "given" || view.nodeId === "made_again";
+  expect(views.filter(shown).map((view) => values(view, "inputs"))).toEqual([
+    [["over", "list(list(str))", [["bo", "cy"], ["di"]]]],
+    [["over", "list(list(str))", [["di"], ["bo", "cy"]]]],
+  ]);
+  for (const side of ["inputs", "outputs"] as const) {
+    const seen: NodeView[] = [];
+    const change = (view: NodeView) => {
+      seen.push(structuredClone(view));
+      for (const { value } of view[side]!) scramble(value);
+    };
+    await nodeViews(log, change, { env });
+    expect(seen).toEqual(views);
+  }
 });

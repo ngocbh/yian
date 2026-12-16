@@ -13,6 +13,7 @@ import { setTimeout as sleepMs } from "node:timers/promises";
 import { afterAll, describe, expect, test } from "bun:test";
 
 import type { CompiledFlow } from "../../src/compile/model.ts";
+import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { ModelCallFinished, ModelCallStarted, NodeStarted, NodeSucceeded, type RunEvent, ToolCallStarted } from "../../src/events.ts";
 import { ApiKeyCredentials, ConnectionFault, ConnectionStore, OAuthCredentials } from "../../src/llm_clients/auth/index.ts";
@@ -20,7 +21,7 @@ import { ConnectionUnavailable } from "../../src/llm_clients/index.ts";
 import { chatModelFromConfig, type ModelAccess } from "../../src/llm_clients/factory.ts";
 import type { AgentNode } from "../../src/nodes/agent/node.ts";
 import type { CallNode } from "../../src/nodes/call/node.ts";
-import { advance, agentCall, backgroundCalls, cancel, complete, inspectRun, interrupt, pendingCalls, release, replayRunLog, runFlow, type RunFlowOptions, send } from "../../src/run.ts";
+import { advance, agentCall, backgroundCalls, cancel, complete, inspectRun, interrupt, pendingCalls, release, replayRunLog, runFlow, type RunFlowOptions, type RunResult, send } from "../../src/run.ts";
 import { MemoryRunLog, NodeStepRecord, NodeWokenRecord, readRunLog, RunResumedRecord, type RunLog, type RunRecord } from "../../src/runtime/log.ts";
 import { pending } from "../../src/tools/context.ts";
 import { FunctionTool } from "../../src/tools/function_tools.ts";
@@ -776,17 +777,19 @@ describe("a name that now gives another provider than the agent's config says", 
   const START = { connection: "work", provider: "openai" };
   const OTHER = "llm_config.connection: connection 'work' is a connection of provider vllm, not openai";
 
-  /**
-   * Run agents with `configs` after one on `first`, which says "work", `llmConfig` the run's start and `layer` their
-   * flow's, calling `change` before its request goes out; return what the run ended as, or what stopped it, and its
-   * options.
-   */
-  async function changedAfter(
+  /** As `changedIn`, for agents with `configs` run after one on `first`, `layer` their flow's. */
+  const changedAfter = async (
     change: (rig: Rig) => Promise<void>,
     configs: string[],
     llmConfig: Record<string, string> | null = null,
     layer: string | null = null,
-  ) {
+  ) => changedIn(change, await agentsOf(layer, "{connection: first}", ...configs), llmConfig);
+
+  /**
+   * Run `flow`, whose first agent is on `first` and says "work", `llmConfig` the run's start, calling `change` before
+   * that agent's request goes out; return what the run ended as, or what stopped it, and its options.
+   */
+  async function changedIn(change: (rig: Rig) => Promise<void>, flow: ComposedFlow, llmConfig: Record<string, string> | null = null) {
     const rig = new Rig();
     await rig.save("first", "sk-a");
     await rig.save("work", "sk-b");
@@ -798,7 +801,6 @@ describe("a name that now gives another provider than the agent's config says", 
       return model;
     };
     const options = { log: rig.log, env: rig.env, models: { ...models, createModel } };
-    const flow = await agentsOf(layer, "{connection: first}", ...configs);
     const ended = await runFlow(flow, {}, { ...options, llmConfig }).catch((error: unknown) => error);
     return { rig, models, ended, options };
   }
@@ -819,14 +821,111 @@ describe("a name that now gives another provider than the agent's config says", 
     expect(models.requests.map(keyOf)).toEqual(["sk-a", "sk-d"]);
   });
 
-  test("stops the run for a call-time agent whose provider is the run start's, and goes on rebound to one of its own", async () => {
-    const { rig, models, ended, options } = await changedAfter(swap, ["{model: !str '${a0.output}'}"], START);
+  // A call-time agent's, where no value can change the two: its model is the first agent's answer.
+  const MODEL = "model: !str '${a0.output}'";
+  const known: [string, string, Record<string, string> | null, string | null][] = [
+    ["the run start gives both", `{${MODEL}}`, START, null],
+    ["its own layer writes both", `{connection: work, provider: openai, ${MODEL}}`, null, null],
+    ["its flow's layer writes both", `{${MODEL}}`, null, "{connection: work, provider: openai}"],
+    ["its own layer writes the provider, and the run start gives the connection", `{provider: openai, ${MODEL}}`, { connection: "work" }, null],
+    ["its flow's layer writes the provider, and the run start gives both", `{${MODEL}}`, START, "{provider: openai}"],
+    ["its own layer writes the provider, and its flow's the connection", `{provider: openai, ${MODEL}}`, null, "{connection: work}"],
+  ];
+
+  test.each(known)("stops the run for a call-time agent, and goes on rebound to one of its own: %s", async (_, config, start, layer) => {
+    const { rig, models, ended, options } = await changedAfter(swap, [config], start, layer);
     expect(ended).toMatchObject({ code: "provider.connection_changed", connection: "work", provider: "openai", recordedId: null });
     expect((ended as ConnectionFault).message).toBe(`node 'a1' ${OTHER}`);
     expect(inspectRun(rig.log).status).toBe("stopped");
     await rig.save("spare", "sk-d");
     const result = await advance({ ...options, rebind: { work: "spare" } });
     expect(result.status, result.failure?.message).toBe("succeeded");
+    expect(models.requests.map(keyOf)).toEqual(["sk-a", "sk-d"]);
+  });
+
+  /** Expect a run of `flow` to be refused as it starts, for the agent at `path`, with no log and nothing sent. */
+  async function refusedAtStart(flow: ComposedFlow, path: string, llmConfig: Record<string, string> | null = null) {
+    const rig = new Rig();
+    await rig.save("first", "sk-a");
+    await rig.save("work", "sk-b", { provider: "vllm", endpoint: "https://gpu.example/v1", model: "qwen" });
+    const models = recording(rig.env, answers("work"));
+    const error = (await rejected(runFlow(flow, {}, { log: rig.log, env: rig.env, models, llmConfig }))) as Error;
+    expect(error).toBeInstanceOf(RangeError);
+    expect(error).not.toBeInstanceOf(ConnectionFault);
+    expect(error.message).toBe(`Agent '${path}': connection 'work' is a connection of provider vllm, not openai`);
+    expect([existsSync(rig.log), models.requests]).toEqual([false, []]);
+  }
+
+  test.each(known)("refuses the run where it is so as the run starts: %s", async (_, config, start, layer) => {
+    await refusedAtStart(await agentsOf(layer, "{connection: first}", config), "a1", start);
+  });
+
+  /** A flow whose agent `node`, in the flow `child`, is on `work`, its model an input of that flow. */
+  const calling = (node: string, config = "{connection: work, provider: openai, model: '${input.m}'}") =>
+    loadFlow(`id: f
+name: f
+input: {models: !list(str) [gpt-y], go: !bool false}
+defs:
+  child:
+    description: Answer.
+    input: {m: !str }
+    nodes:
+      a: {kind: agent, prompt: hi, llm_config: ${config}}
+    output: \${a.output}
+nodes:
+  a0: {kind: agent, prompt: hi, llm_config: {connection: first}}
+  ${node}
+output: \${c.output}
+`);
+  const inside: [string, string, string][] = [
+    ["a flow the run's calls", "c: {kind: call, call: child, input: {m: gpt-y}, depends_on: [a0]}", "c/a"],
+    ["a flow a map calls for each item", "c: {kind: map, over: '${input.models}', call: child, input: {m: '${item}'}, depends_on: [a0]}", "c/a"],
+    // Its model is known as the run starts, so it is a static agent.
+    ["the run's flow, where an input gives the model", "c: {kind: agent, prompt: hi, llm_config: {connection: work, provider: openai, model: '${input.models[0]}'}, depends_on: [a0]}", "c"],
+  ];
+  const tool = "c: {kind: agent, prompt: hi, tools: [child], llm_config: {connection: first}, depends_on: [a0]}";
+
+  test.each([...inside, ["a flow an agent has as a tool", tool, "c/child/a"]])("refuses the run for an agent in %s", async (_, node, path) => {
+    await refusedAtStart(await calling(node), path);
+  });
+
+  test.each(inside)("stops the run for an agent in %s, and goes on rebound to one of its own", async (_, node) => {
+    const { rig, models, ended, options } = await changedIn(swap, await calling(node));
+    expect(ended).toMatchObject({ code: "provider.connection_changed", connection: "work", provider: "openai" });
+    await rig.save("spare", "sk-d");
+    const result = await advance({ ...options, rebind: { work: "spare" } });
+    expect(result.status, result.failure?.message).toBe("succeeded");
+    expect(models.requests.map((sent) => [keyOf(sent), sent.body["model"]])).toEqual([["sk-a", "gpt-x"], ["sk-d", "gpt-y"]]);
+  });
+
+  // As a static agent there always has: both are checked wherever they are written.
+  test.each([
+    ["a static agent", "{connection: work, provider: openai}"],
+    ["a call-time one", undefined],
+  ])("refuses the run for %s in a branch that it wouldn't take, and goes on past one that moved since", async (_, config) => {
+    const flow = await calling(
+      `gate: {kind: case, cases: [{when: input.go, then: taken}], else: other, depends_on: [a0]}
+  taken: {kind: call, call: child, input: {m: gpt-y}}
+  other: {kind: code, output: !str , code: "return 'other'"}
+  c: {kind: code, input: {said: "\${gate.output}"}, output: !str , code: "return inputs.said"}`,
+      config,
+    );
+    await refusedAtStart(flow, "taken/a");
+    expect(((await changedIn(swap, flow)).ended as RunResult).output).toBe("other");
+  });
+
+  test("checks a name with no connection as the run starts only once the agent does", async () => {
+    const rig = new Rig();
+    await rig.save("first", "sk-a");
+    const models = recording(rig.env, answers("work"));
+    const options = { log: rig.log, env: rig.env, models };
+    const flow = await agentsOf(null, "{connection: first}", `{connection: work, provider: openai, ${MODEL}}`);
+    expect(await rejected(runFlow(flow, {}, options))).toMatchObject({ code: "provider.connection_missing", connection: "work" });
+    await rig.save("work", "sk-b", { provider: "vllm", endpoint: "https://gpu.example/v1", model: "qwen" });
+    expect(await rejected(advance(options))).toMatchObject({ code: "provider.connection_changed", connection: "work", provider: "openai" });
+    await rig.store.remove("work");
+    await rig.save("work", "sk-d");
+    expect((await advance(options)).status).toBe("succeeded");
     expect(models.requests.map(keyOf)).toEqual(["sk-a", "sk-d"]);
   });
 
@@ -859,12 +958,12 @@ describe("a name that now gives another provider than the agent's config says", 
     expect(models.requests.map(keyOf)).toEqual(["sk-a", "sk-b", "sk-d"]);
   });
 
-  // No rebind can end these: the flow of a call-time agent asks for the provider itself.
+  // Run start couldn't check these, so it may be the flow that is wrong.
   test.each([
-    ["a call-time agent whose own layer asks for the provider", "{connection: !str '${a0.output}', provider: openai}", null, null],
-    ["a call-time one whose flow's does", "{model: !str '${a0.output}'}", START, "{provider: openai}"],
-  ])("fails %s, at the field, and runs no other", async (_, config, start, layer) => {
-    const { rig, models, ended } = await changedAfter(swap, [config], start, layer);
+    ["whose own layer writes the provider", "{connection: !str '${a0.output}', provider: openai}", null],
+    ["whose flow's writes both", "{}", "{connection: !str '${a0.output}', provider: openai}"],
+  ])("fails a call-time agent with its connection from a value, at the field, %s", async (_, config, layer) => {
+    const { rig, models, ended } = await changedAfter(swap, [config], null, layer);
     const result = ended as Awaited<ReturnType<typeof runFlow>>;
     expect(result.status).toBe("failed");
     expect(result.failure).toMatchObject({ code: "contract.input", nodeId: "a1" });

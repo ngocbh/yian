@@ -1,6 +1,6 @@
 # An AGENT that gets its connection and its provider from a value stops the run as it starts when the connection is
 # another provider's, as one saved again under the name is: nothing is bound or sent. A provider the flow writes
-# fails the node instead.
+# beside a connection from a value fails the node instead.
 kind: run
 flow: |
   id: picked

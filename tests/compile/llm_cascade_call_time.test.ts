@@ -14,6 +14,7 @@ import {
 import { flowFingerprint } from "../../src/compile/manifest.ts";
 import { type CompiledFlow, copyGraph } from "../../src/compile/model.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
+import type { ConnectionView } from "../../src/llm_clients/connection.ts";
 import type { AgentNode } from "../../src/nodes/agent/node.ts";
 
 import { savedView } from "../helpers/views.ts";
@@ -47,14 +48,15 @@ nodes:
 output: \${c.output}
 `;
 
-/** Load `text`; resolve a private copy of it under the host layer `host`. */
+/** Load `text`; resolve a private copy of it under the host layer `host`, with the connections of `view`. */
 async function resolved(
   text: string,
   host: Record<string, unknown> = {},
+  view: ConnectionView | null = savedView({ openai: "default-model" }),
 ): Promise<[flow: CompiledFlow, privateFlow: CompiledFlow, runLlm: RunLLM]> {
   const flow = (await loadFlow(text)).compiled;
   const privateFlow = copyGraph(flow);
-  return [flow, privateFlow, resolveRunLlm(privateFlow, { ...host }, { view: savedView({ openai: "default-model" }) })];
+  return [flow, privateFlow, resolveRunLlm(privateFlow, { ...host }, { view })];
 }
 
 /** Return the AGENT at static path `path` (callsite ids, then the node id, joined with `/`). */
@@ -202,7 +204,9 @@ test("run start knows the request of an agent whose layers name it in literals",
     solo: { connection: null, provider: null },
   });
   // Without a layer of its flow, the host's decides; its connection isn't `solo`'s.
-  expect(await known(LITERAL_PROVIDERS.replace("llm_config: {provider: google}\n", ""), { connection: "openai" })).toMatchObject({
+  const unset = LITERAL_PROVIDERS.replace("llm_config: {provider: google}\n", "").replace("anthropic", "openai");
+  expect(await known(unset, { connection: "openai" })).toMatchObject({
+    chat: { connection: "openai", provider: "openai" },
     flowed: { connection: "openai", provider: null },
     solo: { connection: null, provider: null },
   });
@@ -239,6 +243,51 @@ nodes:
 output: \${c.output}
 `;
   expect(await known(text)).toEqual({});
+});
+
+/** A flow whose agent `chat` has `config`, a value of `pick`'s in it, under its flow's `layer`. */
+const picking = (config: string, layer: string) => `id: f
+name: f
+llm_config: ${layer}
+nodes:
+  pick: {kind: code, output: !object , code: "return {}"}
+  chat: {kind: agent, prompt: Go., llm_config: ${config}}
+output: \${chat.output}
+`;
+const VALUE = "model: !str '${pick.output.m}'";
+const ASKS = { connection: "openai", provider: "anthropic" };
+
+test.each([
+  ["a tagged literal", `{connection: !str openai , provider: !str anthropic , ${VALUE}}`, "{}"],
+  ["literals over a connection from a value, which they always override", `{connection: openai, provider: anthropic, ${VALUE}}`, "{connection: !str '${pick.output.c}'}"],
+  ["a literal beside a provider's block with a value", "{connection: openai, provider: anthropic, anthropic: {max_tokens: !int '${pick.output.n}'}}", "{}"],
+])("the request of %s is known, and refused at run start where the connection is another provider's", async (_, config, layer) => {
+  const text = picking(config, layer);
+  const error = await resolved(text).catch((each: unknown) => each as Error);
+  expect(error).toBeInstanceOf(RangeError);
+  expect((error as Error).message).toBe("Agent 'chat': connection 'openai' is a connection of provider openai, not anthropic");
+  // Once the name gives that provider, or nothing, the run starts.
+  for (const now of [savedView({ anthropic: "claude-x" }), null]) {
+    const [, privateFlow, { callTime }] = await resolved(text, {}, now);
+    expect(knownCallTimeRequests(privateFlow, callTime)).toEqual({ chat: ASKS });
+  }
+});
+
+test("a connection that a lower provider could drop isn't known", async () => {
+  // Where the value isn't `anthropic`, the agent's provider drops the flow's connection.
+  const text = picking(`{provider: anthropic, ${VALUE}}`, "{provider: !str '${pick.output.p}', connection: openai}");
+  expect(await known(text)).toEqual({});
+});
+
+test("run start leaves a connection that is refused, or that the host's list lacks, to the agent's start", async () => {
+  const bad = { OPENAI_API_KEY: "sk-x", OPENAI_BASE_URL: "http://plain.example/v1" };
+  const text = picking(`{connection: "env:OPENAI_API_KEY", provider: anthropic, ${VALUE}}`, "{}");
+  expect(() => savedView({}, bad).byName("env:OPENAI_API_KEY")).toThrow(RangeError);
+  for (const view of [savedView({}, bad), savedView({}, { OPENAI_API_KEY: "sk-x" }, { allow: [] })]) {
+    expect((await resolved(text, {}, view))[2].callTime).toEqual({ chat: {} });
+  }
+  // With the variables right, it is another provider's.
+  await expect(resolved(text, {}, savedView({}, { OPENAI_API_KEY: "sk-x" }))).rejects.toThrow("is a connection of provider openai, not anthropic");
 });
 
 test("a recorded call-time map must be a record", async () => {

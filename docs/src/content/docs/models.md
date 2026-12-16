@@ -193,7 +193,8 @@ llm_config:
 ```
 
 - The connection gives the provider, and its saved model unless a `model:` is set. A `provider:` beside
-  it must be its own.
+  it must be its own, or the run doesn't start. Where either is a value the run gives, such as a node's
+  output, the two are checked as the agent starts.
 - The name may be a value, such as `connection: ${input.choice}`. A chat whose next message says which
   one to use switches from one turn to the next, between providers too.
 - A name a flow or a run's start sets must be there as the run starts. For an agent whose `llm_config:`

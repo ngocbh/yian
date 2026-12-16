@@ -554,6 +554,16 @@ export function statOrNull(path: string): fs.Stats | null {
   }
 }
 
+/** @internal Whether a directory entry exists at `path`, a dangling symlink included. */
+export function lexists(path: string): boolean {
+  try {
+    fs.lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** @internal Remove the directory `dir` if it is empty; otherwise, or when that fails, leave it as it is. */
 export function removeEmptyDir(dir: string): void {
   try {

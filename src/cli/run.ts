@@ -24,7 +24,7 @@
  * Output is raw ANSI on stderr, coloured only on a TTY without `NO_COLOR`.
  */
 
-import { existsSync, lstatSync, realpathSync, type Stats } from "node:fs";
+import { existsSync, realpathSync, type Stats } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
@@ -66,6 +66,7 @@ import {
   FileLockError,
   homeDir,
   isSystemError,
+  lexists,
   removeEmptyDir,
   sqliteErrorCode,
   statOrNull,
@@ -606,16 +607,6 @@ export async function gatherMissingInputs(
     throw new UsageError(`${INPUTS_HINT}: missing required flow ${noun}: ${names}`);
   }
   return {};
-}
-
-/** Whether a directory entry exists at `path`, a dangling symlink included. */
-function lexists(path: string): boolean {
-  try {
-    lstatSync(path);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**

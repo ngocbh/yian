@@ -1257,7 +1257,7 @@ describe("--rebind", () => {
     const log = await unfinishedLog(flowFile(tmp, "", ON_WORK), { envVar: null });
     const before = readFileSync(log);
     for (const [pair, code, why] of [
-      ["work=claude", "rebind.provider", "it bound a connection of provider openai, and that one's is anthropic"],
+      ["work=claude", "rebind.provider", "is in the middle of its work on a connection of provider openai, and that one's is anthropic"],
       ["work=ghost", "rebind.target", "there is no such connection"],
       ["work=", "rebind.target", "there is no such connection"],
       ["home=work", "rebind.unknown_name", "it can rebind 'work'"],

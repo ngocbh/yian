@@ -1,5 +1,6 @@
-# A name can be rebound only to a connection of the same provider that logs in the same way. One that sends
-# no key doesn't take the place of one with a key: the resume is refused, and the log isn't changed.
+# While an agent is at work on a connection, its name can be rebound only to one of the same provider that logs in
+# the same way. One that sends no key doesn't take the place of one with a key: the resume is refused, and the log
+# isn't changed.
 kind: resume
 flow: |
   id: saved
@@ -25,7 +26,7 @@ resume:
 expect:
   raises:
     class: RebindRefused
-    message: 'the run can''t rebind ''server'' there: it bound a connection whose method is api_key, and that one''s is none'
+    message: 'the run can''t rebind ''server'' there: node ''chat'' is in the middle of its work on a connection whose method is api_key, and that one''s is none. Interrupt its turn first, or cancel the run'
   trace:
   - - run_started
     - null

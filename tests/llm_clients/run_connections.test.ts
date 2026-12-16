@@ -843,32 +843,33 @@ describe("a name that now gives another provider than the agent's config says", 
     expect(inspectRun(rig.log).stop).toEqual({ reason: "connection", connection: "work", code: "provider.connection_changed", memory: null });
   });
 
-  // No rebind can end these: a call-time agent's flow asks for the provider, or the run bound the name to another
-  // provider's.
+  // The agent that bound the name to another provider's connection has ended, so a rebind can end these too.
   test.each([
-    ["a call-time agent whose own layer asks for the provider", ["{connection: !str '${a0.output}', provider: openai}"], null, null, "a1"],
-    ["a call-time one whose flow's does", ["{model: !str '${a0.output}'}"], START, "{provider: openai}", "a1"],
-    [
-      "a static agent on a name an agent bound to another provider's connection",
-      ["{connection: !str '${a0.output}'}", "{}"],
-      START,
-      null,
-      "a2",
-    ],
-    [
-      "a call-time one on a name an agent bound so",
-      ["{connection: !str '${a0.output}'}", "{model: !str '${a1.output}'}"],
-      START,
-      null,
-      "a2",
-    ],
-  ])("fails %s, at the field, and runs no other", async (_, configs, start, layer, node) => {
-    const { rig, models, ended } = await changedAfter(swap, configs, start, layer);
+    ["a static agent", "{}", `connection 'work' changed since the run started: node 'a2' ${OTHER}`],
+    ["a call-time one whose provider is the run start's", "{model: !str '${a1.output}'}", `node 'a2' ${OTHER}`],
+  ])("stops the run for %s on a name another agent bound so, and goes on rebound to one of its own", async (_, config, message) => {
+    const { rig, models, ended, options } = await changedAfter(swap, ["{connection: !str '${a0.output}'}", config], START);
+    const bound = rig.store.get("work")!.id;
+    expect(ended).toMatchObject({ code: "provider.connection_changed", connection: "work", provider: "openai", recordedId: bound });
+    expect((ended as ConnectionFault).message).toBe(message);
+    expect(inspectRun(rig.log).stop).toEqual({ reason: "connection", connection: "work", code: "provider.connection_changed", memory: null });
+    await rig.save("spare", "sk-d");
+    const result = await advance({ ...options, rebind: { work: "spare" } });
+    expect(result.status, result.failure?.message).toBe("succeeded");
+    expect(models.requests.map(keyOf)).toEqual(["sk-a", "sk-b", "sk-d"]);
+  });
+
+  // No rebind can end these: the flow of a call-time agent asks for the provider itself.
+  test.each([
+    ["a call-time agent whose own layer asks for the provider", "{connection: !str '${a0.output}', provider: openai}", null, null],
+    ["a call-time one whose flow's does", "{model: !str '${a0.output}'}", START, "{provider: openai}"],
+  ])("fails %s, at the field, and runs no other", async (_, config, start, layer) => {
+    const { rig, models, ended } = await changedAfter(swap, [config], start, layer);
     const result = ended as Awaited<ReturnType<typeof runFlow>>;
     expect(result.status).toBe("failed");
-    expect(result.failure).toMatchObject({ code: "contract.input", nodeId: node });
-    expect(result.failure!.message).toContain(`node '${node}' ${OTHER}`);
-    expect(models.requests.map(keyOf)).toEqual(node === "a2" ? ["sk-a", "sk-b"] : ["sk-a"]);
+    expect(result.failure).toMatchObject({ code: "contract.input", nodeId: "a1" });
+    expect(result.failure!.message).toContain(`node 'a1' ${OTHER}`);
+    expect(models.requests.map(keyOf)).toEqual(["sk-a"]);
     expect(inspectRun(rig.log).status).toBe("failed");
   });
 

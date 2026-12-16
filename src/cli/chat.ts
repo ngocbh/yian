@@ -19,8 +19,8 @@ import type { ChildFlowOwner, ChildFlows, ReportHold, WaitingChild } from "../ch
 import type { ComposedFlow } from "../compose/build/pipeline.ts";
 import { loadFlow } from "../compose/loader.ts";
 import { defaultSkillRoots, loadSkills } from "../compose/skills.ts";
-import type { Env } from "../defaults.ts";
 import { reprText } from "../diagnostics.ts";
+import type { Env } from "../defaults.ts";
 import { isUsableConnection } from "../llm_clients/auth/common.ts";
 import { AuthError, ConnectionFault, ConnectionStore, type SavedConnection } from "../llm_clients/auth/index.ts";
 import {
@@ -177,24 +177,6 @@ const CURRENT = " (current)";
 const UNREAD_LOGINS = "(couldn't read the saved logins)\n";
 /** What marks, while the chat can't go on, a choice that finishes the turn that was cut. */
 const KEEPS_TURN = "finishes this turn";
-/** What a pick of a name the run can't rebind to the connection that has it now says, after why. */
-const REFUSED_PICK =
-  "(the model is unchanged; to use it, leave with /exit and go on from this chat with yian chat --resume)\n";
-
-/**
- * Why the run refuses to rebind `name`, which stands for `standIn` there, to `now`, as `advance` says it: they
- * differ in provider or login method. `null` when they don't.
- */
-function rebindRefusal(name: string, standIn: NamedConnection, now: NamedConnection): string | null {
-  for (const [field, has] of [["provider", "of provider"], ["method", "whose method is"]] as const) {
-    if (standIn[field] !== now[field]) {
-      const why = `it bound a connection ${has} ${standIn[field]}, and that one's is ${now[field]}`;
-      return `the run can't rebind ${reprText(name)} there: ${why}`;
-    }
-  }
-  return null;
-}
-
 /** The chat's own commands, beside `/exit`. */
 const COMMANDS: readonly PromptCommand[] = [
   { name: "/model", description: "Choose the model for the next replies" },
@@ -581,10 +563,12 @@ class ModelPicker {
   current: ModelChoice | null = null;
   /** The connection of the model the replies use, as it was when it was chosen; null when there was none. */
   private connection: NamedConnection | null = null;
+  /** The provider the model chosen was picked on, or the chat opened on; null when there was none. */
+  private provider: string | null = null;
   /** The chat's state when its run can't go on, for the command that runs. */
   stuck: StuckChat | null = null;
-  /** The names a pick asked the run to rebind, each with the connection that stands for it there now. */
-  private readonly rebound = new Map<string, NamedConnection>();
+  /** The names a pick asked the run to rebind, so that another connection stands for each there. */
+  private readonly rebound = new Set<string>();
 
   private readonly options: ModelPickerOptions;
 
@@ -593,11 +577,29 @@ class ModelPicker {
     this.use(current);
   }
 
-  /** Make `current` the model chosen. */
-  use(current: ModelChoice | null): void {
+  /** Make `current` the model chosen, picked on a connection of `provider`: its name's now, when absent. */
+  use(current: ModelChoice | null, provider?: string): void {
     const { defaults, plainIo, store } = this.options;
     this.current = current;
     this.connection = connectionOf((current ?? defaults).connection, plainIo.env, store);
+    this.provider = provider ?? this.connection?.provider ?? null;
+  }
+
+  /**
+   * Why no reply can start on the model chosen when `rebind` moves its connection's name: the login that has the
+   * name now is another provider's than the one it was picked on, so the chat would go to a provider the user
+   * didn't choose. Null when it can, or the run says why not.
+   */
+  moved(rebind: Readonly<Record<string, string>>): ConnectionFault | null {
+    const { current, provider } = this;
+    const { plainIo, store } = this.options;
+    if (current === null || provider === null || !Object.hasOwn(rebind, current.connection)) return null;
+    const { connection } = current;
+    const now = connectionOf(connection, plainIo.env, store);
+    if (now === null || now.provider === provider) return null;
+    const picked = `${reprText(choiceName(current))} was picked on one of provider ${provider}`;
+    const message = `connection ${reprText(connection)} is a connection of provider ${now.provider} now, and ${picked}`;
+    return new ConnectionFault({ code: "provider.connection_changed", connection, provider, currentId: now.id, message });
   }
 
   /**
@@ -674,7 +676,7 @@ class ModelPicker {
     { connection, provider, model }: LoginModel,
     models: readonly LoginModel[],
   ): Promise<ChatCommandOutcome> {
-    const { runs, view, note, replaceFlags, goOnAnew, plainIo, store } = this.options;
+    const { runs, view, note, replaceFlags, goOnAnew } = this.options;
     const { stuck } = this;
     const chosen = { connection, model };
     const name = choiceName(chosen);
@@ -684,28 +686,22 @@ class ModelPicker {
     };
     // Taken once the run has the choice: a refused send changes nothing.
     const sent = () => {
-      this.use(chosen);
+      this.use(chosen, provider);
       take();
       if (stuck !== null) replaceFlags(chosen);
       void note(`(model: ${sanitize(name)}, from the next reply)\n`).catch(() => {});
     };
     const action = { action: modelMessage(chosen, PERSON), by: { kind: "user", name: PERSON }, sent } as const;
     if (stuck === null) {
-      const standIn = this.rebound.get(connection);
-      if (standIn === undefined) return action;
       // The connection that has the name now, which the run binds to it with the move that reads the pick.
-      const now = connectionOf(connection, plainIo.env, store);
-      const refusal = now === null ? null : rebindRefusal(connection, standIn, now);
-      if (refusal === null) return { ...action, rebind: { [connection]: connection } };
-      await note(`(${refusal})\n${REFUSED_PICK}`);
-      return null;
+      return this.rebound.has(connection) ? { ...action, rebind: { [connection]: connection } } : action;
     }
     if (!(stuck.fault instanceof ConnectionFault) || !this.keepsTurn(connection, models)) {
       return (await goOnAnew(terminal, chosen, stuck.unsent)) ? { exit: true, cancel: true } : null;
     }
     // The turn's own steps may start flows.
     take();
-    this.rebound.set(stuck.fault.connection, connectionOf(connection, plainIo.env, store)!);
+    this.rebound.add(stuck.fault.connection);
     return { ...action, rebind: { [stuck.fault.connection]: connection } };
   }
 
@@ -1368,6 +1364,7 @@ export async function chat(
               ? "(/model picks another connection, /provider adds one; Enter tries again)\n"
               : "(Enter tries again)\n";
           },
+          check: (rebind) => models.moved(rebind),
           commands: {
             list: COMMANDS,
             run: async (name, terminal, stop, stuck) => {

@@ -165,10 +165,11 @@ that matches the run's flow id.
 - The login a [VectorDB memory](/memory/#vectordbmemory) embeds with isn't checked first: a search without it
   [stops the run](#when-a-connection-is-lost) again.
 - A run keeps the connections it started with. When one is gone for good, `--rebind NAME=CONNECTION` puts
-  another of the same provider in its place from then on, such as `--rebind work=work-2`. `NAME` is the one
-  the run asks for, and either may be an `env:` one. For a login you removed and added again as `work`, give
-  `--rebind work=work`. A rebind that can't be done is a usage error (exit 2) with
-  [its code](/embedding/#rebind-a-connection), and leaves the log as it was.
+  another in its place from then on, such as `--rebind work=work-2`. `NAME` is the one the run asks for, and
+  either may be an `env:` one. For a login you removed and added again as `work`, give `--rebind work=work`.
+  While an agent is at work on the old one, the new one must be of its provider and
+  [log in the same way](/embedding/#rebind-a-connection). A rebind that can't be done is a usage error (exit 2)
+  with its code, and leaves the log as it was.
 - The `YIAN_*` values must match the ones the run started with. Each one that differs is named,
   with the setting to use (see [Defaults and limits](/reference/#defaults-and-limits)).
 - Without `-w`, a resume keeps the recorded worker count.
@@ -428,10 +429,9 @@ included, or your saved logins can't be read, even as its run starts, a chat at 
   tools, and the chat isn't named on it. Your next line needs a connection again: pick one with `/model` first.
 
 Once a connection has finished the turn, it stands in for the lost name in that run. Picking a model of a login
-you add again under that name later moves the name to it, from your next line; if that login is another provider's
-or logs in another way, the pick is refused, and `yian chat --resume` after `/exit` goes on in a new run that can use
-it. If the login is removed or changes so before your next line, the chat stops there, as above; `/exit` then
-leaves the name where it was, saying why.
+you add again under that name later moves the name to it, from your next line, even if it is another provider's or
+logs in another way. If the login is removed before your next line, or is another provider's by then than when you
+picked the model, the chat stops there, as above; `/exit` then leaves the name where it was, saying why.
 
 `/exit` leaves the chat. `yian chat --resume` goes on from it later, on the connections you have by then, unless it
 stopped as it started. Off a terminal, the chat ends at once. Logins `yian chat` can't read before its run starts

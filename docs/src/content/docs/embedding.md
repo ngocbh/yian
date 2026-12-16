@@ -351,8 +351,9 @@ resume. An agent that asks for its connection only as it starts, such as one a v
 
 ### Rebind a connection
 
-A run keeps the [connections](/models/#connections) it started with. When one is gone for good, `rebind` says
-which takes its place, by the name the run asks for (the `connection` of the `ConnectionFault`):
+A run keeps the [connections](/models/#connections) it started with. When one is gone for good, or its name is
+another login's now, `rebind` says which takes its place, by the name the run asks for (the `connection` of the
+`ConnectionFault`):
 
 ```ts check=fragment
 import { advance } from "@ngocbh/yian/run";
@@ -368,14 +369,19 @@ await advance({ log, env, connections, rebind: { work: "work-2" } });
   its conversation so far, and one that was cut reuses its recorded steps. Its earlier
   [thinking](/agents/#thinking-in-a-history) stays behind, unless the new connection is the old login edited
   by hand, with another endpoint for instance: that is still the same login, so its thinking goes there too.
+- The new one can log in another way, such as a ChatGPT login in place of a key, or be another provider's, once
+  no agent is at work on the old one: each has ended, or you [interrupted](#interrupt-and-cancel) it. Each agent
+  keeps the provider it asks for, though, and a run's start fixes one for every agent whose `llm_config` takes no
+  value, its login's if it sets none. So only an agent whose `llm_config` takes a value, and asks for no provider,
+  can start on another provider's connection.
 - If several names are lost, rebind them in one call: nothing is recorded until every agent about to start
   finds its connection.
 - An entry that changes nothing writes nothing, and a finished run gives its result as without `rebind`, so
   after a crash you can make the same call again.
 - yian doesn't check that the new connection serves the agents' models. Check that yourself: a model it lacks
   fails the next call. Nor can it check an agent that starts later and takes its connection from a value, such
-  as a node's output: if that agent sets no model and the new connection has none, as an `env:` one, the run
-  fails.
+  as a node's output. The run fails if that agent sets no model and the new connection has none, as an `env:`
+  one, or if it sets another provider, or a provider option the new connection's API refuses.
 
 A rebind that can't be done throws a `RebindRefused`, a `RangeError` with a `code`, and leaves the log as it
 was. Its `connection` is the name whose entry was refused, or `null` for `rebind.name` and `rebind.models`:
@@ -385,7 +391,8 @@ was. Its `connection` is the name whose entry was refused, or `null` for `rebind
 | `rebind.unknown_name` | No agent has used the name, and none about to start asks for it |
 | `rebind.name` | No run can ask for a name like this one, or it is a key |
 | `rebind.target` | The new connection isn't there, can't be used, or isn't [allowed](#limit-the-connections). The message doesn't show the name you gave, in case it was a key |
-| `rebind.provider`, `rebind.method` | The new connection is another provider's, or logs in another way, such as with a key in place of a ChatGPT subscription |
+| `rebind.provider` | The new connection is another provider's, while an agent is at work on the old one, or an agent that is about to start, or may start later, asks for the old provider. [Interrupt](#interrupt-and-cancel) the turn at work first, or cancel the run |
+| `rebind.method` | The new connection logs in another way, such as with a key in place of a ChatGPT subscription, while an agent is at work on the old one. Interrupt its turn first, or cancel the run |
 | `rebind.model` | An agent about to start sets no model, the new connection has none, as an `env:` one, and `YIAN_DEFAULT_MODEL` isn't set |
 | `rebind.block` | An agent that asks for the name sets a provider option the new connection's API refuses |
 | `rebind.thinking` | An agent is between tool calls with Anthropic's manual thinking (`type: enabled`), which only the connection it came from takes back. Once you [interrupt](#interrupt-and-cancel) that turn it can be rebound, though Anthropic may still refuse its next one, whose history lacks that thinking |

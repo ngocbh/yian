@@ -710,12 +710,12 @@ describe("callTimeConfig", () => {
   }
 
   /** Resolve `chat`'s config from its node and flow layers against `pick`'s output, over the recorded `base`, and bind it. */
-  function config(node: unknown, flow: unknown, pick: unknown, base: Record<string, unknown> = {}): Record<string, unknown> {
+  function config(node: unknown, flow: unknown, pick: unknown, base: Record<string, unknown> = {}, restarts = false): Record<string, unknown> {
     const template = splitLayers(node, flow, true, contractNullable)!;
     const callTime = new CallTimeLLM({ path: "chat", base, template });
     const layered = callTimeConfig(template, pool({}, { pick }), callTime, { label: null });
     const setsProvider = writesProvider(node) || writesProvider(flow);
-    return bindStart(layered, defaultsView(store(), env), new Map(), { path: "chat", label: null, callTime, setsProvider });
+    return bindStart(layered, defaultsView(store(), env), new Map(), { path: "chat", label: null, callTime, setsProvider, restarts });
   }
 
   test("a resolved config is canonical, with its connection", () => {
@@ -760,6 +760,9 @@ describe("callTimeConfig", () => {
     expect(error.failureCode).toBe("contract.input");
     expect(error.message).toBe("node 'chat' llm_config.connection: connection 'work' is a connection of provider anthropic, not openai");
     expect(error.origin).toEqual(origin);
+    // An agent that had one of its provider before can have it back, so that one stops instead.
+    const fault = { code: "provider.connection_changed", connection: "work", provider: "openai", message: error.message };
+    expect(() => config(node, {}, "work", {}, true)).toThrow(expect.objectContaining(fault));
   });
 
   test("a block field from a value is checked", () => {

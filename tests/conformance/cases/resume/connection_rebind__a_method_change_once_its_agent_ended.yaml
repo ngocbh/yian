@@ -1,0 +1,30 @@
+# An agent that has ended holds its connection's name to nothing: the name can be rebound to one that logs in another
+# way, here with no key, and the next agent that asks for it starts there.
+kind: resume
+flow: |
+  id: saved
+  name: saved
+  nodes:
+    chat: {kind: agent, prompt: hi}
+    reply: {kind: agent, prompt: again, depends_on: [chat]}
+  output: ${reply.output}
+run: {run_id: r1, num_workers: 0}
+host:
+  connections:
+    server: {id: 1, provider: vllm, model: m, endpoint: "https://gpu.example/v1", key: <key:1>}
+  models:
+    chat:
+      agent:
+      - reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: one}]}
+    reply:
+      agent:
+      - reply: {format: yian.message.v1, role: assistant, parts: [{type: text, text: two}]}
+  # Record 13 is chat's node_succeeded: the run is cut before reply starts.
+  crash_after_record: 13
+resume:
+  connections:
+    server: {id: 2, provider: vllm, model: m, endpoint: "https://gpu.example/v1"}
+  rebind: {server: server}
+expect:
+  output: {status: succeeded, output: two}
+  trace: [[run_started, null, {effective_llm_by_static_path: {chat: {connection: server, model: m, provider: vllm}, reply: {connection: server, model: m, provider: vllm}}, num_workers: 0}], [pool_commit, __start__, {key: system.now}], [pool_commit, __start__, {key: system.run_id, value: r1}], [pool_commit, __start__, {key: system.today}], [pool_commit, __start__, {value: {}}], [node_started, __start__], [pool_commit, __start__, {value: {}}], [node_succeeded, __start__, {commit: 6}], [node_started, chat], [node_step, chat, {n: 1, step: {effective_llm_config: {_connection: {endpoint: https://gpu.example/v1, header_names: [], id: c_00000000000000000000000000000001, method: api_key, name: server, organization: null, project: null, provider: vllm}, connection: server, model: m, provider: vllm}, kind: llm_config, layered_llm_config: null}}], [node_step, chat, {n: 2, step: {connection: {id: c_00000000000000000000000000000001, name: server}, finish: null, kind: model_call, model: m, output: {format: yian.message.v1, parts: [{text: one, type: text}], role: assistant}, purpose: chat, request_sha256: 9bfee6afd58473c17d4b7e536e44cb61a2cc84a84303be6a0a4b19f4f0bebb06, response_id: null, usage: null}}], [pool_commit, chat, {value: one}], [pool_commit, chat, {key: chat.new_messages, steps: [10]}], [node_succeeded, chat, {commit: 11, messages: 12}], [run_resumed, null, {num_workers: 0, rebound: {server: {endpoint: https://gpu.example/v1, header_names: [], id: c_00000000000000000000000000000002, method: none, name: server, organization: null, project: null, provider: vllm}}, retry_node_ids: []}], [node_started, reply], [node_step, reply, {n: 1, step: {effective_llm_config: {_connection: {endpoint: https://gpu.example/v1, header_names: [], id: c_00000000000000000000000000000002, method: none, name: server, organization: null, project: null, provider: vllm}, connection: server, model: m, provider: vllm}, kind: llm_config, layered_llm_config: null}}], [node_step, reply, {n: 2, step: {connection: {id: c_00000000000000000000000000000002, name: server}, finish: null, kind: model_call, model: m, output: {format: yian.message.v1, parts: [{text: two, type: text}], role: assistant}, purpose: chat, request_sha256: 973e22a6ea0116196f5c8fa5640a79574159007ae0cb179cd38e2fd2f5855d37, response_id: null, usage: null}}], [pool_commit, reply, {value: two}], [pool_commit, reply, {key: reply.new_messages, steps: [17]}], [node_succeeded, reply, {commit: 18, messages: 19}], [node_started, __end__], [pool_commit, __end__, {value: two}], [node_succeeded, __end__, {commit: 22}]]

@@ -1389,10 +1389,10 @@ function readIncludedValue(
  * resolve, symlinks followed, inside `ctx.codeRoot` when it has one, which is checked first and
  * named without an absolute path; be a regular file, read through one descriptor that doesn't
  * wait for a FIFO's writer; hold at most `YIAN_MAX_INCLUDE_BYTES`, of which at most one byte more
- * is read; and be UTF-8 text, kept as decoded. Under a code root, the path must then still resolve
- * inside it, to the file read. The file is kept in `ctx.read` by its real path; `named` is how
- * messages name it, `naming` how they speak of naming it, `missing` ends a missing file's message,
- * and `fail` makes each error.
+ * is read; and be UTF-8 text, kept as decoded. Under a code root, the file read must be inside it
+ * too, and the path still resolve to that file. The file is kept in `ctx.read` by its real path;
+ * `named` is how messages name it, `naming` how they speak of naming it, `missing` ends a missing
+ * file's message, and `fail` makes each error.
  */
 async function readDiskFile(
   dir: string,
@@ -1423,8 +1423,10 @@ async function readDiskFile(
     if (opened === null) throw fail(`${named} is not a regular file; ${naming.verb} a text file`);
     if (opened.bytes.length > limit) throw fail(tooLarge(named, limit));
     if (codeRoot !== null) {
-      // A folder on the path swapped for a symlink after the check opens another file, so the
-      // path must still resolve inside the root, to the file that was read.
+      // A folder on the path swapped for a symlink after the check opens another file, so the file
+      // that was read must be inside the root, as its descriptor tells where the system can, and the
+      // path must still resolve to it: that path can be swapped again between its resolving and its stat.
+      if (opened.path !== null && leavesRoot(relative(codeRoot, opened.path))) throw fail(outsideRoot(named, naming));
       const again = await fsp.realpath(target);
       if (leavesRoot(relative(codeRoot, again))) throw fail(outsideRoot(named, naming));
       const now = await fsp.stat(again, { bigint: true });

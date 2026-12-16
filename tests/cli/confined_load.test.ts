@@ -1,6 +1,6 @@
 // Loading a flow confined to a root folder, from disk or from text not on disk.
 
-import fs, {
+import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -13,7 +13,7 @@ import fs, {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
 import { loadConfinedText } from "../../src/cli/confined_load.ts";
 import { main } from "../../src/cli/index.ts";
@@ -21,7 +21,7 @@ import { type CliIo, processIo } from "../../src/cli/utils.ts";
 import { LoadError } from "../../src/compose/helpers/errors.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import type { Env } from "../../src/defaults.ts";
-import { aroundOpen } from "../helpers/around_open.ts";
+import { aroundOpen, withoutOpenPaths } from "../helpers/around_open.ts";
 import { BASE, HELPER } from "../helpers/fillings_example.ts";
 import { NO_ENV } from "../helpers/run_state_fixtures.ts";
 
@@ -135,17 +135,9 @@ describe("a flow swapped for another after the check of its path", () => {
   });
 
   test("a child is refused where the system can't tell where the open file is", async () => {
-    const { readlinkSync } = fs;
-    const spy = spyOn(fs, "readlinkSync").mockImplementation(((path: string) => {
-      if (!path.startsWith("/proc/self/fd/")) return readlinkSync(path);
-      throw Object.assign(new Error("ENOENT: no such file or directory, readlink"), { code: "ENOENT", syscall: "readlink", errno: -2 });
-    }) as typeof fs.readlinkSync);
-    try {
-      const load = () => loadError(loadConfined(root, join(root, "main.yaml"), NO_ENV));
-      expect((await aroundOpen(child, { before: swapFile }, load)).diagnostic.message).toContain(outsideRoot);
-    } finally {
-      spy.mockRestore();
-    }
+    const load = () => loadError(loadConfined(root, join(root, "main.yaml"), NO_ENV));
+    const { diagnostic } = await withoutOpenPaths(() => aroundOpen(child, { before: swapFile }, load));
+    expect(diagnostic.message).toContain(outsideRoot);
   });
 
   test.each(SWAPS)("the flow of yian check --root is refused: %s", async (_, swaps, why) => {

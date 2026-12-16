@@ -25,7 +25,7 @@
  *
  * Knows about: the type relation (`compile/validation`), expressions, the type system, the
  * field-read message (`nodes/contracts`), and compose helpers. Callers are the reference
- * validator and the pipeline's type-table pass.
+ * validator, the pipeline's type-table pass and the condition checks (`conditions`).
  */
 
 import { typeRelation } from "../../compile/validation.ts";
@@ -161,18 +161,17 @@ export function builtinFieldErrors(
  * call.
  *
  * @param tree A parsed `${...}` interior or condition.
- * @param refType Resolves a reference path to its proven type, as narrowed at the site; `null` (the
- *   default) types only literals and what they build.
- * @param typeFn Resolves a constructor name to its type; `null` (the default) leaves them unknown.
+ * @param refType Resolves a reference path to its proven type, as narrowed at the site.
+ * @param typeFn Resolves a constructor name to its type; `null` leaves them unknown.
  * @param declared Resolves a reference path to its declared, un-narrowed type, which alone decides
- *   what is a dict (default `refType`).
+ *   what is a dict.
  * @returns One message per argument, in source order.
  */
 export function builtinArgumentErrors(
   tree: ExprNode,
-  refType: RefType | null = null,
-  typeFn: TypeFn | null = null,
-  declared: RefType | null = refType,
+  refType: RefType,
+  typeFn: TypeFn | null,
+  declared: RefType,
 ): string[] {
   const errors: string[] = [];
   const typing = siteTyping(refType, declared, typeFn);
@@ -211,18 +210,17 @@ export function builtinArgumentErrors(
  * no key. A part of unknown type is left to the evaluation.
  *
  * @param tree A parsed `${...}` interior or condition.
- * @param refType Resolves a reference path to its proven type, as narrowed at the site; `null` (the
- *   default) types only literals and what they build.
- * @param typeFn Resolves a constructor name to its type; `null` (the default) leaves them unknown.
+ * @param refType Resolves a reference path to its proven type, as narrowed at the site.
+ * @param typeFn Resolves a constructor name to its type; `null` leaves them unknown.
  * @param declared Resolves a reference path to its declared, un-narrowed type, which alone decides
- *   what is a dict (default `refType`).
+ *   what is a dict.
  * @returns One message per problem, in source order.
  */
 export function subscriptErrors(
   tree: ExprNode,
-  refType: RefType | null = null,
-  typeFn: TypeFn | null = null,
-  declared: RefType | null = refType,
+  refType: RefType,
+  typeFn: TypeFn | null,
+  declared: RefType,
 ): string[] {
   const errors: string[] = [];
   const typing = siteTyping(refType, declared, typeFn);
@@ -265,11 +263,8 @@ export function subscriptErrors(
       errors.push(`${index ? "indexing" : "slicing"} takes a list or text, got ${label}${hint}`);
       if (isDictType(baseType)) return;
     }
-    // Until a condition is typed here, a reference in one may be a dict, keyed by text.
-    const mayBeDict = index && refType === null && isNamedOperand(base);
     for (const bound of part.children) {
       const found = kindsOf(bound);
-      if (mayBeDict && found?.kinds?.has("str")) continue;
       if (found?.kinds && found.kinds.size > 0 && !found.kinds.has("int") && !found.kinds.has("bool")) {
         errors.push(`${index ? "an index takes" : "slice bounds take"} int, got ${found.label}`);
       }
@@ -301,10 +296,9 @@ interface Typing {
 }
 
 /** The `Typing` of a site whose references `refType` types as narrowed and `declared` as declared. */
-function siteTyping(refType: RefType | null, declared: RefType | null, typeFn: TypeFn | null): Typing {
+function siteTyping(refType: RefType, declared: RefType, typeFn: TypeFn | null): Typing {
   const fn = typeFn ?? (() => null);
-  const declaredOf = (node: ExprNode, scope: Scope) =>
-    declared === null ? null : inferExprType(node, declared, fn, scope.declared);
+  const declaredOf = (node: ExprNode, scope: Scope) => inferExprType(node, declared, fn, scope.declared);
   return {
     typeOf: (node, scope) => argumentType(node, refType, fn, scope.vars),
     declaredOf,

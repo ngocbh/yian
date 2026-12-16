@@ -40,7 +40,7 @@ import type { ValueRecord } from "../../src/typesys/values.ts";
 import { gated } from "../helpers/gate.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import { FakeMemory, fileInfo, RecordingSession } from "../helpers/memory_fakes.ts";
-import { callReply, crashAfter, interruptible, rejected, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import { callReply, crashAfter, deepArguments, deepArgumentsText, interruptible, rejected, serving, textReply } from "../helpers/run_state_fixtures.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-agent-gate-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -1094,6 +1094,31 @@ test("a held call never runs: the calls before it and in its group run, and the 
     ["c3", "a:3", false],
     ["c4", "later:4", false],
     ["c5", "lookup:5", false],
+  ]);
+});
+
+test("calls whose arguments nest too deep, beside a held one, are asked about by no hook, held or not, before its answer and after", async () => {
+  const ran: string[] = [];
+  // A hook that would hold every call.
+  const { asked, hook } = asking(() => pending());
+  const replies = () => [
+    callReply(["team_a", deepArguments("q"), "c0"], ["team_a", { q: "1" }, "c1"], ["lookup", deepArguments("q"), "c2"]),
+    textReply("done"),
+  ];
+  const log = freshLog();
+  const events: RunEvent[] = [];
+  const first = await runFlow(await flowOf(NOTED), {}, gated(notedOptions(log, ran, replies(), events), hook));
+  expect(first.status, first.failure?.message).toBe("waiting");
+  expect(pendingCalls(log).map((call) => [call.callId, call.held])).toEqual([[heldId(1), true]]);
+  await complete(log, heldId(1), { output: "approved" }, { env });
+  const model = new ScriptedModel(replies().slice(1), CONFIG);
+  const done = await advance(gated({ ...notedOptions(log, ran, []), models: serving(model) }, hook));
+  expect(done.status, done.failure?.message).toBe("succeeded");
+  expect([ran, asked.map((call) => call.arguments)]).toEqual([[], [{ q: "1" }]]);
+  expect(read(model, 0)).toEqual([
+    ["c0", deepArgumentsText("team_a", "q"), true],
+    ["c1", "approved", false],
+    ["c2", deepArgumentsText("lookup", "q"), true],
   ]);
 });
 

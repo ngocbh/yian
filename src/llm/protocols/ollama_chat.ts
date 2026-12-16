@@ -38,6 +38,7 @@ import {
   Finish,
   PartDone,
   parseArguments,
+  readArguments,
   ReasoningDelta,
   TextDelta,
   ToolCallDelta,
@@ -391,9 +392,8 @@ function invalidMessage(provider: string): ProviderError {
 }
 
 /**
- * Read a `tool_calls` entry: its id (`null` when missing or empty), name, and arguments: an
- * object as sent, a string through `parseArguments`, `{}` when missing, else `null` with the raw
- * JSON.
+ * Read a `tool_calls` entry: its id (`null` when missing or empty), name, and arguments: `{}` when
+ * missing, a string through `parseArguments`, else as `readArguments` reads them.
  *
  * @param n The call's position among the reply's calls, for the error message.
  * @throws {ProviderError} When the entry or its `function` is not an object, its id is neither a
@@ -411,12 +411,8 @@ function readCall(entry: JsonValue, n: number, provider: string): WireCall {
   }
   const value = fn["arguments"] ?? null;
   if (value === null) return { id, name, args: {}, rawArguments: null };
-  if (isPlainObject(value)) return { id, name, args: value, rawArguments: null };
-  if (typeof value === "string") {
-    const [args, rawArguments] = parseArguments(value);
-    return { id, name, args, rawArguments };
-  }
-  return { id, name, args: null, rawArguments: encodeBody(value) };
+  const [args, rawArguments] = typeof value === "string" ? parseArguments(value) : readArguments(value);
+  return { id, name, args, rawArguments };
 }
 
 /**

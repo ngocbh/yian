@@ -39,6 +39,7 @@ import {
   Finish,
   parseArguments,
   PartDone,
+  readArguments,
   ReasoningDelta,
   TextDelta,
   ToolCallDelta,
@@ -869,8 +870,7 @@ function startBlock(content: JsonObject, invalid: () => ProviderError): Block | 
 
 /** Return a call's arguments from its start `input`: missing is `{}`, an object as sent, anything else invalid. */
 function startInput(input: JsonValue | undefined): [JsonObject | null, string | null] {
-  if (input === undefined) return [{}, null];
-  return isPlainObject(input) ? [input, null] : [null, encodeBody(input)];
+  return input === undefined ? [{}, null] : readArguments(input);
 }
 
 /**

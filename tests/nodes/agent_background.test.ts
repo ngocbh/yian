@@ -49,7 +49,7 @@ import {
   yieldOf,
 } from "../helpers/background_flows.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
-import { callReply, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import { callReply, deepArguments, deepArgumentsText, serving, textReply } from "../helpers/run_state_fixtures.ts";
 
 const CONFIG = { provider: "openai", model: "test-model" };
 
@@ -621,6 +621,19 @@ test("the cap leaves out a reply's earlier calls that ended in their window or w
   const model = new ScriptedModel([callReply(["build", { wait: "soon" }, "c1"], ["build", {}, "c2"]), textReply("done")], CONFIG);
   const second = await runAgentWith(agentContext({ model, tools: { build: slow.tool }, background: fakeBackground({ open: ["build 1"] }) }));
   expect(yieldOf(second.steps, "c2")).toMatchObject({ label: "build 2" });
+});
+
+test("a background-mode call and a built-in whose arguments nest too deep are error results, asked about by no hook, and no call counts them", async () => {
+  install({ ...BUILTIN, modelRetries: 0, backgroundMaxOpen: 1 });
+  const gated: string[] = [];
+  const beforeToolCall = (call: GatedCall) => void gated.push(call.callId);
+  const build = slowTool({ wait: 0 });
+  const replies = [callReply(["build", deepArguments("wait"), "c1"], ["background_wait", deepArguments("handles"), "c2"], ["build", {}, "c3"]), textReply("done")];
+  const background = fakeBackground();
+  const { steps } = await runAgentWith(agentContext({ model: new ScriptedModel(replies, CONFIG), tools: { build: build.tool }, background, beforeToolCall }));
+  expect([resultText(steps, "c1"), resultText(steps, "c2")]).toEqual([deepArgumentsText("build", "wait"), deepArgumentsText("background_wait", "handles")]);
+  expect(yieldOf(steps, "c3")).toMatchObject({ label: "build 1" });
+  expect([gated, build.calls.length]).toEqual([["r/chat/1/2"], 1]);
 });
 
 test("a call refused at the cap is written before its group's calls start, and its result keeps call order", async () => {

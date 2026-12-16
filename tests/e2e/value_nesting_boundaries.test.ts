@@ -19,7 +19,7 @@ import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { BUILTIN, forget, install, processEnv } from "../../src/defaults.ts";
 import { OriginRef } from "../../src/diagnostics.ts";
-import { ModelCallFinished, ToolCallStarted } from "../../src/events.ts";
+import { ModelCallFinished, ToolCallFinished, ToolCallStarted } from "../../src/events.ts";
 import { Finish, ToolCallDelta } from "../../src/llm/events.ts";
 import { Message, Response, TextPart, ToolCallPart, type ToolResultPart } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
@@ -247,15 +247,15 @@ function failureOf(outcome: unknown) {
   return (outcome as EvaluationFailure).failure;
 }
 
-test.each([101, 1500])("tool arguments over the limit fail the agent before any call (%d levels)", async (levels) => {
-  const model = new ScriptedModel([partsReply(deepCall(levels))], NATIVE);
+test.each([101, 1500])("tool arguments over the limit are the call's error result, and its tool never runs (%d levels)", async (levels) => {
+  const model = new ScriptedModel([partsReply(deepCall(levels)), partsReply(new TextPart("finished"))], NATIVE);
   const { outcome, calls } = toolRun(model);
 
-  const failure = failureOf(await outcome);
-  expect([failure.code, failure.nodeId]).toEqual(["node.execute", "agent"]);
-  expectReplyTooDeep(failure.message, "tool call 'lookup' arguments");
+  expect(await outcome).toEqual(new Output("finished"));
   expect(calls).toEqual([]);
-  expect(model.requests).toHaveLength(1);
+  const result = model.requests[1]!.messages.at(-1)!.parts[0] as ToolResultPart;
+  expect(result.isError).toBe(true);
+  expectReplyTooDeep(result.content, "Arguments for lookup");
 });
 
 test("streamed tool arguments with more values than the received bound reach the model as not JSON", async () => {
@@ -273,14 +273,12 @@ test("streamed tool arguments with more values than the received bound reach the
   expect([result.content, result.isError]).toEqual([unparsedText("lookup"), true]);
 });
 
-test("tool arguments over the limit in a later call stop every call", async () => {
+test("tool arguments over the limit in a later call stop no other call", async () => {
   const first = new ToolCallPart({ id: "c1", name: "lookup", arguments: { x: 1.5 } });
-  const { outcome, calls } = toolRun(new ScriptedModel([partsReply(first, deepCall(101))], NATIVE));
+  const { outcome, calls } = toolRun(new ScriptedModel([partsReply(first, deepCall(101)), partsReply(new TextPart("finished"))], NATIVE));
 
-  const failure = failureOf(await outcome);
-  expect(failure.code).toBe("node.execute");
-  expect(failure.message).toContain("deeper than 100 levels");
-  expect(calls).toEqual([]);
+  expect(await outcome).toEqual(new Output("finished"));
+  expect(calls).toEqual([{ x: 1.5 }]);
 });
 
 test("tool arguments at the limit run", async () => {
@@ -325,7 +323,7 @@ test.each([126, 1500])("a model value over the limit fails the agent (%d levels)
   expectFailedTooDeep(result, "agent.output_invalid", "structured output at t.a");
 });
 
-test.each([124, 1500])("tool arguments over the limit fail the agent (%d levels)", async (levels) => {
+test.each([124, 1500])("in a run, tool arguments over the limit are the call's error result (%d levels)", async (levels) => {
   const flow = await loadFlow(`id: nesting
 name: nesting
 llm_config: {provider: openai, model: gpt-5.5}
@@ -339,7 +337,7 @@ output: \${w.output}
 `);
   const rawArguments = `{"q": ${deepText(levels)}}`;
   const call = new ToolCallPart({ id: "1", name: "lookup", arguments: null, rawArguments });
-  const model = new ScriptedModel([partsReply(call)], NATIVE);
+  const model = new ScriptedModel([partsReply(call), partsReply(new TextPart("finished"))], NATIVE);
   const calls: unknown[] = [];
   const result = await runFlow(flow, {}, {
     tools: { lookup: lookupTool(calls) },
@@ -347,11 +345,11 @@ output: \${w.output}
     env: NO_ENV,
   });
 
-  expectFailedTooDeep(result, "node.execute", "tool call 'lookup' arguments at q.a");
-  expect(calls).toEqual([]);
+  expect([result.status, result.output, calls]).toEqual(["succeeded", "finished", []]);
+  expectReplyTooDeep((model.requests[1]!.messages.at(-1)!.parts[0] as ToolResultPart).content, "Arguments for lookup");
 });
 
-test("a too-deep later call of a streamed reply stops every call of the reply", async () => {
+test("a too-deep later call of a streamed reply stops no other call of it", async () => {
   const deep = `{"x": ${deepText(100)}}`;
   const events = [
     new ToolCallDelta({ index: 0, id: "c1", name: "lookup", arguments: '{"x": 1.5}' }),
@@ -359,33 +357,24 @@ test("a too-deep later call of a streamed reply stops every call of the reply", 
     new ToolCallDelta({ index: 1, id: null, name: null, arguments: deep.slice(50) }),
     new Finish({ reason: "tool_calls" }),
   ];
-  const { outcome, calls } = toolRun(new ScriptedModel([events], NATIVE));
+  const model = new ScriptedModel([events, partsReply(new TextPart("finished"))], NATIVE);
+  const { outcome, calls } = toolRun(model);
 
-  const failure = failureOf(await outcome);
-  expect(failure.message).toContain("tool call 'lookup' arguments at x.a");
-  expect(failure.message).toContain("deeper than 100 levels");
-  expect(calls).toEqual([]);
+  expect(await outcome).toEqual(new Output("finished"));
+  expect(calls).toEqual([{ x: 1.5 }]);
+  expectReplyTooDeep((model.requests[1]!.messages.at(-1)!.parts[0] as ToolResultPart).content, "Arguments for lookup");
 });
 
-test("live events show the model call but no tool call", async () => {
+test("live events show the too-deep call without its arguments", async () => {
   const observed: unknown[] = [];
-  const { outcome } = toolRun(new ScriptedModel([partsReply(deepCall(101))], NATIVE), {
+  const { outcome } = toolRun(new ScriptedModel([partsReply(new TextPart("looking"), deepCall(101)), partsReply(new TextPart("finished"))], NATIVE), {
     emitEvent: (event) => void observed.push(event),
   });
 
-  failureOf(await outcome);
-  const finished = observed.filter((event) => event instanceof ModelCallFinished);
-  expect(finished).toHaveLength(1);
-  expect(finished.every((event) => event.error === null)).toBe(true);
-  expect(observed.some((event) => event instanceof ToolCallStarted)).toBe(false);
-});
-
-test("an over-deep call on a final reply fails it too", async () => {
-  const model = new ScriptedModel([partsReply(new TextPart("the answer"), deepCall(101))], NATIVE);
-  const { outcome, calls } = toolRun(model);
-
-  expectReplyTooDeep(failureOf(await outcome).message, "tool call 'lookup' arguments");
-  expect(calls).toEqual([]);
+  expect(await outcome).toEqual(new Output("finished"));
+  expect(observed.filter((event) => event instanceof ModelCallFinished).map((event) => event.error)).toEqual([null, null]);
+  expect(observed.filter((event) => event instanceof ToolCallStarted).map((event) => event.arguments)).toEqual([null]);
+  expect(observed.filter((event) => event instanceof ToolCallFinished).map((event) => [event.result, event.error])).toEqual([[null, "ReportedToolError"]]);
 });
 
 /** Return a flow-style YAML literal nesting `{a: ...}` `levels` levels deep. */

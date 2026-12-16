@@ -10,7 +10,8 @@
 
 import { current } from "../defaults.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
-import { JSONBoundError, JSONDecodeError, type JsonObject, parseJson } from "../typesys/json.ts";
+import { JSONBoundError, JSONDecodeError, type JsonObject, type JsonValue, parseJson } from "../typesys/json.ts";
+import { encodeBody } from "./body.ts";
 import { parseReceivedJson, ProviderError } from "./errors.ts";
 import {
   checkJsonValue,
@@ -181,6 +182,23 @@ export function parseArguments(text: string): [JsonObject | null, string | null]
 }
 
 /**
+ * Read a tool call's complete arguments that a provider sent as JSON, not as text, as
+ * `parseReceivedJson` read them: an object nested at most `current().maxValueNesting` levels.
+ *
+ * @returns As `parseArguments`: `[null, text]`, the value's JSON text, for any other value.
+ */
+export function readArguments(value: JsonValue): [JsonObject | null, string | null] {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return [null, encodeBody(value)];
+  try {
+    checkJsonValue(value, "");
+    return [value, null];
+  } catch (error) {
+    if (error instanceof MessageFormatError) return [null, encodeBody(value)];
+    throw error;
+  }
+}
+
+/**
  * A text `parseDeepArguments` stopped at the received value bound after it had nested past
  * `YIAN_MAX_VALUE_NESTING`: too deep either way, but with no value built to say where.
  */
@@ -227,6 +245,19 @@ export function parseDeepArguments(text: string): JsonObject | null {
   }
 }
 
+/**
+ * Return a finished part as the limits in force here read it: a call whose arguments nest past
+ * `current().maxValueNesting`, as one a host's model built under a higher limit can, keeps only
+ * their text.
+ */
+function donePart(part: Part): Part {
+  if (!(part instanceof ToolCallPart) || part.arguments === null) return part;
+  const { id, name, providerPayload } = part;
+  const [args, text] = readArguments(part.arguments);
+  if (args !== null) return part;
+  return new ToolCallPart({ id, name, arguments: null, rawArguments: part.rawArguments ?? text, providerPayload });
+}
+
 /** The deltas seen so far at one index. */
 interface Assembly {
   kind: "TextDelta" | "ReasoningDelta" | "ToolCallDelta";
@@ -254,9 +285,9 @@ function assemblyPart(assembly: Assembly, index: number): Part {
 /**
  * Assembles a reply from its stream events, added in stream order.
  *
- * Parts are ordered by index. A `PartDone` part wins; otherwise the part is built from its
- * deltas, with a tool call's id and name taken from the first non-`null` value and its
- * arguments parsed by `parseArguments`. The stream must end with exactly one `Finish`.
+ * Parts are ordered by index. A `PartDone` part wins, as `donePart` reads it; otherwise the part
+ * is built from its deltas, with a tool call's id and name taken from the first non-`null` value
+ * and its arguments parsed by `parseArguments`. The stream must end with exactly one `Finish`.
  */
 export class ReplyAssembler {
   #added = false;
@@ -288,7 +319,7 @@ export class ReplyAssembler {
     if (this.#finish !== null) throw new Error("event after finish");
     this.#added = true;
     if (event instanceof PartDone) {
-      this.#done.set(event.index, event.part);
+      this.#done.set(event.index, donePart(event.part));
     } else if (event instanceof UsageReport) {
       this.#usage = event.usage;
     } else if (event instanceof Finish) {

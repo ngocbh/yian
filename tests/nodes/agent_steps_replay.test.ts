@@ -51,7 +51,7 @@ import { FunctionTool } from "../../src/tools/function_tools.ts";
 import { ToolSet } from "../../src/tools/registry.ts";
 import { type JsonObject, logJson } from "../../src/typesys/json.ts";
 import type { ValueRecord } from "../../src/typesys/values.ts";
-import { crashAfter, NO_ENV, rejected, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import { crashAfter, deepArguments, NO_ENV, rejected, serving, textReply } from "../helpers/run_state_fixtures.ts";
 import { outputTag } from "../helpers/output_tags.ts";
 
 const root = mkdtempSync(join(tmpdir(), "yian-agent-replay-"));
@@ -1108,22 +1108,23 @@ test("calls a group committed before a host interrupt skipped the rest replay to
   expect(comparable(log)).toEqual(comparable(uncutLog));
 });
 
-test("a reply whose arguments nest too deep fails the resumed node again after its step", async () => {
-  const deep = '{"a": '.repeat(100) + '"leaf"' + "}".repeat(100);
-  const call = new ToolCallPart({ id: "call-1", name: "save", arguments: null, rawArguments: `{"topic": ${deep}}` });
-  const reply = () =>
-    new ScriptedModel(
-      [new Response({ message: new Message({ role: "assistant", parts: [call] }), finishReason: "tool_calls" })],
-      CONFIG,
-    );
-  const uncut = await run(reply(), { tools: { save: topicTool("save") } });
-  expect(uncut.result.status).toBe("failed");
-  const log = await cutRun(seqOf(uncut.log, "model_call") + 1, reply(), { tools: { save: topicTool("save") } });
-  const model = new ScriptedModel([], CONFIG);
-  const resumed = await resume(log, model, { tools: { save: topicTool("save") } });
-  expect(resumed.status).toBe("failed");
-  expect(resumed.failure?.message).toBe(uncut.result.failure?.message);
-  expect(model.requests.length).toBe(0);
+test.each(["model_call", "tool_result"])("a run cut after the %s of a call whose arguments nest too deep goes on with the same error result", async (last) => {
+  const call = new ToolCallPart({ id: "call-1", name: "save", arguments: null, rawArguments: deepArguments("topic") });
+  const replies = () => [new Response({ message: new Message({ role: "assistant", parts: [call] }), finishReason: "tool_calls" }), textReply("done")];
+  const tools = { save: topicTool("save") };
+  const whole = new ScriptedModel(replies(), CONFIG);
+  const uncut = await run(whole, { tools });
+  expect(uncut.result.status, uncut.result.failure?.message).toBe("succeeded");
+  const log = await cutRun(seqOf(uncut.log, last) + 1, new ScriptedModel(replies(), CONFIG), { tools });
+  const model = new ScriptedModel(replies().slice(1), CONFIG);
+  const resumed = await resume(log, model, { tools });
+  expect([resumed.status, resumed.output]).toEqual(["succeeded", "done"]);
+  // Only the second call is made, and it is the uncut run's.
+  expect(model.requests).toEqual(whole.requests.slice(1));
+  // The ended run replays without a model.
+  const asked = new ScriptedModel([], CONFIG);
+  expect(await resume(log, asked, { tools })).toMatchObject({ status: "succeeded", output: "done" });
+  expect(asked.requests).toEqual([]);
 });
 
 test("a structured reply replays without a model call", async () => {

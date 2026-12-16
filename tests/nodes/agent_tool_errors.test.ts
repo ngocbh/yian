@@ -1,7 +1,7 @@
 /**
  * An AGENT answers its model's mistakes with error tool results the model reads, and the loop goes
  * on: every tool call of a reply gets a result, so the next request answers each one. A call whose
- * arguments aren't valid JSON, that names a tool the agent wasn't granted, or whose arguments fail
+ * arguments aren't valid JSON or nest too deep, that names a tool the agent wasn't granted, or whose arguments fail
  * their check (the schema, or the validator's issues) never reaches its tool; it runs alone, with
  * started and finished events, and its error result is written as a `tool_result` step. A
  * validator that throws something other than its issues still fails the node.
@@ -36,7 +36,7 @@ import { asToolGrant, expandGrants, type GrantedTool, requestToolSpecs } from ".
 import { ToolSet } from "../../src/tools/registry.ts";
 import type { JsonObject, JsonValue } from "../../src/typesys/json.ts";
 import { Type, TypeCheckError, type ValueRecord, ValueKind } from "../../src/typesys/values.ts";
-import { rejected, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import { deepArguments, deepArgumentsText, rejected, serving, textReply } from "../helpers/run_state_fixtures.ts";
 
 beforeEach(() => install({ ...BUILTIN, modelRetries: 0 }));
 afterEach(forget);
@@ -170,7 +170,44 @@ test("an unparsed call gets an error result the model reads, never reaching its 
   await expectRebuilt(run, 2);
 });
 
-test("arguments the received value bound stops after they nest past the limit fail the node as too deep", async () => {
+test("a call whose arguments nest too deep gets an error result that says where, and the reply's other calls run", async () => {
+  const log: string[] = [];
+  const calls = [call(0, "a", { n: 1 }), call(1, "a", deepArguments("n")), call(2, "b", { n: 2 })];
+  const model = new ScriptedModel([reply(...calls), textReply("done")], CONFIG);
+  const run = agent(model, new ToolSet({ a: instant("a", log), b: instant("b", log) }), ["a", "b"]);
+
+  expect(((await run.running) as Output).value).toBe("done");
+  expect(log).toEqual(["a", "b"]);
+  const text = deepArgumentsText("a", "n");
+  expect(toolResults(model, 1)).toEqual([result(0, "a", "a done"), result(1, "a", text, true), result(2, "b", "b done")]);
+  expect(resultSteps(run.steps)).toEqual([
+    ["c0", "a done", false],
+    ["c1", text, true],
+    ["c2", "b done", false],
+  ]);
+  // A host's events show no arguments for it, and no step says it started.
+  const started = run.events.filter((event) => event instanceof ToolCallStarted);
+  expect(started.map((event) => event.arguments)).toEqual([{ n: 1 }, null, { n: 2 }]);
+  expect(run.steps.filter((step) => step["kind"] === "calls_started").map((step) => step["calls"])).toEqual([[0n], [2n]]);
+  // Only the model's own reply holds the arguments, as their text, which the next request sends back.
+  const holding = run.steps.filter((step) => JSON.stringify(step, (_, value) => (typeof value === "bigint" ? Number(value) : value)).includes("SECRET"));
+  expect(holding.map((step) => step["kind"])).toEqual(["model_call"]);
+  await expectRebuilt(run, 2);
+});
+
+test("the text for arguments that nest too deep under long keys is cut", async () => {
+  const key = "k".repeat(10_000);
+  const deep = `{"${key}": `.repeat(101) + "1" + "}".repeat(101);
+  const model = new ScriptedModel([reply(call(0, "a", deep)), textReply("done")], CONFIG);
+  const run = agent(model, new ToolSet({ a: instant("a", []) }), ["a"]);
+
+  expect(((await run.running) as Output).value).toBe("done");
+  const [{ content }] = toolResults(model, 1) as [ToolResultPart];
+  expect(content).toContain("value nests deeper than 100 levels");
+  expect(content.length).toBeLessThan(1000);
+});
+
+test("arguments the received value bound stops after they nest past the limit get the too-deep error result", async () => {
   install({ ...BUILTIN, modelRetries: 0, maxReceivedJsonValues: 200 });
   const log: string[] = [];
   // 150 records, then a list of 101 ints: the read stops past 200 values, after the 101st level.
@@ -178,12 +215,10 @@ test("arguments the received value bound stops after they nest past the limit fa
   const model = new ScriptedModel([reply(call(0, "a", deep)), textReply("done")], CONFIG);
   const run = agent(model, new ToolSet({ a: instant("a", log) }), ["a"]);
 
-  const error = (await rejected(run.running)) as Error;
-  expect(error).toBeInstanceOf(TypeCheckError);
-  expect(error.message).toBe(
-    "tool call 'a' arguments: value nests deeper than 100 levels, the limit for a yian value (each record and list is a level)",
-  );
+  expect(((await run.running) as Output).value).toBe("done");
   expect(log).toEqual([]);
+  // With no value built, it can't say where.
+  expect(toolResults(model, 1)).toEqual([result(0, "a", deepArgumentsText("a", "").replace(/ at [.a]+:/, ":"), true)]);
 });
 
 test("arguments the received value bound stops before any nesting past the limit get the unparsed error result", async () => {

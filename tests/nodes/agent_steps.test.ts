@@ -51,7 +51,7 @@ import { FunctionTool } from "../../src/tools/function_tools.ts";
 import { pending, type ToolContext } from "../../src/tools/context.ts";
 import { type JsonObject, logJson } from "../../src/typesys/json.ts";
 import type { ValueRecord } from "../../src/typesys/values.ts";
-import { crashAfter, NO_ENV, rejected, serving, textReply, thrownBy } from "../helpers/run_state_fixtures.ts";
+import { crashAfter, deepArguments, deepArgumentsText, NO_ENV, rejected, serving, textReply, thrownBy } from "../helpers/run_state_fixtures.ts";
 import { outputTag } from "../helpers/output_tags.ts";
 
 const root = mkdtempSync(join(tmpdir(), "yian-agent-steps-"));
@@ -338,16 +338,22 @@ test("a resumed AGENT's tool call gets an idempotency key no earlier start used"
   expect(keys).toEqual(["r/writer/2/0", "r/writer/6/0"]);
 });
 
-test("a reply whose arguments nest too deep still writes its model_call before the node fails", async () => {
-  const deep = '{"a": '.repeat(100) + '"leaf"' + "}".repeat(100);
-  const call = new ToolCallPart({ id: "call-1", name: "save", arguments: null, rawArguments: `{"topic": ${deep}}` });
+test("a call whose arguments nest too deep is recorded by its result alone; only the reply's model_call holds the arguments", async () => {
+  const call = new ToolCallPart({ id: "call-1", name: "save", arguments: null, rawArguments: deepArguments("topic") });
   const model = new ScriptedModel(
-    [new Response({ message: new Message({ role: "assistant", parts: [call] }), finishReason: "tool_calls" })],
+    [new Response({ message: new Message({ role: "assistant", parts: [call] }), finishReason: "tool_calls" }), textReply("done")],
     CONFIG,
   );
-  const { log, result } = await run(model, { tools: { save: topicTool("save") }, flow: flowText(["save"]) });
-  expect(result.status).toBe("failed");
-  expect(shape(log)).toEqual(["NodeStartedRecord", "llm_config 1", "model_call 2", "NodeFailedRecord"]);
+  const seen: string[] = [];
+  const { log, result } = await run(model, { tools: { save: topicTool("save", { log: seen }) }, flow: flowText(["save"]) });
+  expect([result.status, result.output, seen]).toEqual(["succeeded", "done", []]);
+  expect(shape(log)).toEqual(["NodeStartedRecord", "llm_config 1", "model_call 2", "tool_result 3", "model_call 4", "PoolCommitRecord", "PoolCommitRecord", "NodeSucceededRecord"]);
+  const [reply, refused] = steps(log);
+  expect(reply!["output"]).toMatchObject({ parts: [{ raw_arguments: deepArguments("topic") }] });
+  expect(refused).toEqual({
+    n: 3, kind: "tool_result", call_id: "call-1", started_at: null, output: deepArgumentsText("save", "topic"), is_error: true,
+  });
+  expect(readFileSync(log, "utf8").match(/SECRET/g)).toHaveLength(1);
 });
 
 test("a reply that repeats a tool call id fails the node after its model_call, running no tool", async () => {

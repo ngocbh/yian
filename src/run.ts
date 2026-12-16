@@ -179,7 +179,7 @@ import {
   type NoteHold,
   type NoteListener,
 } from "./runtime/background_owner.ts";
-import type { NoteLimits } from "./runtime/background_notes.ts";
+import { type EndNote, endNoteElsewhere, type NoteLimits } from "./runtime/background_notes.ts";
 import { type LooseCall, owedNote, type PickUp } from "./runtime/background_reconcile.ts";
 import { checkStarts, type DeliveryOp, FlowEngine, nextStarts, prepareDelivery, resumedAttemptEvents, unboundStarts } from "./runtime/engine.ts";
 import { LiveChannel } from "./runtime/live.ts";
@@ -4054,16 +4054,27 @@ export interface OwedNote {
   readonly quiet: boolean;
   /** Whether the log holds it as a send, at `seq`, that a hold took back; a note held twice was sent twice, the last at `seq`. */
   readonly withdrawn: boolean;
-  /** The user message its send would carry, signed by the label and cut to the run's recorded limits. */
+  /**
+   * The user message its send would carry, signed by the label and cut to the run's recorded limits. An
+   * `end` that is cut ends with where it was cut: a resume's goes on to say that `background_wait` returns the
+   * rest, which is true only in this run.
+   */
   readonly message: MessageValue;
+  /**
+   * The call's whole result when `message` holds it cut, as the log has it: cut itself only to fit
+   * `YIAN_MAX_EVENT_BYTES`. `null` when nothing was cut, and for a `cancel` or a `note`: the log holds a note
+   * only as it was sent.
+   */
+  readonly whole: string | null;
 }
 
 /**
- * List the notes the background calls of the run at `log` owe, as a resume would send them and in that
- * order: call by call, in yield order, each call's oldest first; their `seq`s give the run's order. For a
- * host that replaces a run instead of resuming it. An open call may owe notes it sent while it ran, never
- * an end: how it ended isn't known here. A call whose inbox is closed, which takes no note, gives none.
- * Reads the log without its lock and writes nothing, as `backgroundCalls` does.
+ * List the notes the background calls of the run at `log` owe, as a resume would send them, but for how a
+ * cut `end` ends (`OwedNote.message`), and in that order: call by call, in yield order, each call's oldest
+ * first; their `seq`s give the run's order. For a host that replaces a run instead of resuming it. An open
+ * call may owe notes it sent while it ran, never an end: how it ended isn't known here. A call whose inbox is
+ * closed, which takes no note, gives none. Reads the log without its lock and writes nothing, as
+ * `backgroundCalls` does.
  *
  * A run that ended gives none, unless `ended` asks for them: then each note it still owed when it ended,
  * whichever way that was, which are those of its `held` calls (`BackgroundCallInfo.state`). A closed inbox
@@ -4089,7 +4100,11 @@ export function owedNotes(log: string, options: { ended?: boolean; maxLineBytes?
     call.owed.map((seq): OwedNote => {
       const { event, end, key, quiet, withdrawn } = owedNote(log, call, seq, limits);
       const kind = !end ? "note" : call.outcome === "cancelled" ? "cancel" : "end";
-      return { handle: call.handle, label: call.label, kind, inbox: call.inbox, seq, key, quiet, withdrawn, message: messageValue(event) };
+      const result = kind === "end" ? settledResult(log, call) : null; // a lost call has none
+      const note = result === null ? null : endNoteElsewhere(call, event as EndNote["message"], result, limits);
+      const message = messageValue(note?.message ?? event);
+      const whole = note?.cut === true ? result : null;
+      return { handle: call.handle, label: call.label, kind, inbox: call.inbox, seq, key, quiet, withdrawn, message, whole };
     }),
   );
 }

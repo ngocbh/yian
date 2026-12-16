@@ -43,6 +43,12 @@ export interface EndNote {
   readonly result: string;
 }
 
+/** How a note names `call`: by its label and handle. */
+const nameOf = (call: Pick<AdoptedCall, "label" | "handle">) => `${call.label} (handle \`${call.handle}\`)`;
+
+/** What a cut end note says after the cut: how its agent reads the rest. */
+const REST = "; background_wait with its handle returns all of it";
+
 /**
  * Return the end note of `call`, which ended as `end` at `limits.now` (the run's clock): a head
  * naming its label, handle, outcome and how long it ran (left out when `now` is `null`, unknown),
@@ -58,12 +64,33 @@ export function endNote(
   end: CallEnd,
   limits: Cut & { readonly now: number | null },
 ): EndNote {
-  const head = `${call.label} (handle \`${call.handle}\`) ended${ranFor(call, limits.now)}: ${end.outcome}.\n\n`;
+  const head = `${nameOf(call)} ended${ranFor(call, limits.now)}: ${end.outcome}.\n\n`;
   const message = (text: string) => ({ role: "user", author: call.label, parts: [{ type: "text", text }] }) as const;
-  const text = noteText(head, end.text, limits, message, "; background_wait with its handle returns all of it");
+  const text = noteText(head, end.text, limits, message, REST);
   // A lone surrogate can't be written to the log, so it reads as U+FFFD.
   const result = fitted(end.result.toWellFormed(), Number.POSITIVE_INFINITY, (cut) => eventBytes(cut) <= limits.maxEventBytes);
   return { text, message: message(text), result };
+}
+
+/**
+ * Return `message`, the end note of `call`, whose whole result is `result`, for the agent of another run,
+ * and whether it holds the result cut. That agent has no handle to give `background_wait`, so a cut
+ * note ends with where it was cut. A message that isn't what `endNote` writes of `result` within `limits`
+ * keeps its text.
+ */
+export function endNoteElsewhere(
+  call: Pick<AdoptedCall, "label" | "handle">,
+  message: EndNote["message"],
+  result: string,
+  limits: Cut,
+): { readonly message: EndNote["message"]; readonly cut: boolean } {
+  const saying = (text: string): EndNote["message"] => ({ ...message, parts: [{ type: "text", text }] });
+  const { text } = message.parts[0];
+  // The head ends at the first blank line after the handle, which may hold one itself.
+  const head = text.slice(0, text.indexOf("\n\n", nameOf(call).length) + 2);
+  if (text === head + result) return { message, cut: false };
+  const written = text.endsWith(REST) && text === noteText(head, result, limits, saying, REST);
+  return { message: written ? saying(text.slice(0, -REST.length)) : message, cut: true };
 }
 
 /**
@@ -74,7 +101,7 @@ export function endNote(
 export function runningNote(call: Pick<AdoptedCall, "label" | "handle" | "tool">, text: string, quiet: boolean, limits: Cut): object {
   if (!quiet) {
     const message = (said: string) => ({ role: "user", author: call.label, parts: [{ type: "text", text: said }] });
-    return message(noteText(`${call.label} (handle \`${call.handle}\`) is still running.\n\n`, text, limits, message));
+    return message(noteText(`${nameOf(call)} is still running.\n\n`, text, limits, message));
   }
   const action = (summary: string) => ({
     role: "user",
@@ -98,7 +125,7 @@ const CANCELLED: Readonly<Partial<Record<BackgroundCancelWhy, string>>> = {
  */
 export function cancelText(call: Pick<AdoptedCall, "label" | "handle" | "startedAt">, why: BackgroundCancelWhy, now: number | null): string {
   const by = CANCELLED[why];
-  return `${call.label} (handle \`${call.handle}\`) was cancelled${ranFor(call, now)}${by === undefined ? "" : `: ${by}`}.`;
+  return `${nameOf(call)} was cancelled${ranFor(call, now)}${by === undefined ? "" : `: ${by}`}.`;
 }
 
 /**

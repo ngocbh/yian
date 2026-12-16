@@ -5,7 +5,7 @@
  * temp logs, with scripted models.
  */
 
-import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1997,21 +1997,113 @@ test("owedNotes gives the notes a resume sends first, message for message: an op
   expect(owedNotes(log)).toEqual([]);
 });
 
-test("owedNotes cuts a note to the run's recorded limits, as a resume does", async () => {
+/** What a cut end note says after the cut, in the run whose agent can still ask. */
+const REST = "; background_wait with its handle returns all of it";
+
+/** The text of `message`, which holds one text part. */
+const textOf = (message: object): string => {
+  const { parts } = message as { parts: { type: string; text: string }[] };
+  expect(parts.map(({ type }) => type)).toEqual(["text"]);
+  return parts[0]!.text;
+};
+
+/** A chat whose notes `setting` limits, by default to 20 characters, and whose one call still runs. */
+async function chatWithShortNotes(setting: Record<string, string> = { YIAN_BACKGROUND_NOTE_CHARS: "20" }) {
   const build = slowTool({ wait: 0 });
   const model = new ScriptedModel([callReply(["build", {}, "c1"]), textReply("started"), textReply("heard")], CONFIG);
   const home = hostEnv(mkdtempSync(join(dir, "limits-")));
-  const options = { tools: { build: build.tool }, models: serving(model), env: (name: string) => (name === "YIAN_BACKGROUND_NOTE_CHARS" ? "20" : home(name)) };
-  const { log, drive } = await chat(chatLoop(), options, "go");
-  const H = handleOf(log, "c1");
-  const hold = await holdNotes(log);
+  const options = { tools: { build: build.tool }, models: serving(model), env: (name: string) => setting[name] ?? home(name) };
+  const { log, env, drive } = await chat(chatLoop(), options, "go");
+  return { log, env, drive, build, H: handleOf(log, "c1") };
+}
+
+describe.each([
+  ["that ended while held", false],
+  ["whose sent end a hold took back", true],
+])("owedNotes cuts the end note of a call %s to the run's recorded limits", (_name, sent) => {
+  /** The chat, its call ended as `result`, and the hold that owes its note. */
+  async function owing(result: string, setting?: Record<string, string>) {
+    const made = await chatWithShortNotes(setting);
+    let hold = sent ? null : await holdNotes(made.log);
+    made.build.finish(result);
+    await until(() => settled(made.log, made.H));
+    hold ??= await holdNotes(made.log);
+    return { ...made, hold };
+  }
+  const long = "x".repeat(500);
+
+  test("without the way to the rest that a resume gives, and beside the whole result", async () => {
+    const { log, drive, H, hold } = await owing(long);
+    const before = readFileSync(log, "utf8");
+    const owed = owedNotes(log);
+    expect(owed.map(({ handle, kind, withdrawn, whole }) => [handle, kind, withdrawn, whole])).toEqual([[H, "end", sent, long]]);
+    const text = textOf(owed[0]!.message);
+    expect(text.slice(text.indexOf("\n\n"))).toBe(`\n\n${"x".repeat(20)}\n… cut at 20 characters`);
+    expect(text).toStartWith(`build 1 (handle \`${H}\`) ended`);
+    expect(readFileSync(log, "utf8")).toBe(before);
+
+    // The same run's agent can ask, so a resume still tells it how.
+    await afterRestart(drive, hold);
+    expect(sentAgain(log)).toEqual(asSent([{ ...owed[0]!, message: { ...owed[0]!.message, parts: [{ type: "text", text: text + REST }] } }]));
+  });
+
+  test("and to its events' bytes", async () => {
+    const { log, drive, hold } = await owing("é".repeat(3000), { YIAN_MAX_EVENT_BYTES: "2000" });
+    const [note] = owedNotes(log);
+    const text = textOf(note!.message);
+    const cut = /\n\né+\n… cut at (\d+) characters$/.exec(text);
+    expect(Number(cut![1])).toBeGreaterThan(500);
+    // The result is cut too, to fit a record of its own, which takes more of it.
+    expect(note!.whole).toMatch(/^é+\n… cut at \d+ characters$/);
+    expect(note!.whole!.length).toBeGreaterThan(Number(cut![1]) + 20);
+    await afterRestart(drive, hold);
+    expect(sentAgain(log)).toEqual(asSent([{ ...note!, message: { ...note!.message, parts: [{ type: "text", text: text + REST }] } }]));
+  });
+
+  test("the same once the run ended", async () => {
+    const { log, env, hold } = await owing(long);
+    const owed = owedNotes(log);
+    await cancel(log, { env });
+    await hold.release();
+    expect(owedNotes(log, { ended: true })).toEqual(owed);
+    expect([textOf(owed[0]!.message).endsWith("… cut at 20 characters"), owed[0]!.whole]).toEqual([true, long]);
+  });
+
+  test.each(["done", "", `y\n… cut at 1 characters${REST}`])("but not one that fits, such as %j", async (result) => {
+    const { log, drive, H, hold } = await owing(result, { YIAN_BACKGROUND_NOTE_CHARS: "200" });
+    const owed = owedNotes(log);
+    expect(owed.map(({ handle, whole }) => [handle, whole])).toEqual([[H, null]]);
+    expect(textOf(owed[0]!.message)).toEndWith(`: done.\n\n${result}`);
+    await afterRestart(drive, hold);
+    expect(sentAgain(log)).toEqual(asSent(owed));
+  });
+});
+
+test("owedNotes gives a cut end note the same after each hold that takes it back", async () => {
+  const { log, build, H } = await chatWithShortNotes();
+  const first = await holdNotes(log);
   build.finish("x".repeat(500));
   await until(() => settled(log, H));
-  const [note] = owedNotes(log);
-  const text = `build 1 (handle \`${H}\`) ended: done.\n\n${"x".repeat(20)}\n… cut at 20 characters; background_wait with its handle returns all of it`;
-  expect(note!.message.parts).toEqual([{ type: "text", text }]);
+  const [held] = owedNotes(log); // in no send yet
+  await first.release();
+  expect(textOf(sendsOf(log).at(-1)!.value)).toEndWith(REST);
+  await (await holdNotes(log)).release(); // its first send is taken back and goes again
+  await holdNotes(log);
+  const [again] = owedNotes(log);
+  expect([held!.withdrawn, again!.withdrawn, takenBack(log).length]).toEqual([false, true, 2]);
+  expect([textOf(held!.message), textOf(again!.message)].map((text) => text.slice(text.indexOf("\n\n")))).toEqual(Array(2).fill(`\n\n${"x".repeat(20)}\n… cut at 20 characters`));
+  expect([held!.whole, again!.whole]).toEqual(["x".repeat(500), "x".repeat(500)]);
+});
+
+test("owedNotes gives no whole text for a cut note the call sent while it ran, which the log holds only cut", async () => {
+  const { log, drive, build } = await chatWithShortNotes();
+  await build.calls[0]!.ctx.background!.note("y".repeat(50));
+  const hold = await holdNotes(log);
+  const owed = owedNotes(log);
+  expect(owed.map(({ kind, whole }) => [kind, whole])).toEqual([["note", null]]);
+  expect(textOf(owed[0]!.message)).toEndWith(`\n\n${"y".repeat(20)}\n… cut at 20 characters`);
   await afterRestart(drive, hold);
-  expect(sentAgain(log)).toEqual(asSent([note!]));
+  expect(sentAgain(log)).toEqual(asSent(owed));
 });
 
 test("owedNotes gives a note held twice once, at the seq of its last send", async () => {

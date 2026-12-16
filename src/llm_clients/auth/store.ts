@@ -15,6 +15,7 @@ import {
   homeDir,
   isLocked,
   lockFile,
+  makeFolders,
   realScheduler,
   type Scheduler,
   sqliteErrorCode,
@@ -587,7 +588,7 @@ class PrivateFile {
    */
   openDirectory(create = false): Directory | null {
     const directory = dirname(this.path);
-    if (create) access(() => fs.mkdirSync(directory, { recursive: true, mode: 0o700 }));
+    if (create) access(() => makeFolders(directory, 0o700));
     let fd: number;
     try {
       fd = fs.openSync(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);

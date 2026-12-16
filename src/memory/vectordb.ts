@@ -28,7 +28,7 @@ import { dirname } from "node:path";
 
 import { current } from "../defaults.ts";
 import type { Embed, EmbeddingModel } from "../llm/embeddings.ts";
-import { openSqlite, realScheduler, type Scheduler, type Sqlite, sqliteErrorCode, syncFolder } from "../platform.ts";
+import { makeFolders, openSqlite, realScheduler, type Scheduler, type Sqlite, sqliteErrorCode, syncFolder } from "../platform.ts";
 import { inputTypeFromJsonSchema } from "../tools/types.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import { type JsonObject, type JsonValue, logJson, parseJson } from "../typesys/json.ts";
@@ -294,7 +294,7 @@ function modelName(model: EmbeddingModel): string {
 
 /** Make the missing folder `folder` and its missing parents, private, syncing each new folder's parent. */
 function makeFolder(folder: string): void {
-  const first = fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const first = makeFolders(folder, 0o700);
   if (first === undefined) return;
   for (let made = folder; made !== dirname(first); made = dirname(made)) {
     // The mode passed to mkdir is masked by the umask; chmod isn't.

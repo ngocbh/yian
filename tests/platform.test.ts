@@ -28,6 +28,7 @@ import {
   isSystemError,
   leavesRoot,
   lockFile,
+  makeFolders,
   onPipeEnd,
   openFilePath,
   openSqlite,
@@ -964,6 +965,51 @@ describe("syncFolder", () => {
     expect(thrown(() => syncFolder(dir))).toBe(failure);
     expect(close).toHaveBeenCalledTimes(1);
   });
+});
+
+describe("makeFolders", () => {
+  const modeOf = (folder: string) => fs.statSync(folder).mode & 0o777;
+
+  test("makes the missing folders with the mode and returns the first, as a recursive mkdir does", () => {
+    const made = path.join(dir, "a", "b", "c");
+    expect(makeFolders(made, 0o700)).toBe(path.join(dir, "a"));
+    expect(["a", "a/b", "a/b/c"].map((folder) => modeOf(path.join(dir, folder)))).toEqual([0o700, 0o700, 0o700]);
+    expect(makeFolders(made, 0o700)).toBeUndefined();
+    expect(makeFolders(path.join(made, "d"))).toBe(path.join(made, "d"));
+    fs.mkdirSync(path.join(made, "plain"));
+    expect(modeOf(path.join(made, "d"))).toBe(modeOf(path.join(made, "plain")));
+  });
+
+  test("a folder another process makes meanwhile is used", () => {
+    const { mkdirSync } = fs;
+    const asked: string[] = [];
+    spyOn(fs, "mkdirSync").mockImplementation(((folder: string, options) => {
+      asked.push(path.relative(dir, folder));
+      // The second time, once the folder above it is there.
+      if (asked.filter((each) => each === "a/b").length === 2) mkdirSync(folder);
+      return mkdirSync(folder, options);
+    }) as typeof fs.mkdirSync);
+    expect(makeFolders(path.join(dir, "a", "b", "c"))).toBe(path.join(dir, "a"));
+    expect(asked).toEqual(["a/b/c", "a/b", "a", "a/b", "a/b/c"]);
+    expect(fs.existsSync(path.join(dir, "a", "b", "c"))).toBe(true);
+  });
+
+  test("a file or a dangling link on the path is an error, and nothing is made", () => {
+    fs.writeFileSync(file, "");
+    fs.symlinkSync(path.join(dir, "gone"), path.join(dir, "link"));
+    expect(thrown(() => makeFolders(file))).toMatchObject({ code: "EEXIST" });
+    expect(thrown(() => makeFolders(path.join(file, "a")))).toMatchObject({ code: "ENOTDIR" });
+    expect(thrown(() => makeFolders(path.join(dir, "link", "a")))).toMatchObject({ code: "ENOENT" });
+    expect(fs.readdirSync(dir).sort()).toEqual(["db.sqlite", "link"]);
+  });
+
+  // In a process of its own: a recursive `mkdir` never returns there on Node, and holds the thread.
+  test.skipIf(process.platform !== "linux")("a folder that can't be made though the one above exists is an error", () => {
+    const script = `const { makeFolders } = await import(${JSON.stringify(SOURCE_URL)}); makeFolders("/proc/nohome/a/b");`;
+    const ran = spawnSync(process.execPath, ["-e", script], { encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL" });
+    expect(ran.signal).toBeNull();
+    expect(ran.stderr).toContain("ENOENT: no such file or directory, mkdir '/proc/nohome'");
+  }, 30_000);
 });
 
 describe("onPipeEnd", () => {

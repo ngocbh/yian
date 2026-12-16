@@ -1,7 +1,7 @@
 // The chat assistant's file tools, confined to the folder the chat started in.
 
 import { execFileSync } from "node:child_process";
-import {
+import fs, {
   chmodSync,
   existsSync,
   mkdirSync,
@@ -18,7 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
 import {
@@ -556,6 +556,20 @@ describe("write_flow", () => {
     expect(existsSync(join(root, "a.yaml"))).toBe(false);
   });
 
+  test("a new file is not written where the system says ENOENT of its folder though the one above exists, as in /proc", async () => {
+    const { chatHost } = approving("Approve");
+    const mkdir = spyOn(fs, "mkdirSync").mockImplementation(() => {
+      throw Object.assign(new Error("ENOENT: no such file or directory, mkdir"), { code: "ENOENT", syscall: "mkdir", errno: -2 });
+    });
+    try {
+      const result = await call("write_flow", { path: "new/a.yaml", content: FLOW }, chatHost);
+      expect(result).toEqual({ written: false, path: "new/a.yaml", reason: "No such file or directory" });
+    } finally {
+      mkdir.mockRestore();
+    }
+    expect(existsSync(join(root, "new"))).toBe(false);
+  });
+
   test("an approved new file is written, its folders created", async () => {
     const { chatHost, requests } = approving("Approve");
     expect(await call("write_flow", { path: "a.yaml", content: FLOW }, chatHost)).toEqual({ written: true, path: "a.yaml", reason: null });
@@ -567,6 +581,9 @@ describe("write_flow", () => {
     const deep = await call("write_flow", { path: "new/deep/b.yaml", content: FLOW }, chatHost);
     expect(deep).toEqual({ written: true, path: "new/deep/b.yaml", reason: null });
     expect(readFileSync(join(root, "new", "deep", "b.yaml"), "utf8")).toBe(FLOW);
+    mkdirSync(join(root, "plain"));
+    const modes = ["new", "new/deep", "plain"].map((folder) => statSync(join(root, folder)).mode);
+    expect(new Set(modes).size).toBe(1);
   });
 
   test("a rejected write is not written", async () => {

@@ -1734,6 +1734,7 @@ test("runLogPath syncs the runs folder once, and the folders above the ones it m
   const real = fs.realpathSync(dir);
   expect(folderSyncs(() => runLogPath(runs, "r1"))).toEqual([join(real, "state", "runs"), join(real, "state"), real]);
   expect(folderSyncs(() => runLogPath(runs, "r2"))).toEqual([join(real, "state", "runs")]);
+  expect([join(dir, "state"), runs].map((folder) => statSync(folder).mode & 0o777)).toEqual([0o700, 0o700]);
 });
 
 test("runLogPath syncs the runs folder once when its path climbs out of folders it doesn't make", () => {
@@ -1745,6 +1746,18 @@ test("runLogPath syncs the runs folder once when its path climbs out of folders 
   expect(synced).toEqual([fs.realpathSync(dir)]);
   expect(path).toBe(join(dir, "r1", "log.jsonl"));
   expect(existsSync(join(dir, "p", "q"))).toBe(false);
+});
+
+test("runLogPath throws where the system says ENOENT of a folder though the one above exists, as in /proc", () => {
+  const mkdir = spyOn(fs, "mkdirSync").mockImplementation(() => {
+    throw Object.assign(new Error("ENOENT: no such file or directory, mkdir"), { code: "ENOENT", syscall: "mkdir", errno: -2 });
+  });
+  try {
+    expect(() => runLogPath(join(dir, "runs"), "r1")).toThrow(/ENOENT/);
+  } finally {
+    mkdir.mockRestore();
+  }
+  expect(existsSync(join(dir, "runs"))).toBe(false);
 });
 
 test("runLogPath throws a folder sync's I/O error and removes the run folder", () => {

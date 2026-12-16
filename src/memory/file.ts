@@ -17,7 +17,7 @@ import { dirname, isAbsolute, join } from "node:path";
 
 import { current } from "../defaults.ts";
 import { compareCodeUnits } from "../diagnostics.ts";
-import { isSystemError, realScheduler, type Scheduler, syncFolder } from "../platform.ts";
+import { isSystemError, makeFolders, realScheduler, type Scheduler, syncFolder } from "../platform.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import { canonicalJson, type JsonObject } from "../typesys/json.ts";
 import {
@@ -712,7 +712,7 @@ export class FileMemory extends MemoryBase {
 
 /** Make the missing folder `root`, private, syncing each new folder's parent. */
 function makeRoot(root: string): void {
-  const first = fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const first = makeFolders(root, 0o700);
   fs.chmodSync(root, 0o700);
   if (first !== undefined) {
     for (let made = root; made !== dirname(first); made = dirname(made)) syncFolder(dirname(made));

@@ -8,7 +8,7 @@
  * logins, run ids, the platform's home and folder helpers, the CLI's rendering and key prompt.
  */
 
-import { chmodSync, existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { chmodSync, realpathSync, statSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -37,6 +37,7 @@ import { coerceInputs } from "../nodes/binding.ts";
 import {
   homeDir,
   isSystemError,
+  makeFolders,
   readRegularFile,
   type RegularFileHead,
   resolvedPath,
@@ -449,36 +450,12 @@ export function decodeFlowText(bytes: Uint8Array, path: string): string {
 export function defaultRunLogPath(runId: string, env: Env): string {
   const runsDir = resolve(defaultRunsDir(env));
   for (const dir of [dirname(runsDir), runsDir]) {
-    makeFolder(dir);
+    const first = makeFolders(dir, 0o700);
     chmodSync(dir, 0o700);
+    if (first === undefined) continue;
+    for (let made = dir; made !== dirname(first); made = dirname(made)) syncFolder(dirname(made));
   }
   return runLogPath(runsDir, runId);
-}
-
-/**
- * Make the folder `dir`, unless it exists, and each missing one above it, with mode 0700, and sync the folder
- * above each. One at a time, as Node's recursive `mkdir` never returns where the system says ENOENT though the
- * folder above exists, as in `/proc`.
- *
- * @throws {Error} When one can't be made or synced, or `dir` is there and isn't a folder.
- */
-function makeFolder(dir: string): void {
-  const missing = [dir];
-  // A root is its own parent, and on Windows a drive may be missing.
-  for (let above = dirname(dir); !existsSync(above) && above !== dirname(above); above = dirname(above)) {
-    missing.unshift(above);
-  }
-  for (const folder of missing) {
-    try {
-      mkdirSync(folder, { mode: 0o700 });
-    } catch (error) {
-      // `dir` was there, or another process has just made the folder.
-      const taken = (error as NodeJS.ErrnoException).code === "EEXIST";
-      if (!taken || !statSync(folder, { throwIfNoEntry: false })?.isDirectory()) throw error;
-      continue;
-    }
-    syncFolder(dirname(folder));
-  }
 }
 
 /** Return the CLI's runs folder, `~/.yian/runs`, with `HOME` from `env` as `defaultRunLogPath` reads it. */

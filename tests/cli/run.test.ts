@@ -6,11 +6,14 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:
 import { EventEmitter, getEventListeners } from "node:events";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
+  closeSync,
+  constants,
   copyFileSync,
   cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -2672,6 +2675,46 @@ describe.skipIf(process.platform === "win32")("a pipe or a device as FLOW or --i
     expect(await running).toBe(130);
     expect([stdout(), stderr()]).toEqual(["", "cancelled by user\n"]);
   });
+});
+
+describe.skipIf(process.platform === "win32")("a pipe as FLOW is read once", () => {
+  test("at a terminal, where the command first looks whether to chat with the flow", async () => {
+    const pipe = testPipe(join(tmp, "pipe"));
+    pipe.send(ECHO_FLOW);
+    const { io, stdout, stderr } = testIo();
+    const tty = { ...io, stdin: new FakeInput(), stderrStream: new FakeOutput() };
+    const code = await main(["run", pipe.path, "-q", "--log", join(tmp, "run.jsonl"), "--input", "topic=clouds"], tty);
+    pipe.close();
+    expect(code, stderr()).toBe(0);
+    expect(stdout()).toBe('{"topic":"clouds"}\n');
+  });
+
+  test("by the child of --json, which gets each pipe the shell made, as `<(command)` does", () => {
+    const pipes = [ECHO_FLOW, '{"topic": "clouds"}'].map((text, i) => {
+      const pipe = testPipe(join(tmp, `pipe${i}`));
+      const fd = openSync(pipe.path, constants.O_RDONLY | constants.O_NONBLOCK);
+      pipe.send(text);
+      return { pipe, fd };
+    });
+    const runtime = process.versions.bun !== undefined ? ["--no-install", "--no-env-file"] : [];
+    const args = ["run", "--json", "-q", "/dev/fd/8", "--inputs=/dev/fd/9"];
+    const ran = spawnSync(process.execPath, [...runtime, CLI_ENTRY, ...args], {
+      cwd: tmp,
+      env: { HOME: tmp },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe", ...Array<"ignore">(5).fill("ignore"), ...pipes.map(({ fd }) => fd)],
+      timeout: 20_000,
+      killSignal: "SIGKILL",
+    });
+    for (const { pipe, fd } of pipes) {
+      pipe.close();
+      closeSync(fd);
+    }
+    expect([ran.status, ran.stdout], ran.stderr).toEqual([
+      0,
+      '{"format":"yian.cli.v1","output":{"topic":"clouds"},"status":"succeeded"}\n',
+    ]);
+  }, 25_000);
 });
 
 describe("childCommand", () => {

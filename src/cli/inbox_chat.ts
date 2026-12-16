@@ -105,7 +105,15 @@ import {
   waitingText,
 } from "./run.ts";
 import { sanitize } from "./sanitize.ts";
-import { cliLayer, freshLog, loadFlowFile, preflightKeys, resumedFillId, validateFillOptions } from "./startup.ts";
+import {
+  cliLayer,
+  freshLog,
+  loadFlowFile,
+  preflightKeys,
+  readFlowText,
+  resumedFillId,
+  validateFillOptions,
+} from "./startup.ts";
 import {
   type Draft,
   draftLabel,
@@ -1762,8 +1770,8 @@ export async function runOrChat(
     const given = { inbox, numWorkers, engineTrace, resume, rebind, mcpConfig, quiet, memory, fillId };
     return inboxChat(undefined, { ...given, inputValues: [] }, io, deps, { by: TYPIST });
   }
-  const flow = await chatFlow(flowPath, options, io);
-  if (flow === null) return run(flowPath, options, io);
+  const { flow, text } = await chatFlow(flowPath, options, io);
+  if (flow === null) return run(flowPath, { ...options, flowText: text }, io);
   const { inbox, inputValues, inputs, log, numWorkers, engineTrace, memory, embedding } = options;
   const chatOptions = { inbox, inputValues, inputs, log, numWorkers, engineTrace, memory, embedding };
   const { rebind, connection, provider, model, mcpConfig, quiet, fill, fillFile, fillId } = options;
@@ -1839,22 +1847,23 @@ async function resumeRefusal(flow: ComposedFlow, options: RunOrChatOptions, io: 
 /**
  * Return the flow at `flowPath` when `runOrChat` chats with it, else `null`, writing nothing. A
  * flow the chat could take whose `inbox` names none of its inboxes is returned too, so that
- * `inboxChat` refuses the name.
+ * `inboxChat` refuses the name. `text` is the file's, once read: a pipe gives it only once.
  */
 async function chatFlow(
   flowPath: string | undefined,
   options: RunOrChatOptions,
   io: CliIo,
-): Promise<ComposedFlow | null> {
-  if (flowPath === undefined || options.resume !== undefined || options.json || !atTerminal(io)) return null;
+): Promise<{ flow: ComposedFlow | null; text?: Promise<string> }> {
+  if (flowPath === undefined || options.resume !== undefined || options.json || !atTerminal(io)) return { flow: null };
   const silent: CliIo = { ...io, stderr: { write: async () => {} } };
+  const text = readFlowText(flowPath, { pipes: true });
   let flow: ComposedFlow | Diagnostic;
   try {
-    flow = await loadFlowFile(flowPath, silent, { engineTrace: false, fills: options });
+    flow = await loadFlowFile(flowPath, silent, { engineTrace: false, fills: options, text });
   } catch {
-    return null;
+    return { flow: null, text };
   }
-  if (flow instanceof Diagnostic) return null;
+  if (flow instanceof Diagnostic) return { flow: null, text };
   const count = lineInboxes(flow).length;
-  return (options.inbox !== undefined ? count > 0 : count === 1) ? flow : null;
+  return { flow: (options.inbox !== undefined ? count > 0 : count === 1) ? flow : null, text };
 }

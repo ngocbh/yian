@@ -159,7 +159,7 @@ export function resumedFillId(fillId: string | undefined, flow: ComposedFlow): s
  * flow; or, for a file that gives no text, a flow that doesn't load or a library, write why to
  * `io.stderr` and return its `Diagnostic` (the command then exits 1). A load error is its located
  * diagnostic; with `engineTrace`, the error's stack follows it, boxed. A library is `run.setup`.
- * The file may be a pipe where `pipes` is set.
+ * The file may be a pipe where `pipes` is set; `text` is what the caller has read of it.
  *
  * @throws {UsageError} As `fillOptions` does.
  * @throws {Error} A system error when the file can't be read, and `signal`'s reason, as `readFlowText` does.
@@ -170,12 +170,13 @@ export async function loadFlowFile(
   {
     engineTrace,
     fills = NO_FILLS,
+    text: given,
     ...pipe
-  }: { engineTrace: boolean; fills?: CliFills } & PipeOptions,
+  }: { engineTrace: boolean; fills?: CliFills; text?: Promise<string> | undefined } & PipeOptions,
 ): Promise<ComposedFlow | Diagnostic> {
   let text: string;
   try {
-    text = await readFlowText(path, pipe);
+    text = await (given ?? readFlowText(path, pipe));
   } catch (error) {
     if (!(error instanceof NotTextError)) throw error;
     const message = `can't read ${path}: ${error.reason}`;

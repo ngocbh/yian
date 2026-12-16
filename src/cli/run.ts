@@ -778,6 +778,8 @@ export async function reportRunLog(path: string, out: Writer, env: Env): Promise
  * an absent flag `false`.
  */
 export interface RunOptions {
+  /** FLOW's text, when the caller has read it. */
+  flowText?: Promise<string> | undefined;
   inputValues: readonly string[];
   inputs?: string | undefined;
   log?: string | undefined;
@@ -1278,7 +1280,7 @@ async function startRun(
     let loaded: ComposedFlow | Diagnostic;
     try {
       const pipe = { pipes: true, signal: controller.signal };
-      loaded = await loadFlowFile(flowPath!, io, { engineTrace, fills: options, ...pipe });
+      loaded = await loadFlowFile(flowPath!, io, { engineTrace, fills: options, text: options.flowText, ...pipe });
     } catch (error) {
       if (error instanceof HostStop) return stopped();
       throw error;

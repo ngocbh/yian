@@ -1288,6 +1288,7 @@ export class AgentNode extends Node {
         label: this.llmConfigLabel,
         callTime,
         setsProvider: this.setsProvider,
+        restarts: lastConfigStep(prior) !== null,
       }), layered };
     } catch (error) {
       throw credentialFault(error);

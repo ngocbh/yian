@@ -382,10 +382,10 @@ describe("refused, with the log as it was", () => {
       await at.subscribe("chatgpt");
     });
     expect(await refused(rig, options, { work: "claude" }, "rebind.provider")).toBe(
-      "the run can't rebind 'work' there: node 'a' is in the middle of its work on a connection of provider openai, and that one's is anthropic",
+      "the run can't rebind 'work' there: node 'a' is in the middle of its work on a connection of provider openai, and that one's is anthropic. Interrupt its turn first, or cancel the run",
     );
     expect(await refused(rig, options, { work: "chatgpt" }, "rebind.method")).toBe(
-      "the run can't rebind 'work' there: node 'a' is in the middle of its work on a connection whose method is api_key, and that one's is subscription",
+      "the run can't rebind 'work' there: node 'a' is in the middle of its work on a connection whose method is api_key, and that one's is subscription. Interrupt its turn first, or cancel the run",
     );
   });
 
@@ -887,7 +887,7 @@ describe("an agent still at work on the connection", () => {
     const { rig, first, models, options, say } = await chatting(PICKED, asksFirst);
     const { waits } = await say("one");
     const second = await replaced[kind](rig);
-    const held = `the run can't rebind 'office' there: node 'turns#0/reply' is in the middle of its work on ${why[kind]}`;
+    const held = `the run can't rebind 'office' there: node 'turns#0/reply' is in the middle of its work on ${why[kind]}. Interrupt its turn first, or cancel the run`;
     const rebind = { office: "office" };
     // While its question is open, and once it is answered.
     expect(await refused(rig, options, rebind, cut[kind])).toBe(held);
@@ -929,8 +929,8 @@ describe("an agent still at work on the connection", () => {
 
   describe("a structured agent that was interrupted", () => {
     /** It asked the user on the key, then was interrupted, and `office` is of `kind` now; `telling` are models that say how they ask for its answer. */
-    async function structured(kind: (typeof kinds)[number]) {
-      const { rig, options, say } = await chatting(PICKED, asksFirst, { output: "!Optional(Answer)" });
+    async function structured(kind: (typeof kinds)[number], config = PICKED) {
+      const { rig, options, say } = await chatting(config, asksFirst, { output: "!Optional(Answer)" });
       await say("one");
       await replaced[kind](rig);
       await interrupt(rig.log, "notes", { env: rig.env });
@@ -954,6 +954,17 @@ describe("an agent still at work on the connection", () => {
       const result = await advance({ ...options, rebind: { office: "spare" } });
       expect(result.status, result.failure?.message).toBe("waiting");
       expect(rig.rebound().map((each) => each["office"]![0])).toEqual(["office", "spare"]);
+      expect(options.models.requests).toHaveLength(1);
+    });
+
+    test("that such models take up after a rebind stops, and may go back, though it sets its provider", async () => {
+      const { rig, options, telling } = await structured("another provider's key", '{connection: "${turn.output.connection}", provider: openai}');
+      await crashAfter(rig.records().length + 1, () => advance({ ...telling, rebind: { office: "office" } }));
+      expect(await rejected(advance(options))).toMatchObject({ code: "provider.connection_changed", connection: "office", provider: "openai" });
+      expect(inspectRun(rig.log).failure ?? null).toBeNull();
+      await rig.save("spare", "sk-b");
+      const result = await advance({ ...options, rebind: { office: "spare" } });
+      expect(result.status, result.failure?.message).toBe("waiting");
       expect(options.models.requests).toHaveLength(1);
     });
   });
@@ -1024,9 +1035,44 @@ test("an agent in flight that started on a host's own model holds the name to it
   await rig.subscribe("plan");
   await rig.save("claude", "sk-c", { provider: "anthropic", model: "claude-test" });
   const models = recording(rig.env, answers("done"));
-  expect(await refused(rig, { ...options, models }, { office: "claude" }, "rebind.provider")).toContain("node 'a' asks for provider openai");
+  expect(await refused(rig, { ...options, models }, { office: "claude" }, "rebind.provider")).toContain(
+    "node 'a' is in the middle of its work on a connection of provider openai, and that one's is anthropic",
+  );
   expect((await advance({ ...options, models, rebind: { office: "plan" } })).output).toBe("done");
   expect(sentTo(models)).toEqual([["chatgpt.com", "at-plan"]]);
+});
+
+test.each([
+  ["the name", 'connection: !str "${pick.output}", provider: openai, model: gpt-x'],
+  ["its provider's default", 'provider: openai, model: !str "${pick.output}"'],
+])("an agent that waits since a start on a host's own model, asking for %s, holds it to its provider alone", async (_, config) => {
+  const rig = new Rig();
+  await rig.save("office", "sk-a");
+  const own = new ScriptedModel([callReply(["ask_user", { question: "Go?" }, "call_1"])], { provider: "openai", model: "gpt-x" });
+  const options = { log: rig.log, env: rig.env, tools: { ask_user: async () => pending() } };
+  const flow = await flowOf(
+    'pick: {kind: code, output: !str , code: "return \'office\'"}',
+    `a: {kind: agent, prompt: hi, tools: [ask_user], llm_config: {${config}}}`,
+    "go: {kind: call, call: ask, input: {prompt: now?}, output: !str }",
+    'b: {kind: agent, prompt: hi, depends_on: [go], llm_config: {connection: !str "${pick.output}"}}',
+  );
+  const { waits } = await runFlow(flow, {}, { ...options, llmConfig: { provider: "openai" }, models: serving(own) });
+  const answer = (node: string) => complete(rig.log, waits.find((each) => each.node === node)!.callId!, { output: "yes" }, { env: rig.env });
+  // Another agent binds the name, while `a` still waits.
+  const models = recording(rig.env, orClaude(answers("done")));
+  await answer("go");
+  expect((await advance({ ...options, models })).status).toBe("waiting");
+  expect(rig.steps("llm_config").map((step) => step["effective_llm_config"]["_connection"]?.name ?? null)).toEqual([null, "office"]);
+  await rig.save("claude", "sk-c", { provider: "anthropic", model: "claude-test" });
+  expect(await refused(rig, { ...options, models }, { office: "claude" }, "rebind.provider")).toContain(
+    "node 'a' is in the middle of its work on a connection of provider openai, and that one's is anthropic",
+  );
+  await rig.subscribe("plan");
+  expect((await advance({ ...options, models, rebind: { office: "plan" } })).status).toBe("waiting");
+  await answer("a");
+  const result = await advance({ ...options, models });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  expect(sentTo(models).at(-1)).toEqual(["chatgpt.com", "at-plan"]);
 });
 
 describe("what the next agent asks for, on another provider", () => {
@@ -1050,6 +1096,17 @@ describe("what the next agent asks for, on another provider", () => {
     expect(await refused(rig, options, { office: "plan" }, "rebind.block")).toContain("node 'b' llm_config.openai");
     await rig.save("key", "sk-b");
     expect((await advance({ ...options, rebind: { office: "key" } })).output).toBe("office");
+  });
+
+  test("a provider option that did nothing on the old provider, and that no connection of the new one takes", async () => {
+    const { rig, models, options } = await ended(
+      "openai",
+      'b: {kind: agent, prompt: hi, depends_on: [a], llm_config: {connection: !str "${a.output}", model: codex-x, openrouter: {temperature: 0.5}}}',
+    );
+    await rig.save("router", "sk-b", { provider: "openrouter" });
+    expect(await refused(rig, options, { office: "router" }, "rebind.block")).toContain("node 'b' llm_config.openrouter");
+    expect((await advance(options)).output).toBe("office");
+    expect(sentTo(models)).toEqual(Array(2).fill(["api.openai.com", "sk-a"]));
   });
 
   test("a later agent that names only the provider gets its default connection, so it holds that one to it", async () => {

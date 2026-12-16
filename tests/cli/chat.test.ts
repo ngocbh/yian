@@ -2424,22 +2424,67 @@ describe("a chat whose connection is lost", () => {
     TIMEOUT,
   );
 
+  /** Why a chat stops whose pick `work/<model>` was of xai, once `work` is an Anthropic login. */
+  const ANOTHERS = (model: string) =>
+    `the chat can't go on: connection 'work' is a connection of provider anthropic now, and 'work/${model}' was picked on one of provider xai\n`;
+
   test(
-    "a later pick goes to the login that has the name as the next line is sent, saved again for another provider or not",
+    "a later pick whose login is saved again for another provider before the next line stops the chat there, for /model to decide",
     async () => {
       const chat = await chatOnWork();
-      const { chatting, enter, rest, logs, stdin } = chat;
+      const { chatting, model, enter, rest, logs, stdin, stderr } = chat;
       await onSpare(chat);
       await pickWork(chat, "grok-4.3", "(model: work/grok-4.3, from the next reply)\n");
       await store().remove("work");
       await save("work", "anthropic");
-      await enter("more", "re: more", true);
+      const calls = model.requests.length;
+      await enter("more", HINT);
+      expect(stderr()).toContain(ANOTHERS("grok-4.3") + HINT);
+      // Enter tries again, and it is still so.
+      await enter("", HINT);
+      expect(model.requests).toHaveLength(calls);
+      // The pick stays the chat's model, and the stand-in finishes the turn.
+      await enter("/model", "Model for the next replies");
+      const row = () => /(\d)\. spare\/grok-4\.3 · finishes this turn/.exec(stderr().split("Model for the next replies").at(-1)!);
+      await until(() => row() !== null);
+      await enter(row()![1]!, "re: more", true);
       await rest();
       stdin.write(`/exit${ENTER}`);
       const { code, access } = await chatting;
-      expect([code, builtWith(access)]).toEqual([0, ["work/grok-4.3", "spare/grok-4.3", "work/grok-4.3"]]);
-      expect(access.configs.at(-1)).toMatchObject({ provider: "anthropic" });
-      expect(rebounds(logs()[0]!)).toEqual([{ work: "spare" }, { work: "work" }]);
+      expect([code, builtWith(access)]).toEqual([0, ["work/grok-4.3", "spare/grok-4.3", "spare/grok-4.3"]]);
+      expect(rebounds(logs()[0]!)).toEqual([{ work: "spare" }]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a later pick whose login is saved again for another provider mid-turn stays stopped after Esc has ended that turn",
+    async () => {
+      const lost = lostAfterCall();
+      const chat = await chatOnWork({ answer: lost.answer });
+      const { chatting, model, enter, rest, logs, stdin, stderr } = chat;
+      await onSpare(chat);
+      await pickWork(chat, "grok-4.3", "(model: work/grok-4.3, from the next reply)\n");
+      await enter("go", HINT);
+      await lost.removed();
+      await save("work", "anthropic");
+      const calls = model.requests.length;
+      const from = stderr().length;
+      stdin.write(ESCAPE);
+      await until(() => stderr().includes("(interrupted)\n", from));
+      await rest();
+      await enter("more", HINT);
+      expect(stderr().slice(from)).toContain(ANOTHERS("grok-4.3") + HINT);
+      expect(model.requests).toHaveLength(calls);
+      // Put right, the same line goes on with the pick.
+      await store().remove("work");
+      await save("work");
+      await enter("", "re: more", true);
+      await rest();
+      stdin.write(`/exit${ENTER}`);
+      const { code, access } = await chatting;
+      expect([code, builtWith(access).at(-1), access.configs.at(-1)!["provider"]]).toEqual([0, "work/grok-4.3", "xai"]);
+      expect(rebounds(logs()[0]!).filter((each) => Object.keys(each).length > 0)).toEqual([{ work: "spare" }, { work: "work" }, { work: "work" }]);
     },
     TIMEOUT,
   );
@@ -2476,20 +2521,25 @@ describe("a chat whose connection is lost", () => {
     TIMEOUT,
   );
 
-  test.each([["/exit", true], ["the end of input", false]])(
-    "a later pick whose login is removed before %s leaves with a note, the run kept on the stand-in",
-    async (_, typed) => {
+  test.each([
+    ["removed before /exit", true, false, "the connection to rebind 'work' to can't be used: [^\\n]*"],
+    ["removed before the end of input", false, false, "the connection to rebind 'work' to can't be used: [^\\n]*"],
+    ["saved again for another provider before /exit", true, true, "connection 'work' is a connection of provider anthropic now, [^\\n]*"],
+  ])(
+    "a later pick whose login is %s leaves with a note, the run kept on the stand-in",
+    async (_, typed, again, why) => {
       const chat = await chatOnWork();
       const { chatting, logs, stdin, stderr } = chat;
       await onSpare(chat);
       await pickWork(chat, "grok-4.3", "(model: work/grok-4.3, from the next reply)\n");
       await store().remove("work");
+      if (again) await save("work", "anthropic");
       if (typed) stdin.write(`/exit${ENTER}`);
       else stdin.end();
       const { code, access } = await chatting;
       expect(code, stderr()).toBe(0);
       const after = stderr().split("(model: work/grok-4.3, from the next reply)\n").at(-1)!;
-      expect(after).toMatch(/^\(the connection to rebind 'work' to can't be used: [^\n]*\)\n(?:.*\n)*session ended\n/);
+      expect(after).toMatch(new RegExp(`^\\(${why}\\)\\n(?:.*\\n)*session ended\\n`));
       expect(after).not.toContain("the chat can't go on");
       expect(builtWith(access)).toEqual(["work/grok-4.3", "spare/grok-4.3"]);
       expect(rebounds(logs()[0]!)).toEqual([{ work: "spare" }]);
@@ -3104,7 +3154,7 @@ describe("a chat whose connection is lost", () => {
       await save("spare");
       const before = readRunLog(logs()[0]!).length;
       await enter("/model", "  4. ");
-      await enter("1", " is in the middle of its work on a connection of provider anthropic, and that one's is xai)\n" + HINT);
+      await enter("1", " is in the middle of its work on a connection of provider anthropic, and that one's is xai. Interrupt its turn first, or cancel the run)\n" + HINT);
       expect(readRunLog(logs()[0]!)).toHaveLength(before);
       // Still stuck.
       await enter("", HINT);

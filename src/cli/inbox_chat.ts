@@ -251,6 +251,11 @@ export interface InboxChatHost {
    * returns what the user can do about `fault`, printed after it. Absent, the chat ends then.
    */
   stuck?: ((fault: StuckChat["fault"]) => string) | null;
+  /**
+   * Asked before each move of the run that may start a reply, `rebind` a command's that would go with it
+   * (`ChatCommandOutcome`): why the chat stops there instead, as on a lost connection; `null` to go on.
+   */
+  check?: ((rebind: Readonly<Record<string, string>>) => ConnectionFault | null) | null;
   /** What the first prompt's box holds, read once `start` has run. */
   draft?: Draft;
   /**
@@ -1373,22 +1378,29 @@ export async function inboxChat(
      * done allows. A rebind given now takes the place of the command's for its names.
      *
      * Once the inbox is closed, no Enter comes to try it again: a refusal is noted, and the run moves on without
-     * it, which starts no reply.
+     * it, which starts no reply. Nor does a move that only `ends` a stopped one, which leaves it for the next.
      *
-     * @throws {ConnectionFault} The run refused the command's rebind: the connections changed since the command.
+     * @throws {ConnectionFault} The host stops the chat there (`InboxChatHost.check`), or the run refused the
+     *   command's rebind: the connections changed since the command.
      */
-    const moveRun = async (rebind: Readonly<Record<string, string>> | null = null): Promise<RunResult> => {
+    const moveRun = async (rebind: Readonly<Record<string, string>> | null = null, ends = false): Promise<RunResult> => {
       const riding = rebind === null ? carried : null;
+      const without = () => move({ log: path, checkLlmConfigs, memory, ...shared });
+      const refused = async (why: Error) => {
+        carried = null;
+        await note(`(${forTerminal(why.message, io.stderr)})\n`);
+        return without();
+      };
+      const barred = rebind === null ? (host.check?.(riding ?? {}) ?? null) : null;
+      if (barred !== null && closed) return refused(barred);
+      if (barred !== null && ends) return without();
+      if (barred !== null) throw barred;
       let result: RunResult;
       try {
         result = await move({ log: path, checkLlmConfigs, memory, rebind: rebind ?? riding, ...shared });
       } catch (error) {
         if (riding === null || !(error instanceof RebindRefused) || error.connection === null) throw error;
-        if (closed) {
-          carried = null;
-          await note(`(${forTerminal(error.message, io.stderr)})\n`);
-          return move({ log: path, checkLlmConfigs, memory, ...shared });
-        }
+        if (closed) return refused(error);
         // Stuck there, the chat's model stays the one picked, for `/model` to decide.
         const code = error.code === "rebind.target" ? "provider.connection_missing" : "provider.connection_changed";
         throw new ConnectionFault({ code, connection: error.connection, message: error.message });
@@ -1401,9 +1413,10 @@ export async function inboxChat(
       }
       return result;
     };
-    const advanceRun = (rebind: Readonly<Record<string, string>> | null = null) =>
-      settle(() => (lastSeq(path) === undefined ? begin() : moveRun(rebind)));
-    const moveOn = (rebind: Readonly<Record<string, string>> | null = null) => inTurn(() => advanceRun(rebind));
+    const advanceRun = (rebind: Readonly<Record<string, string>> | null = null, ends = false) =>
+      settle(() => (lastSeq(path) === undefined ? begin() : moveRun(rebind, ends)));
+    const moveOn = (rebind: Readonly<Record<string, string>> | null = null, ends = false) =>
+      inTurn(() => advanceRun(rebind, ends));
     /**
      * Close the inbox, as `/exit` does, and move the run on. A run that ended under the chat (a
      * cancel from outside) refuses the close as `ended`; the move then reads how it ended.
@@ -1617,7 +1630,7 @@ export async function inboxChat(
         interrupting = null;
         // Stuck on a lost connection, the stopped reply's turn ends at once: its start ends on the
         // interrupt without the login. The next line needs one again.
-        if (fault !== null && stoppedReply) result = await moveOn();
+        if (fault !== null && stoppedReply) result = await moveOn(null, true);
         continue;
       }
       if ("aborted" in read) {

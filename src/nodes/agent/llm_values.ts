@@ -587,20 +587,21 @@ export function callTimeConfig(
  *   run start checked.
  * @param agent.setsProvider Whether the agent's own or its flow's `llm_config:` sets `provider` (`writesProvider`);
  *   only a call-time agent's counts.
+ * @param agent.restarts Whether an earlier start of the agent recorded its config, which this one asks for again.
  * @throws {ConnectionFault} The connection is gone or changed; or the name reaches another provider than a
  *   static agent's config asks for, which run start checked against it, or than a call-time agent's run start
- *   asks for, as after another agent or a rebind bound it so: a rebind can put either right. Or a static
- *   agent's reaches an API that refuses its provider block, though run start took it.
+ *   or an earlier start of it asks for, as after another agent or a rebind bound it so: a rebind can put each
+ *   right. Or a static agent's reaches an API that refuses its provider block, though run start took it.
  * @throws {BindingError} A call-time agent's config gives no provider or model, or its connection refuses
- *   its provider block; or the connection is another provider's than a call-time agent's or its flow's layer
- *   asks for (`contract.input`, with the field's authored site when known).
+ *   its provider block; or, on its first start, the connection is another provider's than a call-time agent's or
+ *   its flow's layer asks for (`contract.input`, with the field's authored site when known).
  *   One that wraps a `RangeError` keeps it as its `cause`.
  */
 export function bindStart(
   config: Readonly<AgentConfig>,
   view: ConnectionView | null,
   table: ReadonlyMap<string, Connection>,
-  agent: { path: string; label: string | null; callTime: CallTimeLLM | null; setsProvider: boolean },
+  agent: { path: string; label: string | null; callTime: CallTimeLLM | null; setsProvider: boolean; restarts: boolean },
 ): AgentConfig {
   const { callTime } = agent;
   const { site, callsite, path, label } = named(agent.path, agent.label);
@@ -639,9 +640,9 @@ export function bindStart(
   if (connection !== null && connection.provider !== bound["provider"]) {
     const why = otherProvider(bound["connection"] as string, connection.provider, bound["provider"] as string);
     const text = `${fieldWhere(site, ["connection"])}${callsite}: ${why}`;
-    // Only where a rebind can end it: run start checked the static config against the login, or a call-time one's
-    // provider is the run start's.
-    if (callTime === null || !agent.setsProvider) throw changed(connection, text);
+    // Only where a rebind can end it: run start checked the static config against the login, a call-time one's
+    // provider is the run start's, or an earlier start was on that provider.
+    if (callTime === null || !agent.setsProvider || agent.restarts) throw changed(connection, text);
     throw refused(text, originOf("connection"));
   }
   try {

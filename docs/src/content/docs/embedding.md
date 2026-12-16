@@ -391,8 +391,8 @@ was. Its `connection` is the name whose entry was refused, or `null` for `rebind
 | `rebind.unknown_name` | No agent has used the name, and none about to start asks for it |
 | `rebind.name` | No run can ask for a name like this one, or it is a key |
 | `rebind.target` | The new connection isn't there, can't be used, or isn't [allowed](#limit-the-connections). The message doesn't show the name you gave, in case it was a key |
-| `rebind.provider` | The new connection is another provider's, while an agent is at work on the old one, or an agent that is about to start, or may start later, asks for the old provider |
-| `rebind.method` | The new connection logs in another way, such as with a key in place of a ChatGPT subscription, while an agent is at work on the old one |
+| `rebind.provider` | The new connection is another provider's, while an agent is at work on the old one, or an agent that is about to start, or may start later, asks for the old provider. [Interrupt](#interrupt-and-cancel) the turn at work first, or cancel the run |
+| `rebind.method` | The new connection logs in another way, such as with a key in place of a ChatGPT subscription, while an agent is at work on the old one. Interrupt its turn first, or cancel the run |
 | `rebind.model` | An agent about to start sets no model, the new connection has none, as an `env:` one, and `YIAN_DEFAULT_MODEL` isn't set |
 | `rebind.block` | An agent that asks for the name sets a provider option the new connection's API refuses |
 | `rebind.thinking` | An agent is between tool calls with Anthropic's manual thinking (`type: enabled`), which only the connection it came from takes back. Once you [interrupt](#interrupt-and-cancel) that turn it can be rebound, though Anthropic may still refuse its next one, whose history lacks that thinking |

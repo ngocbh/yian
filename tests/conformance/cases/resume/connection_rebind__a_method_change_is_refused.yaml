@@ -26,7 +26,7 @@ resume:
 expect:
   raises:
     class: RebindRefused
-    message: 'the run can''t rebind ''server'' there: node ''chat'' is in the middle of its work on a connection whose method is api_key, and that one''s is none'
+    message: 'the run can''t rebind ''server'' there: node ''chat'' is in the middle of its work on a connection whose method is api_key, and that one''s is none. Interrupt its turn first, or cancel the run'
   trace:
   - - run_started
     - null

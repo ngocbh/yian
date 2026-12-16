@@ -88,10 +88,11 @@ export function rebindEntries(rebind: unknown): ReadonlyMap<string, string> {
  * an entry that gives the same connection changes nothing and is left out. Nothing is changed.
  *
  * A name can be rebound once an agent has bound it, or when one of `starts` asks for it. The connection must
- * be of the provider and method of the one each agent still in flight under the name started on, and fit every
- * config that asks for it: those of `starts`, and the ones run start fixed of agents that may still start, which
- * hold the provider their login gave where the flow sets none. An agent that has ended holds the name to nothing.
- * A config that a later agent gets from a value is known only as it starts.
+ * be of the provider and method of the one each agent still in flight under the name started on, or of the provider
+ * it recorded, when its start's models bound none. It must also fit every config that asks for the name: those of
+ * `starts`, and the ones run start fixed of agents that may still start, which hold the provider their login gave
+ * where the flow sets none. An agent that has ended holds the name to nothing. A config that a later agent gets
+ * from a value is known only as it starts.
  *
  * @param connections Reads the connections there are now; read only for an entry.
  * @param starts The starts this advance would make at once (`nextStarts`).
@@ -108,6 +109,8 @@ export function reboundConnections(
   if (entries.size === 0) return {};
   const view = connections();
   if (view === null) throw new RebindRefused("rebind.models", "the models given to this run bind no connections, so none can be rebound");
+  // One that names no connection asks for its provider's default as it starts.
+  const nameOf = (config: Asking["config"]) => (config["connection"] as string | null) ?? askedName(view, config);
   const started = Object.entries(inFlightLlmConfigs(state.flow.nodes, state.nodeSteps)).filter(([node]) => !ending.has(node));
   const starting = starts.map(({ nodeId, asked }): Asking => ({ node: nodeId, name: askedName(view, asked), config: asked }));
   const mayStart = laterStarts(state, ending);
@@ -115,8 +118,7 @@ export function reboundConnections(
     ...starting,
     ...Object.entries(state.effectiveLlmByStaticPath)
       .filter(([path]) => mayStart(path))
-      // One that names no connection asks for its provider's default as it starts.
-      .map(([node, config]) => ({ node, name: (config["connection"] as string | null) ?? askedName(view, config), config })),
+      .map(([node, config]) => ({ node, name: nameOf(config), config })),
   ];
   const known = new Set([...state.connections.keys(), ...starting.flatMap(({ name }) => name ?? [])]);
   const rebound: [string, Connection][] = [];
@@ -127,13 +129,17 @@ export function reboundConnections(
     if (bound !== null && isBound(given, bound)) continue;
     const refuse = (code: RebindRefusal, why: string) =>
       new RebindRefused(code, `the run can't rebind ${reprText(name)} there: ${why}`, name);
-    for (const [node, config] of started.filter(([, each]) => each["connection"] === name)) {
-      // `null` for one whose start was given models that bind none.
-      const on = config["_connection"] as Connection | null;
+    for (const [node, config] of started.filter(([, each]) => nameOf(each) === name)) {
+      // A start whose models bind no connection recorded its provider alone.
+      const on = (config["_connection"] as Connection | null) ?? { provider: config["provider"], method: given.method };
       for (const [code, field] of [["rebind.provider", "provider"], ["rebind.method", "method"]] as const) {
-        if (on === null || on[field] === given[field]) continue;
+        if (on[field] === given[field]) continue;
         const has = field === "provider" ? "of provider" : "whose method is";
-        throw refuse(code, `node ${reprText(node)} is in the middle of its work on a connection ${has} ${on[field]}, and that one's is ${given[field]}`);
+        throw refuse(
+          code,
+          `node ${reprText(node)} is in the middle of its work on a connection ${has} ${on[field]}, and that one's is ${given[field]}. ` +
+            "Interrupt its turn first, or cancel the run",
+        );
       }
       if (given.id === bound?.id || !needsReasoning(state, node, config)) continue;
       throw refuse(
@@ -155,10 +161,10 @@ export function reboundConnections(
       }
       const on = { ...config, provider: given.provider };
       const problem = blockRefusal({ ...on, model }, connectionRecord(given));
-      // One that the old connection's API refuses too, or the provider's usual one after another provider's, isn't
-      // the rebind's to fix: its start fails by itself.
-      const before = bound?.provider === given.provider ? bound : null;
-      if (problem !== null && blockRefusal(on, before) === null) {
+      // One that the old connection's API refuses too, or the provider's usual one for a name not bound yet, isn't
+      // the rebind's to fix: its start fails by itself. On another provider's connection, the block did nothing.
+      const moves = bound !== null && bound.provider !== given.provider;
+      if (problem !== null && (moves || blockRefusal(on, bound) === null)) {
         throw refuse("rebind.block", blockProblem(`node ${reprText(node)} llm_config`, refusedBlock(on).slice(1), problem));
       }
     }

@@ -181,7 +181,7 @@ layer's.
 | `input` | The inputs the run recorded |
 | `events` | The events of this call |
 | `waits` | What a waiting run waits on: `node`, `callId`, `tool`, `inbox` (a list, for a take of several inboxes), `deadline`, `settled`, and `held` (whether [`beforeToolCall`](#gate-tool-calls) held the call) |
-| `unread` | At the end of a run, the messages nothing read, as send seqs by inbox: those still queued, and those given to a `take` whose node hadn't succeeded when the run ended |
+| `unread` | At the end of a run, the messages nothing read, as send seqs by inbox: those still queued, and those given to a `take` whose node hadn't succeeded when the run ended. Before you give a [background call's end note](#background-calls-lifetime) to a new run, see what it says there |
 | `background` | A waiting run's open [background calls](/agents/#background-calls), or at a terminal status the calls the run's end cancelled: `handle`, `inbox`, `tool`, `label`, `node`, `owner`, `startedAt` (epoch ms), `state` (see [Background calls' lifetime](#background-calls-lifetime)), `outcome`, `delivered`, and `live` (whether its owner's lease is held) |
 | `crashedAttempts` | Node attempts a resume ran again after a crash, by node id |
 | `memoryDrift` | After `advance` recovers a crash or a stop, each memory that changed since the run started, the run's own writes included: `input`, `identity`, and the `recorded` and `current` versions |
@@ -891,6 +891,14 @@ const calls = backgroundCalls(log); // [{ handle, state: "open", live: false, ..
   - The end of a call that ended while held leaves out how long the call ran, as a resume's does.
     The process that holds it says so when the hold is released.
   - It reads the log only and writes nothing.
+- An end note that was sent but not read is in `unread`, as it was sent. Given to a new run, a cut
+  one still says that `background_wait` returns the rest. That call fails there at once: the agent
+  reads `<handle> is not one of your background calls.` and goes on.
+  - To give the agent the whole result, read `background.result` from the note's `pool_commit`. A
+    note sent again after a hold has `background.again` there instead: the seq of an earlier record
+    to look in.
+  - Give the new run a `runId` of its own. A handle starts with the run's id, so under the old id it
+    can name one of the new run's calls, and the agent reads that call's result.
 
 #### After a restart
 

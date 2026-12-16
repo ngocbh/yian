@@ -13,8 +13,14 @@ import {
   type ErrorKind,
 } from "../../src/llm/errors.ts";
 import { REDACTED, redactKeys } from "../../src/llm_clients/redact.ts";
-import type { JsonObject } from "../../src/typesys/json.ts";
-import { LIMIT_REACHED, TOO_LARGE } from "./request_errors.ts";
+import type { JsonObject, JsonValue } from "../../src/typesys/json.ts";
+import {
+  FLAGGED_INPUT,
+  LIMIT_REACHED,
+  OPENROUTER_403,
+  OPENROUTER_DECLINED_REPLIES,
+  TOO_LARGE,
+} from "./request_errors.ts";
 
 /** Return the error for a reply from provider `p` with `status`, header record `headers` and `body`. */
 function reply(status: number, headers: Record<string, string> = {}, body = "") {
@@ -262,6 +268,112 @@ describe("a request over the account's limit", () => {
     expect(kindForStatus(429, errorBody({ message: TOO_LARGE, code: "insufficient_quota" }))).toBe("quota");
     const others = [400, 401, 403, 413, 500].map((status) => kindForStatus(status, body));
     expect(others).toEqual(["bad_request", "auth", "permission", "bad_request", "server"]);
+  });
+});
+
+describe("OpenRouter's 403s", () => {
+  test.each(OPENROUTER_403)("%s", (_name, error, kind) => {
+    const err = reply(403, {}, errorBody(error));
+    expect(err.kind).toBe(kind);
+    expect(err.status).toBe(403);
+    expect(err.retryable).toBe(false);
+    expect(err.message).toBe(`p returned HTTP 403 (${kind}): ${error["message"] as string}`);
+  });
+
+  test.each(OPENROUTER_DECLINED_REPLIES)("%s from its Responses API", (_name, declined) => {
+    const err = reply(403, {}, JSON.stringify(declined));
+    expect(err.kind).toBe("refused");
+    expect(err.message).toBe(`p returned HTTP 403 (refused): ${(declined["error"] as JsonObject)["message"] as string}`);
+  });
+
+  // `content_policy_violation` is a content filter's code on any 4xx.
+  const FIELDS = OPENROUTER_403.filter(([name, , kind]) => kind !== "permission" && name !== "a content filter");
+
+  test.each(FIELDS)("the fields of %s change no other status", (_name, error) => {
+    const expected: [number, ErrorKind][] = [
+      [400, "bad_request"],
+      [401, "auth"],
+      [402, "quota"],
+      [404, "not_found"],
+      [429, "rate_limit"],
+      [500, "server"],
+    ];
+    for (const [status, kind] of expected) {
+      expect([status, kindForStatus(status, errorBody({ ...error, code: status }))]).toEqual([status, kind]);
+      expect([status, kindForStatus(status, errorBody(error))]).toEqual([status, kind]);
+    }
+  });
+
+  test.each(FIELDS)("the fields of %s decide nothing outside OpenRouter's shape", (_name, error) => {
+    const { code: _, metadata, ...rest } = error;
+    const bodies: JsonValue[] = [
+      // Another provider's body: no code, a code of its own, or the status as text.
+      { error: { ...rest, metadata: metadata! } },
+      { error: { ...rest, metadata: metadata!, code: "permission_denied" } },
+      { error: { ...rest, metadata: metadata!, code: "403" } },
+      { error: { ...rest, metadata: metadata!, code: 401 } },
+      // The fields in another place, or in text that a person can influence.
+      { error: { ...rest, code: 403, ...(metadata as JsonObject) } },
+      { error: { code: 403, message: "Forbidden." }, metadata: metadata! },
+      { error: { code: 403, message: JSON.stringify(metadata), metadata: {} } },
+      { error: { code: 403, message: "Forbidden.", metadata: JSON.stringify(metadata) } },
+      { error: { code: 403, message: "Forbidden.", metadata: [metadata!] } },
+      { error: { code: 403, message: "Forbidden.", metadata: { raw: JSON.stringify({ error }) } } },
+      { error: JSON.stringify(error) },
+      [{ error }],
+      { ...(error as JsonObject) },
+    ];
+    for (const body of bodies) {
+      const text = JSON.stringify(body);
+      expect([text, kindForStatus(403, text)]).toEqual([text, "permission"]);
+    }
+  });
+
+  test("a field with another value, or half of a moderation error, is no match", () => {
+    const metadata: JsonObject[] = [
+      { limit_source: "workspace" },
+      { limit_source: "openrouter_in_flight_budget" },
+      { limit_source: "OPENROUTER_KEY_LIMIT" },
+      { limit_source: ["openrouter_key_limit"] },
+      { limit_source: null },
+      { error_type: "Refusal" },
+      { error_type: ["refusal"] },
+      { reasons: ["The key has no access to this model."] },
+      { flagged_input: FLAGGED_INPUT },
+      { reasons: "violence", flagged_input: FLAGGED_INPUT },
+      { reasons: ["violence"], flagged_input: null },
+    ];
+    for (const each of metadata) {
+      const text = errorBody({ code: 403, message: "Forbidden.", metadata: each });
+      expect([text, kindForStatus(403, text)]).toEqual([text, "permission"]);
+    }
+    const declined = OPENROUTER_DECLINED_REPLIES[0]![1];
+    for (const each of [{ status: "completed" }, { error_type: "permission_denied" }, { error_type: null }]) {
+      const text = JSON.stringify({ ...declined, ...each });
+      expect([text, kindForStatus(403, text)]).toEqual([text, "permission"]);
+    }
+  });
+
+  test("a body that can't be read is a permission error", () => {
+    const spent = errorBody(OPENROUTER_403.find(([, , kind]) => kind === "quota")![1]);
+    const deep = `{"error":{"code":403,"metadata":{"limit_source":"openrouter_key_limit","x":${"[".repeat(10_000)}${"]".repeat(10_000)}}}}`;
+    const bodies = ["", "null", "openrouter_key_limit", spent.slice(0, -1), `${spent}x`, `data: ${spent}`, deep];
+    for (const body of bodies) expect(kindForStatus(403, body)).toBe("permission");
+  });
+
+  test("a huge body is read within the bound on received JSON", () => {
+    const [, error] = OPENROUTER_403.find(([name]) => name === "a moderation flag")!;
+    const long = { ...error, metadata: { ...(error["metadata"] as JsonObject), raw: "x".repeat(5_000_000) } };
+    expect(kindForStatus(403, errorBody(long))).toBe("refused");
+    const many = { ...error, metadata: { ...(error["metadata"] as JsonObject), raw: Array(2_000_000).fill(0) } };
+    expect(kindForStatus(403, errorBody(many))).toBe("permission");
+  });
+
+  test("the message of a moderation error holds nothing of the flagged input", () => {
+    const [, error] = OPENROUTER_403.find(([name]) => name === "a moderation flag")!;
+    const err = reply(403, {}, errorBody(error));
+    expect(err.message).toBe("p returned HTTP 403 (refused): Your input was flagged.");
+    expect(`${err.stack}${JSON.stringify(err)}`).not.toContain(FLAGGED_INPUT);
   });
 });
 

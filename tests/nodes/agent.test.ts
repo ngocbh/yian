@@ -569,6 +569,9 @@ describe("forward", () => {
     ["provider.context_length", 400, "This model's maximum context length is 128000 tokens (context_length_exceeded)"],
     ["provider.context_length", 429, TOO_LARGE],
     ["provider.refused", 400, '{"error": {"code": "content_filter", "message": "The response was filtered"}}'],
+    ["provider.refused", 403, '{"error": {"code": 403, "message": "No.", "metadata": {"error_type": "refusal"}}}'],
+    ["provider.quota", 403, '{"error": {"code": 403, "message": "Spent.", "metadata": {"limit_source": "openrouter_key_limit"}}}'],
+    ["provider.auth", 403, '{"error": {"code": 403, "message": "Forbidden."}}'],
   ])("%s through the node", async (code, status, message) => {
     const error = new ProviderError(kindForStatus(status, message), message, { status });
     const failure = failureOf(await evaluate(agent(), new ScriptedModel([error], NATIVE)));

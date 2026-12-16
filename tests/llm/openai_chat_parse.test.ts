@@ -7,7 +7,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { encodeBody } from "../../src/llm/body.ts";
-import { type ErrorKind, ProviderError } from "../../src/llm/errors.ts";
+import { type ErrorKind, kindForStatus, ProviderError } from "../../src/llm/errors.ts";
 import {
   collect,
   type Event,
@@ -39,7 +39,7 @@ import {
 } from "../../src/llm/messages.ts";
 import { OpenAIChat, PROTOCOL } from "../../src/llm/protocols/openai_chat.ts";
 import type { JsonObject, JsonValue } from "../../src/typesys/json.ts";
-import { LIMIT_REACHED, TOO_LARGE } from "./request_errors.ts";
+import { FLAGGED_INPUT, LIMIT_REACHED, OPENROUTER_403, TOO_LARGE } from "./request_errors.ts";
 
 const USAGE: JsonObject = {
   prompt_tokens: 21,
@@ -823,6 +823,25 @@ describe("error chunks", () => {
     const forbidden = await failure([errorChunk({ code: 403, message: "Forbidden." })]);
     expect(forbidden.kind).toBe("permission");
     expect(forbidden.message).toBe("xai stream failed (permission): Forbidden.");
+  });
+
+  test.each(OPENROUTER_403)("OpenRouter's 403 for %s has the kind its HTTP reply has", async (_name, body, kind) => {
+    const error = await failure([errorChunk(body)]);
+    expect(error.kind).toBe(kind);
+    expect(error.kind).toBe(kindForStatus(403, JSON.stringify({ error: body })));
+    expect(error.retryable).toBe(false);
+    expect(error.message).toBe(`xai stream failed (${kind}): ${body["message"] as string}`);
+    expect(String(error.stack)).not.toContain(FLAGGED_INPUT);
+  });
+
+  test("the fields of OpenRouter's 403s change no other code", async () => {
+    for (const [name, body] of OPENROUTER_403) {
+      // A content filter's type is a refusal on any 4xx.
+      if (name === "a content filter") continue;
+      for (const [code, kind] of [[400, "bad_request"], [401, "auth"], [429, "rate_limit"], ["403", "server"]] as const) {
+        expect([name, code, (await failure([errorChunk({ ...body, code })])).kind]).toEqual([name, code, kind]);
+      }
+    }
   });
 
   test("a rate limit for a request over the account's limit is context_length, as on the HTTP path", async () => {

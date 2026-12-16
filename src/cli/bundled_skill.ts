@@ -7,13 +7,13 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 import { loadSkillDir } from "../compose/skills.ts";
 import type { Env } from "../defaults.ts";
 import { compareCodeUnits } from "../diagnostics.ts";
-import { homeDir, isSystemError } from "../platform.ts";
+import { homeDir, isSystemError, makeFolders } from "../platform.ts";
 import { Skill, SkillError } from "../skills/catalog.ts";
 import { SKILL } from "./bundled.ts";
 
@@ -34,7 +34,7 @@ function contentHash(files: Readonly<Record<string, string>>): string {
 
 /** Create `dir` and the folders above it, `~/.yian` included, owner-only where this creates them. */
 function makeDirs(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  makeFolders(dir, 0o700);
 }
 
 /** A name for a folder in `cache` this call alone uses, beside the skill's folder. */

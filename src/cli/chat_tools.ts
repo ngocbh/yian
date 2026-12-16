@@ -16,7 +16,6 @@ import {
   fstatSync,
   fsyncSync,
   lstatSync,
-  mkdirSync,
   openSync,
   readdirSync,
   readSync,
@@ -34,7 +33,7 @@ import { LoadError } from "../compose/helpers/errors.ts";
 import type { TemplateReport } from "../compose/loader.ts";
 import type { Env } from "../defaults.ts";
 import { compareCodeUnits, type Diagnostic, escapeText, reprText } from "../diagnostics.ts";
-import { isSystemError, leavesRoot, resolvedPath } from "../platform.ts";
+import { isSystemError, leavesRoot, makeFolders, resolvedPath } from "../platform.ts";
 import { type RunStartTool, runStartTools } from "../run.ts";
 import { isReportedToolError, ReportedToolError } from "../tools/errors.ts";
 import { type FunctionTool, stringArg, stringArguments, tool } from "../tools/function_tools.ts";
@@ -516,7 +515,7 @@ function writeApproved(root: string, path: string, real: string, before: Snapsho
   const folder = dirname(real);
   if (before === null) {
     // A refusal below can leave the folders made here empty; they hold nothing outside the root.
-    mkdirSync(folder, { recursive: true });
+    makeFolders(folder);
     // Again after the folders exist, so one swapped for a symlink meanwhile can't steer the write.
     if (confine(root, path) !== real || realpathSync(folder) !== folder) return changed;
     try {

@@ -2572,6 +2572,28 @@ test.skipIf(process.platform !== "linux" || process.versions.bun !== undefined)(
   }
 }, 45_000);
 
+describe.skipIf(process.platform !== "linux" || process.versions.bun !== undefined)("a home that can't be made ends", () => {
+  const why = "ENOENT: no such file or directory, mkdir '/proc/nohome'";
+  const remembering = (type: string, ...flags: string[]) => {
+    const flow = `id: f\nname: f\ninput: {m: !${type}}\nnodes:\n  a: {kind: call, call: {m: list}, input: {}}\noutput: done\n`;
+    return ["run", file("flow.yaml", flow), "--log", join(tmp, "log.jsonl"), ...flags];
+  };
+  test.each([
+    ["a run that makes a FileMemory", () => remembering("FileMemory"), `run failed: memory \`m\`: ${why}`],
+    ["a run that makes a vector store", () => remembering("VectorDBMemory", "--embedding", "openai/m"), `run failed: memory \`m\`: ${why}`],
+    ["yian chat", () => ["chat", "--provider", "openai", "--model", "m"], `chat failed: can't set up the bundled skill: ${why}`],
+    [
+      "yian connection add",
+      () => ["connection", "add", "ollama", "--method", "none", "--model", "m", "--endpoint", "http://127.0.0.1:9"],
+      "Could not access private credential storage",
+    ],
+  ])("%s", (_, args, message) => {
+    const ran = runEntrySync(args(), "/proc/nohome");
+    expect([ran.status, ran.signal]).toEqual([1, null]);
+    expect(ran.stderr).toContain(message);
+  }, 30_000);
+});
+
 describe.skipIf(process.platform === "win32")("a FIFO at a run log's path", () => {
   test("status of it is run.setup, exit 1; the list skips a run folder's FIFO log with a warning", () => {
     const fifo = join(tmp, "fifo.jsonl");

@@ -46,6 +46,11 @@ function put(base: string, rel: string, text: string | Uint8Array): void {
   fs.writeFileSync(join(base, rel), text);
 }
 
+test("the folders made above a new memory are private too", async () => {
+  await (await new FileMemory({ root: join(dir, "up/above/a") }).open(o)).close();
+  expect(["up", "up/above"].map((folder) => fs.statSync(join(dir, folder)).mode & 0o777)).toEqual([0o700, 0o700]);
+});
+
 test("a new memory takes its id, or at-<16 hex> of the real path, and stores it", async () => {
   const m = new FileMemory({ root: join(dir, "a") });
   const s = await m.open(o);

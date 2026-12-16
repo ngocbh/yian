@@ -2,8 +2,8 @@
  * The one module holding runtime-specific APIs, so the rest of yian runs unchanged
  * on Node and Bun: runtime detection, whether this is a compiled binary, a SQLite
  * wrapper over `bun:sqlite` or `node:sqlite`, loaded lazily for the runtime in use,
- * an exclusive file lock built on it, `syncFolder` for durable folder entries, the OS
- * error, missing-path, empty-folder, open-file path, path-confinement and home-directory
+ * an exclusive file lock built on it, `makeFolders` and `syncFolder` for folders and their durable
+ * entries, the OS error, missing-path, empty-folder, open-file path, path-confinement and home-directory
  * helpers, the guard that holds a thread's imports to a code root, the scheduler that clocks
  * and timed waits go through, the TypeScript stripper for CODE
  * bodies, loaded lazily too, `safeFetch`, the one way out to the network: no redirects,
@@ -469,6 +469,35 @@ export function syncFolder(path: string): void {
   } finally {
     fs.closeSync(fd);
   }
+}
+
+/**
+ * @internal Make the folder `dir`, unless it exists, and each missing one above it, with `mode`, and return the
+ * first one made, or `undefined`, as `mkdirSync` does with `recursive`. That one never returns on Node where the
+ * system says ENOENT though the folder above exists, as in `/proc` or a deleted folder; here the error is thrown.
+ *
+ * @throws {Error} A system error when a folder can't be made, or `dir` is there and isn't one.
+ */
+export function makeFolders(dir: string, mode?: number): string | undefined {
+  const make = (): string | undefined => {
+    try {
+      fs.mkdirSync(dir, { mode });
+      return dir;
+    } catch (error) {
+      // It was there, or another process has just made it.
+      if (errnoCode(error) === "EEXIST" && fs.statSync(dir).isDirectory()) return undefined;
+      throw error;
+    }
+  };
+  try {
+    return make();
+  } catch (error) {
+    // A root is its own parent, and on Windows a drive may be missing.
+    if (errnoCode(error) !== "ENOENT" || dirname(dir) === dir) throw error;
+  }
+  const first = makeFolders(dirname(dir), mode);
+  const made = make();
+  return first ?? made;
 }
 
 /**

@@ -161,7 +161,7 @@ import {
   type OutputContract,
   type Parameter,
 } from "./nodes/contracts.ts";
-import { FileLockError, isLocked, isMissingPath, processWarn, realScheduler, retryBusy, type Scheduler, syncFolder, VERSION, warn } from "./platform.ts";
+import { FileLockError, isLocked, isMissingPath, makeFolders, processWarn, realScheduler, retryBusy, type Scheduler, syncFolder, VERSION, warn } from "./platform.ts";
 import {
   type BackgroundCall,
   type BackgroundDelivery,
@@ -3728,9 +3728,9 @@ export function runLogPath(runsDir: string, runId: string): string {
   if (runId === "" || runId === "." || runId === ".." || /[/\\\0]/.test(runId)) {
     throw new YianRangeError(`run id is not one folder name: ${reprText(runId)}`);
   }
-  // Resolved, so the first folder `mkdirSync` reports making is `runsDir` or above it.
+  // Resolved, so the first folder `makeFolders` made is `runsDir` or above it.
   const absoluteRunsDir = resolve(runsDir);
-  const first = mkdirSync(absoluteRunsDir, { recursive: true, mode: 0o700 });
+  const first = makeFolders(absoluteRunsDir, 0o700);
   const runDir = join(absoluteRunsDir, runId);
   mkdirSync(runDir, { mode: 0o700 });
   // The umask can narrow mkdir's mode.

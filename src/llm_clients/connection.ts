@@ -503,7 +503,7 @@ export function startName(view: ConnectionView, config: Readonly<AgentConfig>): 
 /**
  * Return `config`, the merged layers of an agent start, bound to the connection it requests: with the
  * requested name as `connection`, the identity it has now as `_connection`, and the provider and model
- * the connection gives where `config` sets none (`resolveRequested`).
+ * the connection gives where `config` sets none (`resolveRequested`); `model` is `null` when nothing gives one.
  *
  * `table` holds what the run has bound so far, by requested name. A name it lacks binds what `view`
  * gives it now. A name it holds binds that same connection, under any name it has by now, and only if
@@ -511,12 +511,12 @@ export function startName(view: ConnectionView, config: Readonly<AgentConfig>): 
  * record its caller makes. A message says which agent has no model by `agent`, its static path and the
  * authored site of a synthesized one's `llm_config`.
  *
- * The caller compares `provider`, when `config` sets it, with the connection's, and checks the
- * provider's block (`checkModelConfig`).
+ * The caller compares `provider`, when `config` sets it, with the connection's, refuses a `null` model
+ * (`missingModelMessage`), and checks the provider's block (`checkModelConfig`).
  *
  * Throws `ConnectionFault` if the connection is gone, can't be used, or is another one now;
- * `RangeError` if `config` requests none and there is no default, nothing gives a model, or the name is a
- * key (`ConnectionView.refuseKey`).
+ * `RangeError` if `config` requests none and there is no default, or the name is a key
+ * (`ConnectionView.refuseKey`).
  */
 export function bindConnection(
   view: ConnectionView,
@@ -565,14 +565,10 @@ export function bindConnection(
   } else if (bound !== null && !isBound(connection, bound)) {
     throw fault("provider.connection_changed", connection.id);
   }
-  const used = model ?? connection.model ?? view.defaultModel;
-  if (used === null) {
-    throw new YianRangeError(missingModelMessage(agent.path, provider ?? connection.provider, { label: agent.label }));
-  }
   return {
     ...(structuredClone(config) as AgentConfig),
     provider: provider ?? connection.provider,
-    model: used,
+    model: model ?? connection.model ?? view.defaultModel,
     connection: name,
     // As first bound, so that every record of the name holds one endpoint text.
     _connection: bound === null ? connectionRecord(connection) : { ...bound, name: connection.name },
@@ -714,8 +710,8 @@ export function connectionUnavailable(
  * (`bindConnection`), among those `allow` lists, if given. `config` holds yian values (ints as
  * `bigint`); host configs go through `fromHost` at the host entry points.
  *
- * Throws as `splitModelConfig` and `bindConnection` do, `RangeError` if the connection is another
- * provider's than `config`'s, and `AuthError` if the store can't be read.
+ * Throws as `splitModelConfig` and `bindConnection` do, `RangeError` if nothing gives a model or the connection
+ * is another provider's than `config`'s, and `AuthError` if the store can't be read.
  */
 export function resolveModelConfig(
   config: Readonly<AgentConfig> | LLMConfig,
@@ -730,6 +726,7 @@ export function resolveModelConfig(
   }
   const view = defaultsView(options.store ?? new ConnectionStore(null, { env }), env, allow)!;
   const resolved = bindConnection(view, new Map(), raw);
+  if (resolved["model"] === null) throw new YianRangeError(missingModelMessage(null, resolved["provider"]));
   // Refuses another provider's connection.
   splitModelConfig(resolved);
   return resolved;

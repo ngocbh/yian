@@ -691,6 +691,10 @@ describe("an Anthropic agent in the middle of its tool calls", () => {
 /** An agent's `llm_config` that takes its connection from the turn it answers. */
 const PICKED = '{connection: "${turn.output.connection}"}';
 
+/** One that takes each field of the turn's pick, and one that is the pick. */
+const PICK_FIELDS = '{connection: "${turn.output.pick?.connection}", provider: "${turn.output.pick?.provider}", model: "${turn.output.pick?.model}"}';
+const PICK = '"${turn.output.pick}"';
+
 /**
  * A chat of three turns, each read from `said` and answered by `reply` on `config`, with the history so far; an
  * interrupt of `notes` ends a turn. An agent with an `output` that isn't text is a structured one.
@@ -699,7 +703,8 @@ const chatOn = (config: string, output = "!Optional(str)") =>
   loadFlow(`id: chat
 name: chat
 typedefs:
-  Turn: {text: str, connection: str}
+  Pick: {connection: str, provider: Optional(str), model: str}
+  Turn: {text: str, connection: str, pick: Optional(Pick)}
   Answer: {city: str}
 input:
   said: !Inbox(Turn)
@@ -748,8 +753,8 @@ async function chatting(config: string, reply: Replier, more: { output?: string;
   const options = { log: rig.log, env: rig.env, models, tools: { ask_user: async () => pending() } };
   const flow = await chatOn(config, more.output);
   expect((await runFlow(flow, {}, { ...options, llmConfig: more.llmConfig ?? null })).status).toBe("waiting");
-  const say = async (text: string, rebind: Record<string, string> | null = null) => {
-    await send(rig.log, "said", { text, connection: "office" }, { env: rig.env });
+  const say = async (text: string, rebind: Record<string, string> | null = null, pick: Record<string, string | null> | null = null) => {
+    await send(rig.log, "said", { text, connection: "office", pick }, { env: rig.env });
     return advance({ ...options, rebind });
   };
   return { rig, first, models, options, flow, say };
@@ -871,6 +876,141 @@ describe("a chat whose connection is another by its next turn", () => {
     expect(rig.text()).toBe(before);
     expect((await advance({ ...options, rebind: { office: "office" } })).status).toBe("waiting");
     expect(sentTo(models)).toEqual([["api.openai.com", "sk-a"], ["api.openai.com", "sk-a"]]);
+  });
+});
+
+describe("an agent whose provider comes from a value", () => {
+  /** What a person picked: `office`, while it was an OpenAI key. */
+  const OPENAI = { connection: "office", provider: "openai", model: "gpt-x" };
+  const CLAUDE = { connection: "office", provider: "anthropic", model: "claude-test" };
+  const now = (has: string, asked: string) =>
+    `node 'turns/reply' llm_config.connection: connection 'office' is a connection of provider ${has}, not ${asked}`;
+
+  /** Expect `run` to stop the run for `office`, which the pick of `provider` needs, with nothing more sent or bound. */
+  async function stops(chat: Awaited<ReturnType<typeof chatting>>, run: () => Promise<unknown>, provider: string): Promise<ConnectionFault> {
+    const { rig, models, options } = chat;
+    const before = [models.requests.length, rig.bound().length];
+    const fault = (await rejected(run())) as ConnectionFault;
+    expect(fault).toBeInstanceOf(ConnectionFault);
+    expect(fault).toMatchObject({ code: "provider.connection_changed", connection: "office", provider });
+    expect([models.requests.length, rig.bound().length]).toEqual(before);
+    const stop = { reason: "connection", connection: "office", code: "provider.connection_changed", memory: null };
+    expect(inspectRun(rig.log)).toMatchObject({ status: "stopped", stop });
+    // Tried again, it stops there, and the log is as it was.
+    const text = rig.text();
+    for (const _ of [1, 2]) expect(((await rejected(advance(options))) as Error).message).toBe(fault.message);
+    expect(rig.text()).toBe(text);
+    return fault;
+  }
+
+  /** The chat stopped on `office`, bound to nothing yet, or to an OpenAI key, or rebound to an Anthropic one. */
+  const stopped: Record<string, (config: string) => Promise<Awaited<ReturnType<typeof chatting>>>> = {
+    "the run never bound": async (config) => {
+      const chat = await chatting(config, orClaude(answers("from the key")));
+      await replaced["another provider's key"](chat.rig);
+      expect((await stops(chat, () => chat.say("one", null, OPENAI), "openai")).message).toBe(now("anthropic", "openai"));
+      return chat;
+    },
+    "the run bound": async (config) => {
+      const chat = await chatting(config, orClaude(answers("from the key")));
+      expect((await chat.say("one", null, OPENAI)).status).toBe("waiting");
+      await replaced["another provider's key"](chat.rig);
+      await stops(chat, () => chat.say("two", null, OPENAI), "openai");
+      return chat;
+    },
+    "the run rebound": async (config) => {
+      const chat = await chatting(config, orClaude(answers("from the key")));
+      expect((await chat.say("one", null, OPENAI)).status).toBe("waiting");
+      await replaced["another provider's key"](chat.rig);
+      expect((await advance({ ...chat.options, rebind: { office: "office" } })).status).toBe("waiting");
+      expect((await stops(chat, () => chat.say("two", null, OPENAI), "openai")).message).toBe(now("anthropic", "openai"));
+      return chat;
+    },
+  };
+  const cases = Object.keys(stopped).flatMap((name) => [[name, "each field", PICK_FIELDS], [name, "the whole config", PICK]] as const);
+
+  test.each(cases)("stops the run on a name %s that is another provider's now, and goes on rebound to one of its own: %s", async (name, _, config) => {
+    const chat = await stopped[name]!(config);
+    const { rig, models, options, flow } = chat;
+    // The name stands for that connection already once the run rebound it.
+    if (name !== "the run rebound") await refused(rig, options, { office: "office" }, "rebind.provider");
+    await rig.save("spare", "sk-d");
+    const result = await advance({ ...options, rebind: { office: "spare" } });
+    expect(result.status, result.failure?.message).toBe("waiting");
+    expect(sentTo(models).at(-1)).toEqual(["api.openai.com", "sk-d"]);
+    expect(sentTo(models).filter(([host]) => host === "api.anthropic.com")).toEqual([]);
+    const views = await Promise.all(agentCalls(rig.log).map((call) => agentCall(rig.log, call, { env: rig.env })));
+    expect(views.map(({ digestMismatch }) => digestMismatch)).toEqual(views.map(() => false));
+    const replayed = replayRunLog(flow, MemoryRunLog.fromRecords(readRunLog(rig.log)));
+    expect([...replayed.connections]).toMatchObject([["office", { name: "spare", provider: "openai" }]]);
+  });
+
+  test.each(cases)("ends on an interrupt of that stop, binding nothing, and the next turn's pick goes on: on a name %s, %s", async (name, _, config) => {
+    const chat = await stopped[name]!(config);
+    const { rig, models, options, say } = chat;
+    const before = [models.requests.length, rig.bound().length];
+    await interrupt(rig.log, "notes", { env: rig.env });
+    expect((await advance(options)).status).toBe("waiting");
+    expect([models.requests.length, rig.bound().length]).toEqual(before);
+    const result = await say("again", name === "the run bound" ? { office: "office" } : null, CLAUDE);
+    expect(["waiting", "succeeded"]).toContain(result.status);
+    expect(sentTo(models).at(-1)).toEqual(["api.anthropic.com", "sk-c"]);
+  });
+
+  test("goes on once the name is back with the provider, and can be cancelled", async () => {
+    const chat = await stopped["the run never bound"]!(PICK);
+    const { rig, models, options } = chat;
+    await rig.store.remove("office");
+    await rig.save("office", "sk-e");
+    expect((await advance(options)).status).toBe("waiting");
+    expect(sentTo(models)).toEqual([["api.openai.com", "sk-e"]]);
+    const other = await stopped["the run never bound"]!(PICK);
+    await cancel(other.rig.log, { env: other.rig.env });
+    expect((await advance(other.options)).status).toBe("cancelled");
+    expect(other.models.requests).toEqual([]);
+  });
+
+  test("stops on a connection with no model of its own too, where the pick gives none", async () => {
+    const chat = await chatting(PICK_FIELDS.replace(/, model: "[^"]*"/, ""), orClaude(answers("from the key")));
+    const { rig, models, options } = chat;
+    expect((await chat.say("one", null, OPENAI)).status).toBe("waiting");
+    rig.vars["ANTHROPIC_API_KEY"] = "sk-env";
+    expect((await advance({ ...options, rebind: { office: "env:ANTHROPIC_API_KEY" } })).status).toBe("waiting");
+    expect((await stops(chat, () => chat.say("two", null, OPENAI), "openai")).message).toBe(now("anthropic", "openai"));
+    expect((await advance({ ...options, rebind: { office: "office" } })).status).toBe("waiting");
+    expect(sentTo(models)).toEqual(Array(2).fill(["api.openai.com", "sk-a"]));
+  });
+
+  test("stops again after a restart in the middle of its call, until a rebind to its provider", async () => {
+    const chat = await chatting(PICK, orClaude(answers("from the key")));
+    const { rig, models, options } = chat;
+    await send(rig.log, "said", { text: "one", connection: "office", pick: OPENAI }, { env: rig.env });
+    await rejected(advance({ ...options, onEvent: stopAtCall }));
+    await replaced["another provider's key"](rig);
+    const text = rig.text();
+    expect(await rejected(advance(options))).toMatchObject({ code: "provider.connection_changed", connection: "office", provider: "openai" });
+    expect(rig.text()).toBe(text);
+    await refused(rig, options, { office: "office" }, "rebind.provider");
+    await rig.save("spare", "sk-d");
+    expect((await advance({ ...options, rebind: { office: "spare" } })).status).toBe("waiting");
+    expect(sentTo(models).at(-1)).toEqual(["api.openai.com", "sk-d"]);
+  });
+
+  test("goes to whatever provider the name has when the pick gives none", async () => {
+    const { rig, models, say } = await chatting(PICK, orClaude(answers("from the key")));
+    await replaced["another provider's key"](rig);
+    expect((await say("one", null, { ...CLAUDE, provider: null })).status).toBe("waiting");
+    expect(sentTo(models)).toEqual([["api.anthropic.com", "sk-c"]]);
+  });
+
+  test("fails at the field when the flow writes the provider, whatever else comes from the pick", async () => {
+    const config = PICK_FIELDS.replace(/provider: "[^"]*"/, "provider: openai");
+    const { rig, models, say } = await chatting(config, orClaude(answers("from the key")));
+    await replaced["another provider's key"](rig);
+    const result = await say("one", null, OPENAI);
+    expect(result.failure).toMatchObject({ code: "contract.input" });
+    expect(result.failure!.message).toContain("connection 'office' is a connection of provider anthropic, not openai");
+    expect(models.requests).toEqual([]);
   });
 });
 

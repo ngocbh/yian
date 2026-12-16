@@ -28,6 +28,7 @@ import {
   checkModelConfig,
   type Connection,
   type ConnectionView,
+  missingModelMessage,
   otherProvider,
   refusedBlock,
 } from "../../llm_clients/connection.ts";
@@ -535,7 +536,8 @@ function parentPath(path: string): string {
  * @param options.label The authored site of a synthesized agent's `llm_config`, named instead of
  *   its path.
  * @param options.declared As `resolveLayers` takes it.
- * @returns The merged layers, which may leave the provider, model and connection out.
+ * @returns `config`, the merged layers, which may leave the provider, model and connection out; and whether the
+ *   provider it asks for is one the agent's or its flow's `llm_config:` writes as a literal (`literalProvider`).
  * @throws {BindingError} A value breaks its tag (`binding.type`) or fails to resolve (its own
  *   code), or a resolved layer is refused (`contract.input`). The message names the field,
  *   under `node '<path>' llm_config` or the label, and the origin is that field's authored site
@@ -546,7 +548,7 @@ export function callTimeConfig(
   pool: VariablePool,
   callTime: CallTimeLLM,
   options: { label: string | null; declared?: DeclaredTypes | null },
-): AgentConfig {
+): { readonly config: AgentConfig; readonly literalProvider: boolean } {
   const { label, declared = null } = options;
   const { site, callsite } = named(callTime.path, label);
   const parent = parentPath(callTime.path);
@@ -569,7 +571,10 @@ export function callTimeConfig(
       throw refused(error.message, fieldOrigin(template, [part, ...error.field]));
     }
   }
-  return mergeLlmConfig(nodeLayer, mergeLlmConfig(flowLayer, callTime.base));
+  const config = mergeLlmConfig(nodeLayer, mergeLlmConfig(flowLayer, callTime.base));
+  // The layer that gives the provider, if one of these does: the agent's, else its flow's.
+  const from = parts.find(([, layer]) => (layer["provider"] ?? null) !== null)?.[0];
+  return { config, literalProvider: from !== undefined && Object.hasOwn(literalFields(tree[from]) ?? {}, "provider") };
 }
 
 /**
@@ -585,23 +590,24 @@ export function callTimeConfig(
  * @param agent.label The authored site of a synthesized agent's `llm_config`.
  * @param agent.callTime What run start fixed for a call-time agent; `null` for a static one, whose config
  *   run start checked.
- * @param agent.setsProvider Whether the agent's own or its flow's `llm_config:` sets `provider` (`writesProvider`);
- *   only a call-time agent's counts.
+ * @param agent.literalProvider Whether a call-time agent's provider is one its own or its flow's `llm_config:`
+ *   writes as a literal (`callTimeConfig`).
  * @param agent.restarts Whether an earlier start of the agent recorded its config, which this one asks for again.
  * @throws {ConnectionFault} The connection is gone or changed; or the name reaches another provider than a
- *   static agent's config asks for, which run start checked against it, or than a call-time agent's run start
- *   or an earlier start of it asks for, as after another agent or a rebind bound it so: a rebind can put each
- *   right. Or a static agent's reaches an API that refuses its provider block, though run start took it.
+ *   static agent's config asks for, which run start checked against it, or than a call-time agent's value or run
+ *   start or an earlier start of it asks for, as after the name was saved again, or another agent or a rebind
+ *   bound it so: a rebind can put each right. Or a static agent's reaches an API that refuses its provider
+ *   block, though run start took it.
  * @throws {BindingError} A call-time agent's config gives no provider or model, or its connection refuses
- *   its provider block; or, on its first start, the connection is another provider's than a call-time agent's or
- *   its flow's layer asks for (`contract.input`, with the field's authored site when known).
+ *   its provider block; or, on its first start, the connection is another provider's than the one that its own
+ *   or its flow's layer writes (`contract.input`, with the field's authored site when known).
  *   One that wraps a `RangeError` keeps it as its `cause`.
  */
 export function bindStart(
   config: Readonly<AgentConfig>,
   view: ConnectionView | null,
   table: ReadonlyMap<string, Connection>,
-  agent: { path: string; label: string | null; callTime: CallTimeLLM | null; setsProvider: boolean; restarts: boolean },
+  agent: { path: string; label: string | null; callTime: CallTimeLLM | null; literalProvider: boolean; restarts: boolean },
 ): AgentConfig {
   const { callTime } = agent;
   const { site, callsite, path, label } = named(agent.path, agent.label);
@@ -640,10 +646,14 @@ export function bindStart(
   if (connection !== null && connection.provider !== bound["provider"]) {
     const why = otherProvider(bound["connection"] as string, connection.provider, bound["provider"] as string);
     const text = `${fieldWhere(site, ["connection"])}${callsite}: ${why}`;
-    // Only where a rebind can end it: run start checked the static config against the login, a call-time one's
-    // provider is the run start's, or an earlier start was on that provider.
-    if (callTime === null || !agent.setsProvider || agent.restarts) throw changed(connection, text);
+    // A provider the flow itself writes is the flow's mistake, or its inputs', unless the agent was on it before.
+    // Any other was right when run start checked it or a value gave it, and the name has moved since.
+    if (callTime === null || !agent.literalProvider || agent.restarts) throw changed(connection, text);
     throw refused(text, originOf("connection"));
+  }
+  if (bound["model"] === null) {
+    const error = new YianRangeError(missingModelMessage(path, bound["provider"], { label }));
+    throw refused(error.message, null, error);
   }
   try {
     checkModelConfig(bound);
@@ -653,16 +663,6 @@ export function bindStart(
     throw refuse(block, error.message, blockProblem(site, block, error.message, callsite));
   }
   return bound;
-}
-
-/**
- * Whether `layer`, an agent's or a flow's `llm_config:` as written, sets `provider`: it writes the field, or is
- * one whole value, whose record may hold it.
- */
-export function writesProvider(layer: unknown): boolean {
-  const tree = unwrapped(layer);
-  if (isValue(tree)) return true;
-  return isRecord(tree) && Object.hasOwn(tree, "provider") && unwrapped(tree["provider"]) !== null;
 }
 
 /** Return the `contract.input` failure of a resolved config refused at a field, keeping the refusal it wraps as `cause`. */

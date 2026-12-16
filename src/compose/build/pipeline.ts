@@ -177,7 +177,7 @@ import { stampToolInputTypes } from "../validate/tool_inputs.ts";
 import { checkWrittenValues } from "../validate/value_nesting.ts";
 import { checkWiringParity } from "../validate/wiring_parity.ts";
 import { ExpressionError } from "../../expr/index.ts";
-import { LLM_CONFIG_KEY, splitLayers, valueLeaves, writesProvider } from "../../nodes/agent/llm_values.ts";
+import { LLM_CONFIG_KEY, splitLayers, valueLeaves } from "../../nodes/agent/llm_values.ts";
 import { AgentNode } from "../../nodes/agent/node.ts";
 import { checkCallMapTypes } from "../validate/call_types.ts";
 import { checkLlmConfigSources } from "../validate/llm_config_sources.ts";
@@ -1085,7 +1085,6 @@ function attachLlmConfigWiring(
     const node = result.node;
     if (!(node instanceof AgentNode)) continue;
     node.llmValueTypes = llmValueTypes(node.ownLlmConfig, producers, flowInputs, typeFn);
-    node.setsProvider = writesProvider(node.ownLlmConfig) || (node.llmInherit && writesProvider(flowLlmConfig));
     const carried = splitLayers(node.ownLlmConfig, flowLlmConfig, node.llmInherit, node.llmNullable());
     if (carried !== null) {
       flowWiring.get(nodeId)!.set(LLM_CONFIG_KEY, carried);

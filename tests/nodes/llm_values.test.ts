@@ -38,7 +38,6 @@ import {
   typeNullable,
   typesNullable,
   valueLeaves,
-  writesProvider,
 } from "../../src/nodes/agent/llm_values.ts";
 import { BindingError } from "../../src/nodes/binding.ts";
 import { Binding, ContractOrigins, type ValuePath, ValueContract, ValueTemplate } from "../../src/nodes/contracts.ts";
@@ -670,15 +669,6 @@ test("agentLabel adds the callsite when nested", () => {
   expect(agentLabel("adaptive_questions llm_config", "outer/sub")).toBe("adaptive_questions llm_config in 'outer/sub'");
 });
 
-test("writesProvider says whether a layer as written may set the provider", () => {
-  for (const layer of [{ provider: "openai" }, new ValueTemplate({ provider: "${pick.output}" }), new Binding("${input.cfg}")]) {
-    expect(writesProvider(layer)).toBe(true);
-  }
-  for (const layer of [{}, null, { provider: null }, { connection: "work" }, new ValueTemplate({ connection: "${pick.output}" })]) {
-    expect(writesProvider(layer)).toBe(false);
-  }
-});
-
 test("fieldWhere names a field under its subject", () => {
   expect(fieldWhere("node 'a' llm_config", ["openai", "temperature"])).toBe("node 'a' llm_config.openai.temperature");
   expect(fieldWhere("node 'a' llm_config", [])).toBe("node 'a' llm_config");
@@ -713,9 +703,8 @@ describe("callTimeConfig", () => {
   function config(node: unknown, flow: unknown, pick: unknown, base: Record<string, unknown> = {}, restarts = false): Record<string, unknown> {
     const template = splitLayers(node, flow, true, contractNullable)!;
     const callTime = new CallTimeLLM({ path: "chat", base, template });
-    const layered = callTimeConfig(template, pool({}, { pick }), callTime, { label: null });
-    const setsProvider = writesProvider(node) || writesProvider(flow);
-    return bindStart(layered, defaultsView(store(), env), new Map(), { path: "chat", label: null, callTime, setsProvider, restarts });
+    const { config: layered, literalProvider } = callTimeConfig(template, pool({}, { pick }), callTime, { label: null });
+    return bindStart(layered, defaultsView(store(), env), new Map(), { path: "chat", label: null, callTime, literalProvider, restarts });
   }
 
   test("a resolved config is canonical, with its connection", () => {
@@ -763,6 +752,55 @@ describe("callTimeConfig", () => {
     // An agent that had one of its provider before can have it back, so that one stops instead.
     const fault = { code: "provider.connection_changed", connection: "work", provider: "openai", message: error.message };
     expect(() => config(node, {}, "work", {}, true)).toThrow(expect.objectContaining(fault));
+  });
+
+  // Which layer gives the provider, and whether it writes it there, is known only once the values are.
+  const PROVIDER = "${pick.output.provider}";
+  const written = { provider: "openai", connection: "work", model: "gpt-x" };
+  const picked = { provider: "openai", connection: "work", model: "gpt-x" };
+  test.each<[string, "stops" | "fails", unknown, unknown, unknown, Record<string, unknown>?]>([
+    ["the agent's value", "stops", new ValueTemplate({ ...written, provider: PROVIDER }), {}, picked],
+    ["the agent's value, which the flow's literal agrees with", "stops", new ValueTemplate({ ...written, provider: PROVIDER }), { provider: "openai" }, picked],
+    ["the flow's literal, where the agent's value is null", "fails", new ValueTemplate({ provider: PROVIDER }), written, { provider: null }],
+    ["the agent's literal, over the flow's value", "fails", { provider: "openai" }, new ValueTemplate({ ...written, provider: PROVIDER }), picked],
+    ["the flow's value", "stops", {}, new ValueTemplate({ ...written, provider: PROVIDER }), picked],
+    ["the agent's whole value", "stops", new Binding("${pick.output}"), { provider: "openai" }, picked],
+    ["the flow's literal, where the agent's whole value has none", "fails", new Binding("${pick.output}"), written, { model: "gpt-y" }],
+    ["the flow's whole value", "stops", {}, new Binding("${pick.output}"), picked],
+    ["the run's start, where both values are null", "stops", new ValueTemplate({ provider: PROVIDER }), {}, { provider: null }, written],
+    ["the run's start, where the flow writes a null", "stops", new ValueTemplate({ provider: PROVIDER }), { provider: null }, { provider: null }, written],
+    ["a tagged literal", "fails", new ValueTemplate({ ...written, provider: typed("openai", STR), model: "${pick.output.model}" }), {}, picked],
+  ])("a connection of another provider than %s asks for %s the run", async (_, how, node, flow, pick, base = {}) => {
+    await store().add("work", { provider: "anthropic", credentials: new ApiKeyCredentials("sk-work-secret"), model: "claude-x" });
+    const message = "node 'chat' llm_config.connection: connection 'work' is a connection of provider anthropic, not openai";
+    if (how === "fails") expect(bindingError(() => config(node, flow, pick, base))).toMatchObject({ failureCode: "contract.input", message });
+    else {
+      const fault = { code: "provider.connection_changed", connection: "work", provider: "openai", message };
+      expect(() => config(node, flow, pick, base)).toThrow(expect.objectContaining(fault));
+    }
+  });
+
+  // An environment connection has no model of its own, and no default gives one here.
+  test.each<[string, "stops" | "fails", unknown]>([
+    ["a value", "stops", new ValueTemplate({ provider: "${pick.output.provider}", connection: "env:ANTHROPIC_API_KEY" })],
+    ["a whole value", "stops", new Binding("${pick.output}")],
+    ["the flow", "fails", new ValueTemplate({ provider: "openai", connection: "${pick.output.connection}" })],
+  ])("another provider than the one %s gives is said before the model that nothing gives", (_, how, node) => {
+    vars.delete("YIAN_DEFAULT_MODEL");
+    vars.set("ANTHROPIC_API_KEY", "sk-claude-secret");
+    const message =
+      "node 'chat' llm_config.connection: connection 'env:ANTHROPIC_API_KEY' is a connection of provider anthropic, not openai";
+    const pick = { provider: "openai", connection: "env:ANTHROPIC_API_KEY" };
+    if (how === "fails") expect(bindingError(() => config(node, {}, pick))).toMatchObject({ failureCode: "contract.input", message });
+    else {
+      const fault = { code: "provider.connection_changed", connection: "env:ANTHROPIC_API_KEY", provider: "openai", message };
+      expect(() => config(node, {}, pick)).toThrow(expect.objectContaining(fault));
+    }
+    // Of its own provider, it fails for the model.
+    const error = bindingError(() => config(new ValueTemplate({ connection: "${pick.output}" }), {}, "env:ANTHROPIC_API_KEY"));
+    expect(error.failureCode).toBe("contract.input");
+    expect(error.message).toStartWith("Agent 'chat' has no model for provider 'anthropic'; ");
+    expect(error.cause).toBeInstanceOf(RangeError);
   });
 
   test("a block field from a value is checked", () => {

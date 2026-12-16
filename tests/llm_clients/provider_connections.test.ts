@@ -666,10 +666,15 @@ describe("binding a start's connection", () => {
     expect(refused.message).not.toMatch(/secret|pw|gw\.example/);
   });
 
-  test("a config that names nothing, or has no model, is no fault", () => {
+  test("a config that names nothing is no fault, and one that nothing gives a model has none", () => {
     expect(rangeError(() => bind({})).message).toStartWith("No model is set; ");
     vars.set("XAI_API_KEY", "sk-1");
-    expect(rangeError(() => bind({ provider: "xai" })).message).toStartWith("No model is set for provider 'xai'; ");
+    // The caller refuses it, once it has compared the providers.
+    expect(bind({ provider: "xai" })).toMatchObject({ provider: "xai", model: null, connection: "env:XAI_API_KEY" });
+    for (const config of [{ provider: "xai" }, { provider: "openai", connection: "env:XAI_API_KEY" }]) {
+      const { message } = rangeError(() => resolveModelConfig(config, { env }));
+      expect(message).toStartWith(`No model is set for provider '${config.provider}'; `);
+    }
   });
 });
 

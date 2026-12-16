@@ -196,6 +196,7 @@ const NAMES: Record<string, string[]> = {
     "inspectRun",
     "agentCalls",
     "agentCall",
+    "actionText",
     "nodeView",
     "runFlow",
     "inputSchema",

@@ -35,7 +35,8 @@
  * a decoded `Message` back with its files, `checkConversation`, `ConversationError` and
  * `endedByInterrupt`, from `nodes/agent/messages.ts`). For hosts that show an AGENT's model calls it exports `agentCalls`,
  * which lists a log's calls from its steps, and `agentCall`, which rebuilds one call's request and
- * reads its attempts, reply and tool results; for hosts that show one node of any kind, `nodeView`,
+ * reads its attempts, reply and tool results, and re-exports `actionText` (`llm/body.ts`), the text
+ * the model read for an `action` part; for hosts that show one node of any kind, `nodeView`,
  * which reads one attempt's kind, status, times, inputs and outputs (`NodeView`, `NodeValue`,
  * `NodeStatus`).
  *
@@ -336,6 +337,7 @@ export {
   type Message,
   type MessagePart,
 } from "./nodes/agent/messages.ts";
+export { actionText } from "./llm/body.ts";
 export { staticPathOf } from "./nodes/ids.ts";
 export {
   LiveChannel,

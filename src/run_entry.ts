@@ -63,6 +63,7 @@ export {
 } from "./labels.ts";
 
 export {
+  actionText,
   advance,
   type AdvanceOptions,
   agentCall,

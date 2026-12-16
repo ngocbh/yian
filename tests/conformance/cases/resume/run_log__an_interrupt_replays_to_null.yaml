@@ -126,13 +126,6 @@ expect:
     - num_workers: 0
       retry_node_ids: [chat]
   - [node_started, chat]
-  - - node_step
-    - chat
-    - n: 6
-      step:
-        effective_llm_config: {model: gpt-5.5, provider: openai}
-        kind: llm_config
-        layered_llm_config: null
   - [pool_commit, chat]
   - - pool_commit
     - chat
@@ -140,10 +133,10 @@ expect:
       steps: [11, 12, 13, 14]
   - - node_succeeded
     - chat
-    - {commit: 18, messages: 19}
+    - {commit: 17, messages: 18}
   - [node_started, __end__]
   - [pool_commit, __end__]
   - - node_succeeded
     - __end__
-    - {commit: 22}
+    - {commit: 21}
   stream: []

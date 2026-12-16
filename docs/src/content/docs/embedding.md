@@ -380,8 +380,9 @@ await advance({ log, env, connections, rebind: { work: "work-2" } });
   after a crash you can make the same call again.
 - yian doesn't check that the new connection serves the agents' models. Check that yourself: a model it lacks
   fails the next call. Nor can it check an agent that starts later and takes its connection from a value, such
-  as a node's output. The run fails if that agent sets no model and the new connection has none, as an `env:`
-  one, or if it sets another provider, or a provider option the new connection's API refuses.
+  as a node's output. The run stops if a value gives that agent another provider. It fails if the flow writes
+  another one, if the agent sets no model and the new connection has none, as an `env:` one, or if it sets a
+  provider option the new connection's API refuses.
 
 A rebind that can't be done throws a `RebindRefused`, a `RangeError` with a `code`, and leaves the log as it
 was. Its `connection` is the name whose entry was refused, or `null` for `rebind.name` and `rebind.models`:
@@ -397,6 +398,35 @@ was. Its `connection` is the name whose entry was refused, or `null` for `rebind
 | `rebind.block` | An agent that asks for the name sets a provider option the new connection's API refuses |
 | `rebind.thinking` | An agent is between tool calls with Anthropic's manual thinking (`type: enabled`), which only the connection it came from takes back. Once you [interrupt](#interrupt-and-cancel) that turn it can be rebound, though Anthropic may still refuse its next one, whose history lacks that thinking |
 | `rebind.models` | You passed `models` of your own, which use no connections |
+
+### Let people pick a connection
+
+When a person picks a connection and a model, record the provider the connection had then too, and give the
+agent all three as a value:
+
+```yaml title="picked.yaml"
+id: picked
+name: picked
+typedefs:
+  Pick: {connection: str, provider: str, model: str}
+  Turn: {text: str, pick: Pick}
+input:
+  said: !Inbox(Turn)
+nodes:
+  heard: {kind: call, call: take, input: {from: "${input.said}"}}
+  reply:
+    kind: agent
+    input: {text: "${heard.output.events[0].text}"}
+    prompt: ${text}
+    llm_config: ${heard.output.events[0].pick}
+output: ${reply.output}
+```
+
+If the name is another provider's by the time the agent starts, the run stops with a `ConnectionFault`
+(`provider.connection_changed`), and nothing is sent. [Rebind the name](#rebind-a-connection) to a login of the
+picked provider, or [interrupt](#interrupt-and-cancel) an agent that has a `steer_inbox:` and send a new pick.
+Without a `provider`, the agent goes to whatever provider the name has. One written out in the flow fails the
+run instead.
 
 ### Check inputs before a run
 

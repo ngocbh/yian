@@ -126,6 +126,9 @@ import { OutputInvalidError, OutputTruncatedError, typeToSchema } from "./struct
 /** The reserved wiring key an agent's `steer_inbox:` rides; it binds to the inbox's name. */
 export const STEER_INBOX_KEY = "__steer_inbox";
 
+/** The reserved input beside `__llm_config` that says its provider is a literal of the flow's (`callTimeConfig`). */
+const LITERAL_PROVIDER_KEY = "__literal_provider";
+
 /** Return the last `llm_config` step among `steps` that holds a config, or `null`. */
 function lastConfigStep(steps: readonly unknown[]): Readonly<Record<string, unknown>> | null {
   const found = steps.findLast(
@@ -413,11 +416,6 @@ export class AgentNode extends Node {
   /** Set by Compose: the node and own-flow layers ride the reserved `__llm_config` wiring. */
   wiresLlmConfig: boolean;
   /**
-   * Set by Compose: whether its own `llm_config:`, or its flow's when it inherits, sets `provider`
-   * (`writesProvider`), so a call-time agent's provider isn't the run start's.
-   */
-  setsProvider: boolean;
-  /**
    * Set by Compose: the static type of each value in `ownLlmConfig` by field path (`null` when
    * not proven), which decides whether it always overrides a lower layer's field.
    */
@@ -575,7 +573,6 @@ export class AgentNode extends Node {
     this.backgroundTools = backgroundTools;
     this.llmConfigLabel = null;
     this.wiresLlmConfig = false;
-    this.setsProvider = false;
     this.llmValueTypes = [];
     this.callTime = null;
   }
@@ -614,7 +611,8 @@ export class AgentNode extends Node {
    *
    * @returns `{__steer_inbox: <name>}` for an agent with a steer inbox, `{__memory_<input>:
    *   <memory>}` per granted memory, and `{__llm_config: <config>}`, the merged layers, which may
-   *   leave fields for the connection to give, for a call-time agent; `{}` for none.
+   *   leave fields for the connection to give, for a call-time agent, with `__literal_provider` when
+   *   the flow writes their provider; `{}` for none.
    * @throws Error when the wiring lacks a reserved binding the agent has.
    * @throws BindingError when the steer inbox binding isn't an inbox, a memory binding isn't a
    *   memory, a value breaks its tag (`binding.type`) or fails to resolve, or a resolved layer is
@@ -652,10 +650,12 @@ export class AgentNode extends Node {
     if (!(template instanceof Binding)) {
       throw new Error(`AGENT node ${reprText(this.id)} has no \`${LLM_CONFIG_KEY}\` wiring`);
     }
-    reserved[LLM_CONFIG_KEY] = callTimeConfig(template, pool, this.callTime, {
+    const { config, literalProvider } = callTimeConfig(template, pool, this.callTime, {
       label: this.llmConfigLabel,
       declared,
     });
+    reserved[LLM_CONFIG_KEY] = config;
+    if (literalProvider) reserved[LITERAL_PROVIDER_KEY] = true;
     return reserved;
   }
 
@@ -1287,7 +1287,7 @@ export class AgentNode extends Node {
         path,
         label: this.llmConfigLabel,
         callTime,
-        setsProvider: this.setsProvider,
+        literalProvider: inputs[LITERAL_PROVIDER_KEY] === true,
         restarts: lastConfigStep(prior) !== null,
       }), layered };
     } catch (error) {

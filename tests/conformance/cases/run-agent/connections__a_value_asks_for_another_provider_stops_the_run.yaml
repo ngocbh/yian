@@ -1,0 +1,22 @@
+# An AGENT that gets its connection and its provider from a value stops the run as it starts when the connection is
+# another provider's, as one saved again under the name is: nothing is bound or sent. A provider the flow writes
+# fails the node instead.
+kind: run
+flow: |
+  id: picked
+  name: picked
+  typedefs:
+    Pick: {connection: str, provider: str, model: str}
+  nodes:
+    pick: {kind: code, output: !Pick , code: "return {connection: 'work', provider: 'openai', model: 'gpt-5.5'}"}
+    chat: {kind: agent, prompt: hi, llm_config: "${pick.output}"}
+  output: ${chat.output}
+run: {run_id: r1, num_workers: 0}
+host:
+  connections:
+    work: {id: 1, provider: anthropic, model: claude-opus-4-8, key: <key:1>}
+expect:
+  raises:
+    class: ConnectionFault
+    message: "node 'chat' llm_config.connection: connection 'work' is a connection of provider anthropic, not openai"
+  trace: [[run_started, null, {call_time_llm: {chat: {}}, num_workers: 0}], [pool_commit, __start__, {key: system.now}], [pool_commit, __start__, {key: system.run_id, value: r1}], [pool_commit, __start__, {key: system.today}], [pool_commit, __start__, {value: {}}], [node_started, __start__], [pool_commit, __start__, {value: {}}], [node_succeeded, __start__, {commit: 6}], [node_started, pick], [pool_commit, pick, {value: {connection: work, model: gpt-5.5, provider: openai}}], [node_succeeded, pick, {commit: 9}], [node_started, chat], [run_stopped, null, {connection: {code: provider.connection_changed, name: work, node_id: chat, provider: openai}, node_ids: [chat], reason: connection}]]

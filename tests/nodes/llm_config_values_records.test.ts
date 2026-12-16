@@ -131,7 +131,7 @@ test("each call time start binds and logs its config without secrets", async () 
   expect(config["_connection"]).toMatchObject({ name: "openai", method: "api_key", header_names: ["X-Tenant"] });
   const nonEmpty = bound.filter((entry) => Object.keys(entry).length > 0);
   // Its merged layers, before it binds: the step records both.
-  expect(nonEmpty).toEqual([{ __llm_config: { provider: "openai", model: "gpt-picked" } }]);
+  expect(nonEmpty).toEqual([{ __llm_config: { provider: "openai", model: "gpt-picked" }, __literal_provider: true }]);
   expect(all[0]!["layered_llm_config"]).toEqual(nonEmpty[0]!["__llm_config"]);
   for (const text of [JSON.stringify(nonEmpty[0]), readFileSync(log, "utf8")]) {
     expect(text).not.toContain("sk-saved-secret");

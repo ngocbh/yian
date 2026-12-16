@@ -1,0 +1,25 @@
+# A record with an empty key that is passed to a record-typed input is a clean load error at the
+# record, not an unexpected error.
+kind: cli
+flow: |
+  id: f
+  name: f
+  typedefs: {Rec: {a: str, n: int}}
+  defs:
+    d: {input: {p: !Rec }, nodes: {b: !str y}, output: "${b.output}"}
+  nodes:
+    n: {kind: code, code: return 1}
+    c: {kind: call, call: d, input: {p: {"": "${n.output}", n: 1}}}
+  output: ${c.output}
+args: [check, --json, flow.yaml]
+expect:
+  exit: 1
+  json:
+    format: yian.cli.v1
+    flows:
+      - path: flow.yaml
+        ok: false
+        diagnostics:
+          - code: compose.load
+            message: 'node ''c'' input ''p'': a record key can''t be empty; a written-out record keeps its keys as record fields'
+            frames: [{label: flow.yaml, range: [8, 39, 8, 64]}]

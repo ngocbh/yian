@@ -79,7 +79,7 @@ import { LoadDiagnostics, LoadError, rejectRemovedMemoryKey } from "../helpers/e
 import { checkMemoryGrants, grantErrorText, memoryBinding } from "../helpers/memory.ts";
 import { includeFile, readTaggedValue, templateText } from "../helpers/tags.ts";
 import { readVariables } from "../helpers/types.ts";
-import { checkWrittenValue } from "../helpers/value_nesting.ts";
+import { checkWrittenText, checkWrittenValue } from "../helpers/value_nesting.ts";
 import { formerBooleanFix } from "../helpers/yaml_words.ts";
 import type { SourceCatalogBuilder } from "../source/catalog.ts";
 import type { SourceCursor } from "../source/index.ts";
@@ -255,14 +255,14 @@ function unescapeLiterals(tree: unknown): unknown {
 }
 
 /**
- * Return the range of the deepest written mapping key on a block problem's key path.
+ * Return the range of the deepest written mapping key on a problem's key path.
  *
- * @param keys The block's key, then the problem's key path in it.
+ * @param keys The problem's key path in the layer.
  * @param fieldRanges Value range of each key written in the layer, by dotted path; list items
  *   have none.
  * @returns The range, or `null` when no key on the path has one.
  */
-function blockProblemRange(
+function problemRange(
   keys: readonly (string | number)[],
   fieldRanges: ReadonlyMap<string, SourceRange>,
 ): SourceRange | null {
@@ -274,6 +274,31 @@ function blockProblemRange(
     }
   }
   return null;
+}
+
+/**
+ * Refuse a layer whose text, or a key in it, holds a lone surrogate: the run log and the model's
+ * request hold both.
+ *
+ * @throws LoadError at the deepest written key on the path to the text.
+ */
+function checkLayerText(
+  layer: unknown,
+  prefix: string,
+  sourceRange: SourceRange | null,
+  diagnostics: LoadDiagnostics,
+  fieldRanges: ReadonlyMap<string, SourceRange>,
+): void {
+  const rangeAt = (path: ValuePath) => problemRange(path, fieldRanges) ?? sourceRange;
+  checkWrittenText(withoutTags(layer), prefix, rangeAt, diagnostics);
+}
+
+/** Return a layer, or a part of one, as its values were written, without their tags. */
+function withoutTags(tree: unknown): unknown {
+  if (tree instanceof ValueTemplate) return withoutTags(tree.value);
+  if (tree instanceof Binding) return withoutTags(tree.source);
+  if (isRecord(tree)) return Object.fromEntries(Object.entries(tree).map(([key, item]) => [key, withoutTags(item)]));
+  return Array.isArray(tree) ? tree.map(withoutTags) : tree;
 }
 
 /** Return the value a literal template part binds: tags dropped, strings `$$`-unescaped. */
@@ -374,7 +399,7 @@ export function checkLlmConfigValue(
     const problems = locatedBlockProblems(key, unescapeLiterals(block), isValue);
     if (problems.length > 0) {
       throw diagnostics.error(`${prefix}: ${problems[0]!.message}`, {
-        range: blockProblemRange([key, ...problems[0]!.keys], fieldRanges) ?? sourceRange,
+        range: problemRange([key, ...problems[0]!.keys], fieldRanges) ?? sourceRange,
       });
     }
   }
@@ -459,7 +484,8 @@ function checkLiteralFields(
  * @returns The layer without `inherit`, then `inherit`.
  * @throws LoadError, located at the offending field when its range is known, when the layer is not
  *   a mapping, sets a non-boolean `inherit`, sets a credential field (`credentialFieldError`),
- *   violates `LLMConfig`, or writes a block its model can't take (`checkResponsesBlock`).
+ *   violates `LLMConfig`, writes a block its model can't take (`checkResponsesBlock`), or holds a
+ *   lone surrogate.
  */
 export function validateLlmConfig(
   cfg: unknown,
@@ -472,7 +498,9 @@ export function validateLlmConfig(
   const { allowInherit = true } = options;
   if (cfg === null) return [{}, true];
   if (cfg instanceof ValueTemplate || cfg instanceof Binding) {
-    return checkLlmConfigValue(cfg, prefix, sourceRange, diagnostics, fieldRanges, { allowInherit });
+    const checked = checkLlmConfigValue(cfg, prefix, sourceRange, diagnostics, fieldRanges, { allowInherit });
+    checkLayerText(checked[0], prefix, sourceRange, diagnostics, fieldRanges);
+    return checked;
   }
   if (!isRecord(cfg)) throw diagnostics.error(`${prefix} must be a mapping`, { range: sourceRange });
   const at = (path: string) => fieldRanges.get(path) ?? sourceRange;
@@ -489,6 +517,7 @@ export function validateLlmConfig(
   if (credential !== null) throw diagnostics.error(credentialMessage(prefix, credential[1]), { range: at(credential[0]) });
   checkLiteralFields(rest, prefix, sourceRange, diagnostics, at);
   checkResponsesBlock(rest["provider"], rest["model"], rest["api"], rest, prefix, diagnostics, at);
+  checkLayerText(rest, prefix, sourceRange, diagnostics, fieldRanges);
   return [rest, inherit];
 }
 

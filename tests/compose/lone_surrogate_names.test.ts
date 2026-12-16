@@ -223,3 +223,59 @@ test("a name no run writes may hold one: a version, a node_name and an x- key", 
   );
   expect(loaded.compiled.flowId).toBe("f");
 });
+
+/** An agent node whose `llm_config:`, or none, is `layer`. */
+const go = (layer = "") => `a: {kind: agent, prompt: Go.${layer && `, llm_config: ${layer}`}}`;
+const MODEL = "{provider: xai, model: @}";
+
+test.each([
+  ["a flow's", flow("llm_config: " + MODEL, "nodes:", `  ${go()}`, "output: ${a.output}"), "flow: llm_config at model", [3, 36]],
+  ["a node's", flow("nodes:", `  ${go(MODEL)}`, "output: ${a.output}"), "node 'a': llm_config at model", [4, 68]],
+  [
+    "a def's",
+    flow("defs:", "  d:", "    llm_config: " + MODEL, `    nodes: {${go()}}`, "    output: ${a.output}", "nodes:", "  c: {kind: call, call: d}", "output: ${c.output}"),
+    "defs entry 'd': llm_config at model",
+    [5, 40],
+  ],
+  [
+    "an adaptive_questions block's",
+    flow("nodes:", `  a: {kind: call, call: ask, adaptive_questions: {prompt: Go., llm_config: ${MODEL}}}`, "output: ${a.output}"),
+    "node 'a' adaptive_questions.llm_config at model",
+    [4, 99],
+  ],
+  [
+    "a model beside a value",
+    flow("input: {p: !str xai}", `llm_config: {provider: "\${input.p}", model: @}`, "nodes:", `  ${go()}`, "output: ${a.output}"),
+    "flow: llm_config at model",
+    [4, 45],
+  ],
+  [
+    "a tagged text with a value in it",
+    flow("input: {p: !str m}", 'llm_config: {provider: xai, model: !str "\\ud83d${input.p}"}', "nodes:", `  ${go()}`, "output: ${a.output}"),
+    "flow: llm_config at model",
+    [4, 36],
+  ],
+  [
+    "a provider block's text",
+    flow("llm_config: {provider: anthropic, model: m, anthropic: {inference_geo: @}}", "nodes:", `  ${go()}`, "output: ${a.output}"),
+    "flow: llm_config at anthropic.inference_geo",
+    [3, 72],
+  ],
+  [
+    "a list in a provider block",
+    flow("llm_config: {provider: openrouter, model: m, openrouter: {provider: {order: [x, @]}}}", "nodes:", `  ${go()}`, "output: ${a.output}"),
+    "flow: llm_config at openrouter.provider.order[1]",
+    [3, 77],
+  ],
+  [
+    "a free-form key in a provider block",
+    flow("llm_config: {provider: openai, model: m, openai: {metadata: {@: v}}}", "nodes:", `  ${go()}`, "output: ${a.output}"),
+    "flow: llm_config at openai.metadata",
+    [3, 61],
+  ],
+])("%s llm_config text holding a lone surrogate is refused at the text", async (_, text, where, at) => {
+  const { diagnostic } = await loadErrorAsync(loadConformanceFlow(text));
+  expect(diagnostic.message).toBe(`${where}: ${REFUSED}`);
+  const { startLine, startCol } = diagnostic.frames[0]!.range;
+  expect([startLine, startCol]).toEqual(at);
+});

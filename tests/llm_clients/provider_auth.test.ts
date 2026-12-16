@@ -546,6 +546,22 @@ describe("ConnectionFault", () => {
     expect([kept.standsFor, kept.message]).toEqual([null, expect.not.stringContaining("DO-NOT-ECHO")]);
   });
 
+  test("an agent's says the provider its flow writes, all else as it was", () => {
+    const fields = { connection: "work", standsFor: "spare", provider: "openai", recordedId: ID_A, currentId: ID_B } as const;
+    const code = "provider.connection_changed";
+    for (const message of [undefined, "the host's own words"]) {
+      const fault = new ConnectionFault({ code, ...fields, message });
+      fault.cause = new Error("why");
+      expect([fault.writtenProvider, fault.ofAgent(null)]).toEqual([null, fault]);
+      const written = fault.ofAgent("openai");
+      expect(written).toMatchObject({ code, ...fields, memory: null, writtenProvider: "openai" });
+      expect([written.message, written.stack, written.cause]).toEqual([fault.message, fault.stack, fault.cause]);
+      expect(fault.writtenProvider).toBeNull();
+      // As another message says it.
+      expect(written.saying("in other words")).toMatchObject({ code, ...fields, writtenProvider: "openai" });
+    }
+  });
+
   test("refuses a name that isn't a connection's and an unknown code, echoing neither", () => {
     for (const connection of ["sk-proj-DO-NOT-ECHO", "env:HOME", "a\nb"]) {
       const error = thrown(() => new ConnectionFault({ code: "provider.connection_missing", connection }));

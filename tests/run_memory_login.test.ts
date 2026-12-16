@@ -266,7 +266,8 @@ describe("a memory bound to two inputs", () => {
     const options = { log: rig.log, env: rig.env, models: serving(scripted(NOTES, textReply("done"))) };
     const memory = rig.memory();
     const fault = (await rejected(runFlow(flow, { cases: memory, notes: memory }, options))) as ConnectionFault;
-    expect(fault).toMatchObject({ code: MISSING, memory: input });
+    // The provider the flow writes is its agents', not the memory's.
+    expect(fault).toMatchObject({ code: MISSING, memory: input, writtenProvider: null });
     expect(fault.message).toStartWith(`memory \`${input}\`: `);
     expect(inspectRun(rig.log).stop).toMatchObject({ reason: "connection", memory: input });
     mend();

@@ -622,26 +622,34 @@ function unlistedText(name: string, own: string): string {
 }
 
 /** Why a run can't have the connection an agent asks for (`ConnectionUnavailable`). */
-export type ConnectionUnavailableReason = "not_allowed" | "no_such_connection" | "variable_unset" | "no_default";
+export type ConnectionUnavailableReason = "not_allowed" | "no_such_connection" | "variable_unset" | "no_default" | "other_provider";
 
 /**
  * A fresh run's start refuses a connection an agent asks for, which the run can't have: the host doesn't
  * allow it (`not_allowed`), there is none of that name (`no_such_connection`), its environment variable isn't
- * set (`variable_unset`), or the default it asked for names none (`no_default`).
+ * set (`variable_unset`), the default it asked for names none (`no_default`), or it is a connection of another
+ * provider than the agent asks for (`other_provider`).
  *
  * `connection` is the name the flow asked for, `null` when it asked for a default; `provider` the provider it
- * asked for, else that of an `env:` name's variable, else `null`. The message is yian's. It is a refusal, not a
- * stop: the run never started, so there is nothing to resume. Throws `RangeError` if `connection` isn't `null`
- * or a name a run can request (`checkRequestedName`), so a value pasted by mistake never shows.
+ * asked for, else that of an `env:` name's variable, else `null`; `writtenProvider` the one the flow itself writes
+ * for the agent, as in a `ConnectionFault`. The message is yian's. It is a refusal, not a stop: the run never
+ * started, so there is nothing to resume. Throws `RangeError` if `connection` isn't `null` or a name a run can
+ * request (`checkRequestedName`), so a value pasted by mistake never shows.
  */
 export class ConnectionUnavailable extends YianRangeError {
   override name = "ConnectionUnavailable";
   readonly connection: string | null;
   readonly provider: string | null;
   readonly reason: ConnectionUnavailableReason;
+  readonly writtenProvider: string | null;
 
   constructor(
-    fields: { connection: string | null; provider: string | null; reason: ConnectionUnavailableReason },
+    fields: {
+      connection: string | null;
+      provider: string | null;
+      reason: ConnectionUnavailableReason;
+      writtenProvider?: string | null;
+    },
     message: string,
   ) {
     if (fields.connection !== null) checkRequestedName(fields.connection);
@@ -649,6 +657,7 @@ export class ConnectionUnavailable extends YianRangeError {
     this.connection = fields.connection;
     this.provider = fields.provider;
     this.reason = fields.reason;
+    this.writtenProvider = fields.writtenProvider ?? null;
   }
 }
 
@@ -695,13 +704,26 @@ export function absentConnection(
 export function connectionUnavailable(
   view: ConnectionView,
   name: string,
-  options: { provider?: string | null; isDefault?: boolean; subject?: string | null } = {},
+  options: { provider?: string | null; isDefault?: boolean; subject?: string | null; writtenProvider?: string | null } = {},
 ): ConnectionUnavailable {
-  const { provider = null, isDefault = false, subject = null } = options;
+  const { provider = null, isDefault = false, subject = null, writtenProvider = null } = options;
   const [reason, text] = absence(view, name, { provider, isDefault });
   const variable = ENV_CONNECTION_VARIABLES.find(({ variable }) => name === `env:${variable}`);
-  const fields = { connection: isDefault ? null : name, provider: provider ?? variable?.provider ?? null, reason };
+  const fields = { connection: isDefault ? null : name, provider: provider ?? variable?.provider ?? null, reason, writtenProvider };
   return new ConnectionUnavailable(fields, subject === null ? text : `${subject}: ${text}`);
+}
+
+/**
+ * Return the refusal of a fresh run's start for the connection requested as `name`, of provider `reached`, by an agent
+ * that asks for `provider`, its message `otherProvider`'s after `subject` and a colon.
+ */
+export function connectionOfAnother(
+  name: string,
+  reached: string,
+  { provider, subject, writtenProvider }: { provider: string; subject: string; writtenProvider: string | null },
+): ConnectionUnavailable {
+  const fields = { connection: name, provider, reason: "other_provider", writtenProvider } as const;
+  return new ConnectionUnavailable(fields, `${subject}: ${otherProvider(name, reached, provider)}`);
 }
 
 /**

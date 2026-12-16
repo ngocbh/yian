@@ -305,6 +305,35 @@ export function knownRequest(
   return { connection, provider };
 }
 
+/** One `llm_config` layer a flow file writes for an agent: the agent's own, its flow's or an enclosing flow's. */
+export interface WrittenLayer {
+  /** The layer as written, or its part of a `splitLayers` binding. */
+  readonly written: unknown;
+  /** What it resolved to; a field whose value can't reach the agent may be left out. */
+  readonly resolved: Readonly<Record<string, unknown>>;
+}
+
+/** Return `layer` with its literal fields alone, where none of its values can reach the agent. */
+export function writtenLiterals(layer: unknown): WrittenLayer {
+  return { written: layer, resolved: literalFields(layer) ?? {} };
+}
+
+/**
+ * Return the provider the flow itself writes for an agent: the one its config takes from `layers` (`mergeLlmConfig`),
+ * when its layer writes it as a literal. `null` when a value gives it, or no layer does.
+ *
+ * @param layers The agent's layers, the innermost first, without the host's, which the flow doesn't write.
+ */
+export function writtenProvider(layers: readonly WrittenLayer[]): string | null {
+  for (const { written, resolved } of layers) {
+    const { provider = null, connection = null } = resolved as Partial<Record<string, string | null>>;
+    if (provider !== null) return Object.hasOwn(literalFields(written) ?? {}, "provider") ? provider : null;
+    // It drops the provider of the layers below it.
+    if (connection !== null) return null;
+  }
+  return null;
+}
+
 /**
  * Resolve a `splitLayers` binding into the node and flow layers.
  *

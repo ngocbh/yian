@@ -15,13 +15,14 @@
  * `run_failed` once END can't be reached) and `run()` resolves. A host's send, complete, close or
  * cancel lands synchronously between two awaits through `deliver`.
  *
- * Knows about: compile/model, diagnostics, events, llm_clients (connection faults, types), nodes,
- *              platform (the scheduler), runtime eval_node, live, log, state and waits, skills,
- *              tools, typesys.
+ * Knows about: compile/llm_cascade, compile/model, diagnostics, events, llm_clients (connection
+ *              faults, types), nodes, platform (the scheduler), runtime eval_node, live, log, state
+ *              and waits, skills, tools, typesys.
  */
 
 import { AsyncResource } from "node:async_hooks";
 
+import { runWrittenProvider } from "../compile/llm_cascade.ts";
 import { GrowthRejected } from "../compile/model.ts";
 import { addNote, type Failure, type FailureCode, type OriginRef, reprText } from "../diagnostics.ts";
 import {
@@ -439,15 +440,26 @@ function askedStart(
  * @throws What a start would: a ConnectionFault, a StorageError, or a RangeError for a log whose agent's
  *   recorded config isn't its flow's.
  */
-export function checkStarts(starts: readonly NextStart[], connections: StartCheck["connections"], bound: StartCheck["boundConnections"]): void {
-  for (const { node, inputs, prior } of starts) {
+export function checkStarts(
+  state: RunState,
+  starts: readonly NextStart[],
+  connections: StartCheck["connections"],
+  bound: StartCheck["boundConnections"],
+): void {
+  for (const { nodeId, node, inputs, prior } of starts) {
     try {
       node.checkStart(inputs, { prior, boundConnections: bound, connections });
     } catch (error) {
       if (error instanceof BindingError) continue;
-      throw error instanceof CapabilityFault ? error.original : error;
+      const fault = error instanceof CapabilityFault ? error.original : error;
+      throw fault instanceof ConnectionFault ? nodeFault(state, nodeId, fault) : fault;
     }
   }
+}
+
+/** Return `fault`, which `nodeId` met, with the provider the flow writes for that agent. A memory's isn't an agent's. */
+function nodeFault(state: RunState, nodeId: string, fault: ConnectionFault): ConnectionFault {
+  return fault.memory !== null ? fault : fault.ofAgent(runWrittenProvider(state.flow, state.pool, nodeId));
 }
 
 /** The node's calls as its evaluation sees them, each answer a copy the state doesn't hold. */
@@ -1297,8 +1309,10 @@ export class FlowEngine {
     } catch (error) {
       // Recorded as it is raised, while its node is in flight. One whose flow call's scope ended a
       // moment ago can still bring its fault here; its outcome is dropped.
-      if (error instanceof ConnectionFault && state.inFlight.has(nodeId)) this.#stop("connection", error, nodeId);
-      throw error;
+      if (!(error instanceof ConnectionFault) || !state.inFlight.has(nodeId)) throw error;
+      const fault = nodeFault(state, nodeId, error);
+      this.#stop("connection", fault, nodeId);
+      throw fault;
     } finally {
       runSignal.removeEventListener("abort", relay);
       this.#controllers.delete(nodeId);

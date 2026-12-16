@@ -24,10 +24,10 @@ import {
 } from "./config.ts";
 import {
   type AgentConfig,
+  connectionOfAnother,
   connectionUnavailable,
   type ConnectionView,
   missingModelMessage,
-  otherProvider,
   type RequestedConnection,
   resolveRequested,
 } from "./connection.ts";
@@ -47,24 +47,25 @@ const REQUIRED_SELECTION_FIELDS: readonly string[] = ["provider", "model"];
  * `null`, for models that bind no connection, nothing is filled. The
  * result is then checked as a concrete selection. Every message names `path`, the agent's static
  * path, unless `label`, the authored site of a synthesized agent's `llm_config`, is given.
+ * `writtenProvider` is the provider the flow itself writes for the agent, which such a refusal holds.
  *
  * Returns a new configuration that shares no value with the input. Throws `ConnectionUnavailable` (a
- * `RangeError`) if its connection is missing or the host doesn't allow it, and `RangeError` if the agent has no
- * provider or no model, its connection is refused or another provider's, or the result is not a concrete,
- * valid selection.
+ * `RangeError`) if its connection is missing, another provider's or one the host doesn't allow, and
+ * `RangeError` if the agent has no provider or no model, its connection is refused, or the result is not a
+ * concrete, valid selection.
  */
 export function resolveAgentConfig(
   authored: Readonly<AgentConfig>,
-  options: { view: ConnectionView | null; path: string; label: string | null },
+  options: { view: ConnectionView | null; path: string; label: string | null; writtenProvider?: string | null },
 ): AgentConfig {
-  const { view, path, label } = options;
+  const { view, path, label, writtenProvider = null } = options;
   const config = mergeLlmConfig(structuredClone(authored) as AgentConfig, {});
   const lacks = (field: string) => !truthy(own(config, field));
   const subject = label ?? `Agent ${reprText(path)}`;
   if (view !== null && (has(config, "connection") || lacks("provider") || lacks("model"))) {
-    fillFromConnection(config, view, subject);
+    fillFromConnection(config, view, { subject, writtenProvider });
   } else if (view !== null) {
-    refuseUnlistedDefault(config, view, subject);
+    refuseUnlistedDefault(config, view, { subject, writtenProvider });
   }
   if (lacks("provider") || lacks("model")) {
     const provider = own(config, "provider") ?? null;
@@ -75,37 +76,39 @@ export function resolveAgentConfig(
   return config;
 }
 
+/** The agent a refused connection is for: how its message names it, and the provider the flow writes for it. */
+type Asking = { readonly subject: string; readonly writtenProvider: string | null };
+
 /**
  * Refuse `config`, which sets a provider and a model and no connection, when the host's allow-list leaves out
  * the provider's default in `view`, which its start would request. Reads only the view.
  */
-function refuseUnlistedDefault(config: AgentConfig, view: ConnectionView, subject: string): void {
+function refuseUnlistedDefault(config: AgentConfig, view: ConnectionView, agent: Asking): void {
   const provider = own(config, "provider");
   const name = typeof provider === "string" ? view.providerDefault(provider) : null;
   if (name !== null && view.unlisted(name, null) !== null) {
-    throw connectionUnavailable(view, name, { provider: provider as string, isDefault: true, subject });
+    throw connectionUnavailable(view, name, { provider: provider as string, isDefault: true, ...agent });
   }
 }
 
 /**
  * Set on `config` the provider, the model and the name of the connection it requests in `view`, what there
- * is of them. Messages name `subject`.
+ * is of them. Throws the refusal of one `agent` can't have.
  */
-function fillFromConnection(config: AgentConfig, view: ConnectionView, subject: string): void {
-  const refused = (message: string, cause?: unknown) => new YianRangeError(`${subject}: ${message}`, { cause });
+function fillFromConnection(config: AgentConfig, view: ConnectionView, agent: Asking): void {
   const { connection: named = null, provider = null, model = null } = config as Partial<Record<string, string | null>>;
   let requested: RequestedConnection | null;
   try {
     requested = resolveRequested(view, { connection: named, provider, model });
   } catch (error) {
     if (!(error instanceof RangeError)) throw error;
-    throw refused(error.message, error);
+    throw new YianRangeError(`${agent.subject}: ${error.message}`, { cause: error });
   }
   if (requested !== null) {
     const { name, connection } = requested;
-    if (connection === null) throw connectionUnavailable(view, name, { provider, isDefault: named === null, subject });
+    if (connection === null) throw connectionUnavailable(view, name, { provider, isDefault: named === null, ...agent });
     if (provider !== null && provider !== connection.provider) {
-      throw refused(otherProvider(name, connection.provider, provider));
+      throw connectionOfAnother(name, connection.provider, { provider, ...agent });
     }
     config["connection"] = name;
     config["provider"] = connection.provider;

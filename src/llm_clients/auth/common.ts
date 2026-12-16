@@ -320,11 +320,13 @@ function faultMessage(code: ConnectionFaultCode, connection: string, standsFor: 
  * `provider` the faulted start's provider, when known; `recordedId` the id the run bound, if any;
  * `currentId` the id the connection's name has now, if any; `memory` the run's memory input whose own
  * model needed it, if one did. A memory binds no connection: it takes its provider's default at each
- * embedding, so no rebind helps, but another default does. `message` defaults to one for a name
- * the run bound, which says what puts that connection back; like any given, it never holds a path
- * or a secret. Throws
- * `RangeError` if `code` is neither code, or `connection` isn't a name a run can request
- * (`checkRequestedName`), so a value pasted by mistake never shows.
+ * embedding, so no rebind helps, but another default does. `writtenProvider` is the provider the flow
+ * itself writes for the agent that needed it, so only a connection of that provider helps; `null` when
+ * a value, the run's `llmConfig` or the connection gives the provider, for a memory, and outside a run.
+ * `message` defaults to one for a name the run bound, which says what puts that connection back; like
+ * any given, it never holds a path or a secret. Throws `RangeError` if `code` is neither code, or
+ * `connection` isn't a name a run can request (`checkRequestedName`), so a value pasted by mistake
+ * never shows.
  */
 export class ConnectionFault extends AuthError {
   override name = "ConnectionFault";
@@ -335,6 +337,7 @@ export class ConnectionFault extends AuthError {
   readonly recordedId: string | null;
   readonly currentId: string | null;
   readonly memory: string | null;
+  readonly writtenProvider: string | null;
   /** The message it was given; `null` for the default one. */
   readonly #given: string | null;
 
@@ -346,6 +349,7 @@ export class ConnectionFault extends AuthError {
     recordedId?: string | null;
     currentId?: string | null;
     memory?: string | null;
+    writtenProvider?: string | null;
     message?: string;
   }) {
     const { code, connection, provider = null, recordedId = null, currentId = null, memory = null } = fields;
@@ -353,7 +357,7 @@ export class ConnectionFault extends AuthError {
       throw new YianRangeError(`A connection fault's code is ${CONNECTION_FAULT_CODES.join(" or ")}`);
     }
     checkRequestedName(connection);
-    const { standsFor = null } = fields;
+    const { standsFor = null, writtenProvider = null } = fields;
     // A login an older yian saved under a name like a key keeps it, and it never shows.
     const own = standsFor !== connection && isRequestedName(standsFor) ? standsFor : null;
     super(fields.message ?? faultMessage(code, connection, own));
@@ -364,14 +368,26 @@ export class ConnectionFault extends AuthError {
     this.recordedId = recordedId;
     this.currentId = currentId;
     this.memory = memory;
+    this.writtenProvider = writtenProvider;
     this.#given = fields.message ?? null;
   }
 
   /** @internal Return this fault as another `message` says it. */
   saying(message: string, memory: string | null = this.memory): ConnectionFault {
-    const { code, connection, standsFor, provider, recordedId, currentId } = this;
-    const fault = new ConnectionFault({ code, connection, standsFor, provider, recordedId, currentId, memory, message });
+    const { code, connection, standsFor, provider, recordedId, currentId, writtenProvider } = this;
+    const fault = new ConnectionFault({ code, connection, standsFor, provider, recordedId, currentId, memory, writtenProvider, message });
     fault.cause = this;
+    return fault;
+  }
+
+  /** @internal Return this fault, its text, stack and cause kept, for an agent whose provider the flow writes as `writtenProvider`. */
+  ofAgent(writtenProvider: string | null): ConnectionFault {
+    if (writtenProvider === this.writtenProvider) return this;
+    const { code, connection, standsFor, provider, recordedId, currentId, memory } = this;
+    const message = this.#given ?? undefined;
+    const fault = new ConnectionFault({ code, connection, standsFor, provider, recordedId, currentId, memory, writtenProvider, message });
+    fault.stack = this.stack;
+    if (this.cause !== undefined) fault.cause = this.cause;
     return fault;
   }
 

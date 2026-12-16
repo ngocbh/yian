@@ -2337,9 +2337,10 @@ export interface AdvanceOptions {
   /**
    * The connection each name the run asks for stands for from now on, by its name among the saved and
    * environment connections: `{ work: "work-2" }`, or `{ work: "work" }` for one added again. A name can be
-   * rebound once an agent has bound it, or when one about to start asks for it; the connection must have the
-   * provider and method of the one it replaces, and fit the config of each agent that asks for the name. The
-   * log records the new ones with this resume (`RunResumed.rebound`), so a later `advance` needs no `rebind`.
+   * rebound once an agent has bound it, or when one about to start asks for it; the connection must fit the
+   * config of each agent that asks for the name, and have the provider and method of the one it replaces while
+   * an agent is at work on that one, unless an interrupt ends it. The log records the new ones with this resume
+   * (`RunResumed.rebound`), so a later `advance` needs no `rebind`.
    * An entry that gives the connection the run has already changes nothing, and a finished run ignores them, so
    * the same call is safe to make again. Refused, with nothing appended, by a `RebindRefused`.
    */
@@ -2571,13 +2572,13 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       );
       const readsTargets = models.structuredTarget !== undefined;
       const starts = nextStarts(state, scheduler.now(), readsTargets);
-      const rebound = reboundConnections(state, rebinds, () => accessView(models), starts);
+      // Those that will end on their interrupt, binding nothing.
+      const ending = unboundStarts(state, scheduler.now(), readsTargets);
+      const rebound = reboundConnections(state, rebinds, () => accessView(models), starts, ending);
       const bound = new Map<string, Connection>([...state.connections, ...Object.entries(rebound)]);
       if (options.checkLlmConfigs != null) {
-        // An agent that has ended, or that a branch left out, needs no login any more, nor one that will end on
-        // its interrupt, binding nothing.
-        const ending = unboundStarts(state, scheduler.now(), readsTargets);
-        const mayStart = laterStarts(state, (nodeId) => ending.has(nodeId));
+        // An agent that has ended, or that a branch left out, needs no login any more, nor one of `ending`.
+        const mayStart = laterStarts(state, ending);
         const left = Object.entries(state.effectiveLlmByStaticPath).filter(([path]) => mayStart(path));
         const going = Object.entries(inFlight).filter(([nodeId]) => !ending.has(nodeId));
         await options.checkLlmConfigs(reboundConfigs({ ...Object.fromEntries(left), ...Object.fromEntries(going) }, bound));

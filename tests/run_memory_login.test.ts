@@ -324,4 +324,29 @@ describe("a memory beside agents on the same login", () => {
     expect([models.requests, rig.embedded].map((sent) => sent.map(keyOf))).toEqual([["sk-home", "sk-other"], ["sk-other"]]);
     expect(await rig.changes()).toBe(1);
   });
+
+  test("isn't moved by a rebind of the name to a ChatGPT login, which its agents go on with", async () => {
+    const rig = await Rig.open();
+    const models = recording(rig.env, answers("done"));
+    const options = { log: rig.log, env: rig.env, models };
+    const flow = await flowOf(
+      "  work: {kind: agent, prompt: hi}\n  added: {kind: call, depends_on: [work], call: {cases: add}, input: {text: bravo}}\n" +
+        "  again: {kind: agent, depends_on: [added], prompt: hi}\n",
+    );
+    const onEvent = (event: RunEvent) => {
+      if (event instanceof NodeSucceeded && event.nodeId === "work") throw new Error("host stopped");
+    };
+    await rejected(runFlow(flow, { cases: rig.memory() }, { ...options, onEvent }));
+    await rig.store.remove("home");
+    const credentials = new OAuthCredentials({ accessToken: "at-home", refreshToken: "r", expiresAt: 4_102_444_800, accountId: "acct" });
+    await rig.store.add("home", { provider: "openai", credentials, model: "gpt-x" }, { makeDefault: true });
+    const resume = (rebind?: Record<string, string>) => advance({ ...options, memory: { cases: rig.memory() }, rebind });
+    // The agent that ended holds the name to nothing. The memory asks for its provider's default, which can't embed now.
+    expect(await rejected(resume({ home: "home" }))).toMatchObject({ connection: "home", memory: "cases" });
+    await rig.save("other", "sk-other");
+    await rig.store.setDefault("other", { providerOnly: true });
+    expect(await resume()).toMatchObject({ status: "succeeded", output: "done" });
+    expect([models.requests, rig.embedded].map((sent) => sent.map(keyOf))).toEqual([["sk-home", "at-home"], ["sk-other"]]);
+    expect(await rig.changes()).toBe(1);
+  });
 });

@@ -587,13 +587,13 @@ export function callTimeConfig(
  *   run start checked.
  * @param agent.setsProvider Whether the agent's own or its flow's `llm_config:` sets `provider` (`writesProvider`);
  *   only a call-time agent's counts.
- * @throws {ConnectionFault} The connection is gone or changed; or a name the run hasn't bound yet reaches
- *   another provider than a static agent's config asks for, which run start checked against it, or than a
- *   call-time agent's run start asks for: a rebind can put either right. Or a static agent's reaches an API
- *   that refuses its provider block, though run start took it.
+ * @throws {ConnectionFault} The connection is gone or changed; or the name reaches another provider than a
+ *   static agent's config asks for, which run start checked against it, or than a call-time agent's run start
+ *   asks for, as after another agent or a rebind bound it so: a rebind can put either right. Or a static
+ *   agent's reaches an API that refuses its provider block, though run start took it.
  * @throws {BindingError} A call-time agent's config gives no provider or model, or its connection refuses
- *   its provider block; or the connection is another provider's than a call-time agent's or its flow's layer,
- *   or the run bound the name to, asks for (`contract.input`, with the field's authored site when known).
+ *   its provider block; or the connection is another provider's than a call-time agent's or its flow's layer
+ *   asks for (`contract.input`, with the field's authored site when known).
  *   One that wraps a `RangeError` keeps it as its `cause`.
  */
 export function bindStart(
@@ -616,15 +616,18 @@ export function bindStart(
   }
   const connection = bound["_connection"] as Connection | null;
   /** The fault of a connection that `text` says is now another than the config asks for. */
-  const changed = (current: Connection, text: string) =>
-    new ConnectionFault({
+  const changed = (current: Connection, text: string) => {
+    const held = table.get(bound["connection"] as string) ?? null;
+    return new ConnectionFault({
       code: "provider.connection_changed",
       connection: bound["connection"] as string,
+      standsFor: held?.name,
       provider: bound["provider"] as string,
-      recordedId: table.get(bound["connection"] as string)?.id ?? null,
+      recordedId: held?.id ?? null,
       currentId: current.id,
       message: callTime === null ? `connection '${bound["connection"]}' changed since the run started: ${text}` : text,
     });
+  };
   /** The authored site of a call-time config's `field`; `null` for a static one's. */
   const originOf = (field: string) =>
     callTime === null
@@ -634,12 +637,11 @@ export function bindStart(
   const refuse = (field: string, message: string, text = `${fieldWhere(site, [field])}${callsite}: ${message}`) =>
     callTime !== null || connection === null ? refused(text, originOf(field)) : changed(connection, text);
   if (connection !== null && connection.provider !== bound["provider"]) {
-    const name = bound["connection"] as string;
-    const why = otherProvider(name, connection.provider, bound["provider"] as string);
+    const why = otherProvider(bound["connection"] as string, connection.provider, bound["provider"] as string);
     const text = `${fieldWhere(site, ["connection"])}${callsite}: ${why}`;
-    // Only where a rebind can end it: no agent has bound the name yet, and run start checked the static config
-    // against the login, or a call-time one's provider is the run start's.
-    if ((callTime === null || !agent.setsProvider) && !table.has(name)) throw changed(connection, text);
+    // Only where a rebind can end it: run start checked the static config against the login, or a call-time one's
+    // provider is the run start's.
+    if (callTime === null || !agent.setsProvider) throw changed(connection, text);
     throw refused(text, originOf("connection"));
   }
   try {

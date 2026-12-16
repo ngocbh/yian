@@ -6281,7 +6281,9 @@ describe("a child whose connection is lost", () => {
     const children = childRuns({ env: rig.env, models });
     const owner = reporting(children, log);
     const tools = childFlows(owner);
-    const started = await owner.start(await flow(TALK), {});
+    // Its stop doesn't say the provider the flow writes.
+    const talk = TALK.replace("{connection: work}", "{connection: work, provider: openai}");
+    const started = await owner.start(await flow(talk), {});
     await settled(children, "r1");
     let sent = 0;
     const say = async (text: string) => {

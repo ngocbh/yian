@@ -20,7 +20,7 @@ import { compareCodeUnits, type OriginRef, reprText } from "../diagnostics.ts";
 import { declaredAt, type DeclaredTypes } from "../expr/index.ts";
 import { Verbatim } from "../expr/template.ts";
 import { mergeLlmConfig } from "../llm_clients/config.ts";
-import { type ConnectionView, otherProvider } from "../llm_clients/connection.ts";
+import { connectionOfAnother, type ConnectionView } from "../llm_clients/connection.ts";
 import { checkRequestedName } from "../llm_clients/connection_settings.ts";
 import { requireConcreteSelection, resolveAgentConfig, validateLayer } from "../llm_clients/layers.ts";
 import {
@@ -41,15 +41,17 @@ import {
   resolveLayers,
   typesNullable,
   valueLeaves,
+  writtenProvider,
 } from "../nodes/agent/llm_values.ts";
 import { AgentNode } from "../nodes/agent/node.ts";
 import type { Node } from "../nodes/base.ts";
 import { BindingError, bindParams, copyValue } from "../nodes/binding.ts";
 import { Binding, type Parameter, type ValuePath, ValueTemplate } from "../nodes/contracts.ts";
+import { staticPathOf } from "../nodes/ids.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import { isRecord, type Type, TypeCheckError, type Value, type ValueRecord, VariablePool } from "../typesys/index.ts";
 import { setField, writeAsText } from "../typesys/values.ts";
-import { childPath, copyGraph, nodeChildren, setNodeChildren, type StaticChild } from "./model.ts";
+import { childPath, type CompiledFlow, copyGraph, nodeChildren, setNodeChildren, type StaticChild } from "./model.ts";
 
 /**
  * A flow as the cascade reads it: its nodes, wiring and START id and, for a composed flow, its own
@@ -140,6 +142,7 @@ export function resolveRunLlm(
   resolveFlow(flow, copied(parentConfig), {
     view,
     path: [],
+    above: [],
     effective,
     callTime,
     inputs: new RunInputs(flow, runInputs ?? {}),
@@ -481,6 +484,8 @@ function resolveFlow(
   scope: {
     view: ConnectionView | null;
     path: readonly string[];
+    /** The layers that the flows which hold this one write, the innermost first. */
+    above: readonly unknown[];
     effective: Record<string, Config>;
     callTime: Record<string, Config>;
     inputs: RunInputs;
@@ -488,6 +493,7 @@ function resolveFlow(
 ): void {
   const { view, path, inputs } = scope;
   const flowLayer = mergeLlmConfig(runStartFlowLayer(flow, path.length === 0, inputs), parentConfig);
+  const layers = [flow.flowLlmConfig, ...scope.above];
   checkWrittenName(flow.flowLlmConfig, view, agentLabel(`${FLOW_SUBJECT}.connection`, pathKey(path))!);
 
   for (const [nodeId, node] of flow.nodes) {
@@ -498,12 +504,13 @@ function resolveFlow(
       const subject = label ?? `node ${reprText(key)} llm_config`;
       checkWrittenName(node.ownLlmConfig, view, fieldWhere(subject, ["connection"]));
       const carried = flow.wiring.get(nodeId)?.get(LLM_CONFIG_KEY) ?? null;
+      const written = writtenProvider([node.ownLlmConfig, ...(node.llmInherit ? layers : [])]);
       if (carried !== null && (path.length > 0 || !readsOnlyInputs(carried))) {
         // Its own layers resolve when it runs; only the layers below them are known now, and recorded.
         const base = node.llmInherit ? copied(parentConfig) : {};
         const agent = label ?? `Agent ${reprText(key)}`;
         checkName(base["connection"], view, agent);
-        checkKnownRequest(carried, base, view, agent);
+        checkKnownRequest(carried, base, view, { subject: agent, writtenProvider: written });
         setField(scope.callTime as ValueRecord, key, base as Value);
         node.llmConfig = null;
       } else {
@@ -515,7 +522,7 @@ function resolveFlow(
         } else {
           authored = resolveCarried(carried, node, parentConfig, { path: key, label, inputs });
         }
-        const config = resolveAgentConfig(authored, { view, path: key, label });
+        const config = resolveAgentConfig(authored, { view, path: key, label, writtenProvider: written });
         node.llmConfig = copied(config);
         setField(scope.effective as ValueRecord, key, copied(config) as Value);
       }
@@ -524,7 +531,7 @@ function resolveFlow(
     // Copy at EACH callsite. A copy of only the root preserves shared descendant aliases and lets
     // differently configured parents interfere.
     const children = setChildren(node);
-    for (const child of children) resolveFlow(child.flow, flowLayer, { ...scope, path: childPath(nodePath, child) });
+    for (const child of children) resolveFlow(child.flow, flowLayer, { ...scope, path: childPath(nodePath, child), above: layers });
   }
 }
 
@@ -563,12 +570,17 @@ function checkName(name: unknown, view: ConnectionView | null, subject: string):
 }
 
 /**
- * Throw `RangeError`, its message starting with `subject`, when the connection a call-time agent asks for is
+ * Throw `ConnectionUnavailable` (`connectionOfAnother`) when the connection a call-time agent asks for is
  * another provider's than the one it asks for, and no value can change either (`knownRequest`). So where its start
  * finds the two apart, the name has moved since. A name that gives no connection now is left to the agent's start,
  * which stops for it.
  */
-function checkKnownRequest(carried: Binding, base: Readonly<Config>, view: ConnectionView | null, subject: string): void {
+function checkKnownRequest(
+  carried: Binding,
+  base: Readonly<Config>,
+  view: ConnectionView | null,
+  agent: { readonly subject: string; readonly writtenProvider: string | null },
+): void {
   const { connection = null, provider = null } = knownRequest(carried, base) ?? {};
   if (view === null || connection === null || provider === null) return;
   let reached: string | undefined;
@@ -578,7 +590,7 @@ function checkKnownRequest(carried: Binding, base: Readonly<Config>, view: Conne
     // An environment connection whose variables are refused.
     if (!(error instanceof RangeError)) throw error;
   }
-  if (reached !== undefined && reached !== provider) throw new YianRangeError(`${subject}: ${otherProvider(connection, reached, provider)}`);
+  if (reached !== undefined && reached !== provider) throw connectionOfAnother(connection, reached, { provider, ...agent });
 }
 
 /**
@@ -633,6 +645,25 @@ function resolveCarried(
   checkResolvedLayer(flowLayer, FLOW_SUBJECT, { written: Object.hasOwn(written, "flow") ? written["flow"] : null });
   if (!node.llmInherit) return nodeLayer;
   return mergeLlmConfig(nodeLayer, mergeLlmConfig(flowLayer, parentConfig));
+}
+
+/**
+ * Return the provider the flow of a run writes for its agent `nodeId` (`writtenProvider`), or `null` for another node.
+ *
+ * @param flow The run's flow, grown as the run has.
+ */
+export function runWrittenProvider(flow: CompiledFlow, nodeId: string): string | null {
+  const node = flow.nodes.get(nodeId);
+  if (!(node instanceof AgentNode)) return null;
+  const flows = node.llmInherit ? flowsTo(flow, staticPathOf(nodeId).split("/")).reverse() : [];
+  return writtenProvider([node.ownLlmConfig, ...flows.map(({ flowLlmConfig }) => flowLlmConfig)]);
+}
+
+/** Return the flows that hold the agent at static `path`, `flow`, the outermost, first. */
+function flowsTo(flow: CascadeFlow, [nodeId, ...rest]: readonly string[]): CascadeFlow[] {
+  if (rest.length === 0) return [flow];
+  const child = nodeChildren(flow.nodes.get(nodeId!)!).find(({ segment }) => segment === null || segment === rest[0])!;
+  return [flow, ...flowsTo(child.flow, child.segment === null ? rest : rest.slice(1))];
 }
 
 /**

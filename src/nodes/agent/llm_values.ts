@@ -306,6 +306,23 @@ export function knownRequest(
 }
 
 /**
+ * Return the provider the flow itself writes for an agent, which the agent asks for in every run: the innermost literal
+ * `provider` of its layers. `null` when a layer further in sets a `connection`, whose login gives the provider, or holds
+ * a value that could set either, whatever it gives in this run; and when no layer writes one.
+ *
+ * @param layers The agent's layers as the flow writes them, the innermost first.
+ */
+export function writtenProvider(layers: readonly unknown[]): string | null {
+  for (const layer of layers) {
+    const { provider = null, connection = null } = (literalFields(layer) ?? {}) as Partial<Record<string, string | null>>;
+    if (provider !== null) return provider;
+    const given = valueLeaves(layer).some(([path]) => path.length === 0 || path[0] === "connection" || path[0] === "provider");
+    if (connection !== null || given) return null;
+  }
+  return null;
+}
+
+/**
  * Resolve a `splitLayers` binding into the node and flow layers.
  *
  * Each layer resolves on its own, so an error names the field under that layer's subject. A null

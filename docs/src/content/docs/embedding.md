@@ -342,12 +342,25 @@ refuses that default only when your list leaves it out. It is a `RangeError` wit
 - `provider`: the provider it asked for, else the one an `env:` name's variable is for, else `null`. For a
   default it is `null` unless the agent set a provider or the default is an `env:` name;
 - `reason`: `not_allowed` (not in [`allowConnections`](#limit-the-connections)), `no_such_connection`,
-  `variable_unset` (an `env:` connection whose variable isn't set) or `no_default` (the default names no
-  connection there is).
+  `variable_unset` (an `env:` connection whose variable isn't set), `no_default` (the default names no
+  connection there is) or `other_provider` (the connection is another provider's than the agent asks for);
+- `writtenProvider`: the provider the flow itself writes for the agent, when no value can change it, or `null`.
 
 Its message is in yian's terms, so say it in your own words if you like. Nothing started, so there is nothing to
 resume. An agent that asks for its connection only as it starts, such as one a value names, stops the run with a
 [`ConnectionFault`](/reference/#host-faults) instead.
+
+A `ConnectionFault` has a `writtenProvider` too, whether the login is gone or is another one now. Each gives the
+provider that a literal `provider:` sets in the `llm_config` of the agent, its flow or a flow that calls it, and
+says what can help:
+
+- With a provider, the agent runs only on that one, in any run of the flow. Pause, and ask for a login of that
+  provider.
+- With `null`, another pick or a new run may help. The run's own `llmConfig`, the login or a value gives the
+  provider, or a value could. So a default `provider: openai` gives `null` when a layer inside it has a value for its
+  `provider:` or `connection:`, such as an optional pick, even one that is null in this run.
+
+The log doesn't hold it. After a restart, `advance` throws the fault again, with the field.
 
 ### Rebind a connection
 

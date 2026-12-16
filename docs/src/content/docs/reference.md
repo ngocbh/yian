@@ -253,6 +253,9 @@ calls go on. Of any other fault the log records nothing, and the run reads `cras
 An agent meets them as it starts, or, on a ChatGPT subscription, at any model call. A memory meets them at
 any search or write that embeds.
 
+An agent's `ConnectionFault` has a `writtenProvider`: the provider the flow itself writes for the agent, or `null`.
+It tells you whether [another pick or a new run may help](/embedding/#a-connection-the-run-cant-have).
+
 A connection the run's start knows it can't have is not a fault: the run never starts, and `runFlow` rejects
 with a [`ConnectionUnavailable`](/embedding/#a-connection-the-run-cant-have).
 

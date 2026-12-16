@@ -14,7 +14,7 @@ host:
     work: {id: 1, provider: anthropic, model: claude-opus-4-8, key: <key:1>}
 expect:
   raises:
-    class: RangeError
+    class: ConnectionUnavailable
     message: "Agent 'chat': connection 'work' is a connection of provider anthropic, not openai"
   trace: []
   events: []

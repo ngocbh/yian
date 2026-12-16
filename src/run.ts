@@ -2587,7 +2587,7 @@ export async function advance(options: AdvanceOptions): Promise<RunResult> {
       // Before a record of this segment, its reconcile's included: an agent that can't go on yet cuts no other.
       // Read after the check above, which may have asked the person for a key.
       let view: ConnectionView | null | undefined;
-      checkStarts(starts, () => (view === undefined ? (view = accessView(models)) : view), bound);
+      checkStarts(state, starts, () => (view === undefined ? (view = accessView(models)) : view), bound);
       if (Object.keys(rebound).length > 0) forced = true;
       else if (!checkOnly && nothingMoves()) return resultFromState(state, log, [], [], key);
       // Skills need no server, so a changed one is refused before any server starts, as is a server

@@ -7,7 +7,7 @@
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as sleepMs } from "node:timers/promises";
 
 import { afterAll, describe, expect, test } from "bun:test";
@@ -370,6 +370,7 @@ describe("a connection a fresh run can't have", () => {
     expect(error.message).toBe(`Agent '${agent}': ${said}`);
     expect([error instanceof ConnectionUnavailable, error instanceof RangeError, error.name]).toEqual([true, true, "ConnectionUnavailable"]);
     expect({ connection: error.connection, provider: error.provider, reason: error.reason as string }).toEqual({ ...fields, reason });
+    expect(error.writtenProvider).toBe(Object.keys(inputs).length > 0 ? null : (ASKS[reason]!["provider"] ?? null));
     expect([existsSync(rig.log), models.requests]).toEqual([false, []]);
   });
 
@@ -388,6 +389,7 @@ describe("a connection a fresh run can't have", () => {
       "openai",
       "not_allowed",
     ]);
+    expect(error.writtenProvider).toBe(Object.keys(inputs).length > 0 ? null : "openai");
     expect([existsSync(rig.log), models.requests]).toEqual([false, []]);
   });
 
@@ -850,7 +852,7 @@ describe("a name that now gives another provider than the agent's config says", 
     await rig.save("work", "sk-b", { provider: "vllm", endpoint: "https://gpu.example/v1", model: "qwen" });
     const models = recording(rig.env, answers("work"));
     const error = (await rejected(runFlow(flow, {}, { log: rig.log, env: rig.env, models, llmConfig }))) as Error;
-    expect(error).toBeInstanceOf(RangeError);
+    expect(error).toBeInstanceOf(ConnectionUnavailable);
     expect(error).not.toBeInstanceOf(ConnectionFault);
     expect(error.message).toBe(`Agent '${path}': connection 'work' is a connection of provider vllm, not openai`);
     expect([existsSync(rig.log), models.requests]).toEqual([false, []]);
@@ -985,6 +987,198 @@ output: \${c.output}
     expect(result.failure).toMatchObject({ code: "contract.input", nodeId: "a" });
     expect(result.failure!.message).toContain("llm_config.connection");
     expect(models.requests).toEqual([]);
+  });
+
+  describe("says which provider the flow writes for the agent", () => {
+    /**
+     * A flow whose agent `c`, or `a` in the flow `child` it calls, is the one on `work`: the flow has the layer `flow`,
+     * `child` the layer `child`, and the agent `own`. `mid` calls `child`, with the layer `mid`. `a0` runs first, on
+     * `first`, and `pick` and `absent` give values no run's start knows.
+     */
+    const writing = ({ flow = "{}", mid = "{}", child = "{}", own = "{}", node = "{kind: call, call: child, depends_on: [a0, pick, absent]}" }) =>
+      loadFlow(`id: f
+name: f
+typedefs:
+  Pick: {connection: str, provider: str}
+  Tune: {model: str, provider: Optional(str)}
+  Size: {model: str}
+input:
+  given: !str openai
+  unset: !Optional(str) null
+  pick: !Pick {connection: work, provider: openai}
+  tune: !Tune {model: gpt-y}
+  size: !Size {model: gpt-y}
+llm_config: ${flow}
+defs:
+  child:
+    description: Answer.
+    input: {given: !str openai , unset: !Optional(str) null, tune: !Tune {model: gpt-y}, model: !str gpt-y}
+    llm_config: ${child}
+    nodes:
+      a: {kind: agent, prompt: hi, llm_config: ${own}}
+    output: \${a.output}
+  mid:
+    llm_config: ${mid}
+    nodes:
+      c: {kind: call, call: child}
+    output: \${c.output}
+  other:
+    description: Another.
+    llm_config: {provider: anthropic, model: c}
+    nodes:
+      a: {kind: agent, prompt: hi}
+    output: \${a.output}
+  round:
+    input: {said: !str ''}
+    nodes:
+      a: {kind: agent, prompt: hi}
+    output: {said: "\${a.output}"}
+nodes:
+  a0: {kind: agent, prompt: hi, llm_config: {inherit: false, connection: first}}
+  pick: {kind: code, output: !str , code: "return 'openai'"}
+  absent: {kind: code, output: !Optional(str) , code: "return null"}
+  c: ${node}
+output: \${c.output}
+`);
+    const agent = (config: string) => ({ node: `{kind: agent, prompt: hi, llm_config: ${config}, depends_on: [a0, pick, absent]}` });
+    const MAP = "{kind: map, over: '${[1]}', call: child, input: {given: '${input.given}'}, depends_on: [a0, pick, absent]}";
+    const MID = "{kind: call, call: mid, depends_on: [a0, pick, absent]}";
+    const LOOP = "{kind: loop, times: 1, call: round, input: {said: ''}, depends_on: [a0, pick, absent]}";
+    type Written = [what: string, flow: Parameters<typeof writing>[0], start: Record<string, string> | null, written: string | null];
+
+    /** Those whose provider the run's start knows, and refuses beside a login of another one's. */
+    const known: Written[] = [
+      ["its own layer", agent("{connection: work, provider: openai}"), null, "openai"],
+      ["its own layer, as a tagged text", agent("{connection: work, provider: !str openai }"), null, "openai"],
+      ["its own layer, beside a connection an input gives", agent("{connection: '${input.pick.connection}', provider: openai}"), null, "openai"],
+      ["its flow's layer", { flow: "{provider: openai}", ...agent("{}") }, START, "openai"],
+      ["its flow's layer, beside a connection an input gives", { flow: "{connection: '${input.pick.connection}', provider: openai}", ...agent("{}") }, null, "openai"],
+      ["none: its own connection is a value, null now", { flow: "{provider: openai}", ...agent("{connection: '${input.unset}'}") }, START, null],
+      ["none: its own provider is a value, null now", { flow: "{provider: openai}", ...agent("{provider: '${input.unset}'}") }, START, null],
+      ["none: its own layer is a value, without a provider now", { flow: "{provider: openai}", ...agent("'${input.tune}'") }, START, null],
+      ["none: its own layer is a value, though one that never has a provider", { flow: "{provider: openai}", ...agent("'${input.size}'") }, START, null],
+      ["its flow's, as its own is null", { flow: "{provider: openai}", ...agent("{provider: null}") }, START, "openai"],
+      ["its own over another its flow's gives", { flow: "{provider: '${input.given}'}", ...agent("{provider: openai, model: m}") }, START, "openai"],
+      ["none: the run's start gives it", agent("{}"), START, null],
+      ["none: an input does", { flow: "{provider: anthropic}", ...agent("{connection: work, provider: '${input.given}'}") }, null, null],
+      ["none: a record an input holds does", { flow: "{provider: anthropic}", ...agent("'${input.pick}'") }, null, null],
+      ["none: an input does in its flow's layer", { flow: "{provider: '${input.given}'}", ...agent("{}") }, START, null],
+      ["none: it inherits nothing, and an input does", { flow: "{provider: openai}", ...agent("{inherit: false, connection: work, provider: '${input.given}'}") }, null, null],
+      ["its own layer, its model a value", agent("{connection: work, provider: openai, model: '${pick.output}'}"), null, "openai"],
+      ["its flow's layer, its model a value", { flow: "{provider: openai}", ...agent("{model: '${pick.output}'}") }, START, "openai"],
+      ["none: the run's start gives it, its model a value", agent("{model: '${pick.output}'}"), START, null],
+      ["its own layer, in a called flow", { own: "{connection: work, provider: openai}" }, null, "openai"],
+      ["its flow's layer, in a called flow", { child: "{provider: openai}" }, START, "openai"],
+      ["the calling flow's layer", { flow: "{provider: openai}" }, START, "openai"],
+      ["the calling flow's layer, its model a value", { flow: "{provider: openai}", own: "{model: '${input.model}'}" }, START, "openai"],
+      ["the layer of the flow between, over the calling flow's", { flow: "{provider: anthropic}", mid: "{connection: work, provider: openai}", node: MID }, null, "openai"],
+      ["the calling flow's layer, two calls out", { flow: "{provider: openai}", node: MID }, START, "openai"],
+      ["none: an input does in the calling flow's layer, over the run's start", { flow: "{connection: work, provider: '${input.given}'}", node: MID }, { provider: "xai" }, null],
+      ["the calling flow's layer, for each item of a map", { flow: "{provider: openai}", own: "{model: '${input.model}'}", node: MAP }, START, "openai"],
+      ["the calling flow's layer, in a loop", { flow: "{provider: openai}", node: LOOP }, START, "openai"],
+      ["none: an input does in the calling flow's layer", { flow: "{provider: '${input.given}'}" }, START, null],
+      ["none: an input gives none in the calling flow's layer, so the run's start does", { flow: "{provider: '${input.unset}'}" }, START, null],
+      ["none: a record an input holds does, the calling flow's layer", { flow: "'${input.pick}'" }, null, null],
+      ["none: the record an input holds gives none, the calling flow's layer, so the run's start does", { flow: "'${input.tune}'" }, START, null],
+    ];
+    /** Those whose provider only the agent's start knows, or whose login gives it. */
+    const later: Written[] = [
+      ["none: its login gives it", agent("{connection: work}"), null, null],
+      ["none: its login does, as its connection drops its flow's", { flow: "{provider: openai}", ...agent("{connection: work, model: m}") }, null, null],
+      ["none: its login does, as its flow's connection drops the calling flow's", { flow: "{provider: openai}", child: "{connection: work}" }, null, null],
+      ["none: a node does", { flow: "{provider: anthropic}", ...agent("{connection: work, provider: '${pick.output}'}") }, null, null],
+      ["none: the called flow's input does", { flow: "{provider: anthropic}", own: "{connection: work, provider: '${input.given}'}" }, null, null],
+      ["none: a connection in the called flow's layer is a value, null now", { flow: "{provider: openai}", child: "{connection: '${input.unset}'}" }, START, null],
+      ["none: its own provider is the called flow's input, null now", { flow: "{provider: openai}", own: "{provider: '${input.unset}'}" }, START, null],
+      ["none: its own provider is a field that the called flow's record lacks now", { flow: "{provider: openai}", own: "{provider: '${input.tune.provider}'}" }, START, null],
+    ];
+
+    test.each(known)("as the run's start refuses it: %s", async (_, parts, llmConfig, writtenProvider) => {
+      const flow = await writing(parts);
+      const rig = new Rig();
+      await rig.save("first", "sk-a");
+      const models = recording(rig.env, answers("work"));
+      const start = () => rejected(runFlow(flow, {}, { log: rig.log, env: rig.env, models, llmConfig }));
+      await rig.save("work", "sk-b", { provider: "vllm", endpoint: "https://gpu.example/v1", model: "qwen" });
+      const another = (await start()) as ConnectionUnavailable;
+      expect(another).toBeInstanceOf(ConnectionUnavailable);
+      expect(another).toMatchObject({ connection: "work", provider: "openai", reason: "other_provider", writtenProvider });
+      expect(another.message).toEndWith(": connection 'work' is a connection of provider vllm, not openai");
+      expect([existsSync(rig.log), models.requests]).toEqual([false, []]);
+    });
+
+    /** Expect a run of `flow` to stop with `fault` once `change` made `work` so, as does each later `advance`. */
+    async function stopsWith(change: (rig: Rig) => Promise<void>, flow: ComposedFlow, llmConfig: Record<string, string> | null, fault: object) {
+      const { rig, ended, options } = await changedIn(change, flow, llmConfig);
+      expect(ended).toBeInstanceOf(ConnectionFault);
+      expect(ended).toMatchObject({ ...fault, connection: "work" });
+      // The run this process holds, and one read from its log alone, which says no more than it did.
+      expect(await rejected(advance(options))).toMatchObject(fault);
+      const log = join(dirname(rig.log), "copy.jsonl");
+      copyFileSync(rig.log, log);
+      expect(await rejected(advance({ ...options, log }))).toMatchObject(fault);
+      expect(rig.records().findLast(({ kind }) => kind === "run_stopped")!.payload["connection"]).not.toHaveProperty("written_provider");
+    }
+    const remove = async (rig: Rig) => void (await rig.store.remove("work"));
+
+    test.each([...known, ...later])("as its start finds the login another's, and gone, now and at each later advance: %s", async (_, parts, llmConfig, writtenProvider) => {
+      const flow = await writing(parts);
+      await stopsWith(swap, flow, llmConfig, { code: "provider.connection_changed", writtenProvider });
+      await stopsWith(remove, flow, llmConfig, { code: "provider.connection_missing", writtenProvider });
+    });
+
+    // Beside another's login, each fails at its field.
+    test.each<Written>([
+      ["its own layer, beside a connection that a node gives", agent("{connection: !str '${a0.output}', provider: openai}"), null, "openai"],
+      ["its own, over its flow's connection, a value", { child: "{connection: '${input.unset}'}", own: "{provider: openai, model: m}" }, START, "openai"],
+      ["none: its own provider is a node's output, null now", { flow: "{provider: openai}", ...agent("{provider: '${absent.output}'}") }, START, null],
+    ])("as its start finds the login gone: %s", async (_, parts, llmConfig, writtenProvider) => {
+      await stopsWith(remove, await writing(parts), llmConfig, { code: "provider.connection_missing", writtenProvider });
+    });
+
+    test("for an agent that had started, in a flow that another agent calls as a tool", async () => {
+      const rig = new Rig();
+      await rig.save("first", "sk-a");
+      await rig.save("work", "sk-b");
+      const models = recording(rig.env, inOrder(responsesText("go"), toolReply("child", "{}")));
+      const flow = await writing({
+        child: "{connection: work, provider: openai}",
+        node: "{kind: agent, prompt: hi, tools: [other, child], llm_config: {connection: first}, depends_on: [a0]}",
+      });
+      const options = { log: rig.log, env: rig.env, models };
+      const onEvent = (event: RunEvent) => models.requests.length === 2 && stopAtCall(event);
+      await rejected(runFlow(flow, {}, { ...options, onEvent }));
+      expect(rig.bound().map(([name]) => name)).toEqual(["first", "first", "work"]);
+      await remove(rig);
+      const fault = { connection: "work", provider: "openai", writtenProvider: "openai" };
+      expect(await rejected(advance(options))).toMatchObject({ ...fault, code: "provider.connection_missing" });
+      await rig.save("work", "sk-c", { provider: "anthropic", model: "c" });
+      expect(await rejected(advance(options))).toMatchObject({ ...fault, code: "provider.connection_changed" });
+    });
+
+    test("not its flow's for an agent that inherits nothing", async () => {
+      const flow = await agentsOf("{provider: openai}", "{inherit: false}");
+      const rig = new Rig();
+      await rig.save("work", "sk-b");
+      const options = { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")) };
+      const refusal = await rejected(runFlow(flow, {}, { log: rig.log, env: rig.env, allowConnections: [] }));
+      expect(refusal).toMatchObject({ reason: "not_allowed", connection: null, writtenProvider: null });
+      await rejected(runFlow(flow, {}, { ...options, onEvent: stopAtCall }));
+      await remove(rig);
+      expect(await rejected(advance(options))).toMatchObject({ code: "provider.connection_missing", connection: "work", writtenProvider: null });
+    });
+
+    test.each([["{connection: work, provider: openai}", "openai"], ["{connection: work}", null]])("as a call finds the login gone: %s", async (config, writtenProvider) => {
+      const rig = new Rig();
+      await rig.save("work", "sk-b");
+      await signIn(rig);
+      const options = { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")) };
+      // Gone between the start's binding it and its request, which reads the tokens again.
+      const onEvent = (event: RunEvent) => void (event instanceof ModelCallStarted && rmSync(rig.auth));
+      const fault = (await rejected(runFlow(await agents(config), {}, { ...options, onEvent }))) as ConnectionFault;
+      expect(fault).toMatchObject({ code: "provider.connection_missing", connection: "work", writtenProvider });
+      expect(inspectRun(rig.log).status).toBe("stopped");
+    });
   });
 });
 

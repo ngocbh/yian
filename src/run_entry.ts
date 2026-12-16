@@ -101,6 +101,7 @@ export {
   type DeliveryRefusal,
   DeliveryRefused,
   disposeBackground,
+  endedByInterrupt,
   type EventHook,
   FileRef,
   type FlowCallScope,

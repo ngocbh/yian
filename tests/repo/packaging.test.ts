@@ -216,6 +216,7 @@ const NAMES: Record<string, string[]> = {
     "disposeBackground",
     "backgroundCalls",
     "owedNotes",
+    "endedByInterrupt",
     "pendingCalls",
     "RunBusyError",
     "DeliveryRefused",

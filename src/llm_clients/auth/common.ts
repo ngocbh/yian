@@ -321,8 +321,8 @@ function faultMessage(code: ConnectionFaultCode, connection: string, standsFor: 
  * `currentId` the id the connection's name has now, if any; `memory` the run's memory input whose own
  * model needed it, if one did. A memory binds no connection: it takes its provider's default at each
  * embedding, so no rebind helps, but another default does. `writtenProvider` is the provider the flow
- * itself writes for the agent that needed it, so only a connection of that provider helps; `null` when
- * a value, the run's `llmConfig` or the connection gives the provider, for a memory, and outside a run.
+ * itself writes for the agent that needed it, which no value can change, so only a connection of that
+ * provider helps; `null` when that isn't certain, for a memory, and outside a run.
  * `message` defaults to one for a name the run bound, which says what puts that connection back; like
  * any given, it never holds a path or a secret. Throws `RangeError` if `code` is neither code, or
  * `connection` isn't a name a run can request (`checkRequestedName`), so a value pasted by mistake
@@ -380,7 +380,11 @@ export class ConnectionFault extends AuthError {
     return fault;
   }
 
-  /** @internal Return this fault, its text, stack and cause kept, for an agent whose provider the flow writes as `writtenProvider`. */
+  /**
+   * @internal Return this fault for an agent whose provider the flow writes as `writtenProvider`: a copy, since one
+   * fault can serve two agents, as those that share a refresh get one. It keeps the text, stack, cause and notes, but
+   * not the class or further fields that a host's own fault may have.
+   */
   ofAgent(writtenProvider: string | null): ConnectionFault {
     if (writtenProvider === this.writtenProvider) return this;
     const { code, connection, standsFor, provider, recordedId, currentId, memory } = this;
@@ -388,6 +392,8 @@ export class ConnectionFault extends AuthError {
     const fault = new ConnectionFault({ code, connection, standsFor, provider, recordedId, currentId, memory, writtenProvider, message });
     fault.stack = this.stack;
     if (this.cause !== undefined) fault.cause = this.cause;
+    const { notes } = this as { notes?: unknown };
+    if (Array.isArray(notes)) Object.assign(fault, { notes: [...notes] });
     return fault;
   }
 

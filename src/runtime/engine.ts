@@ -459,7 +459,7 @@ export function checkStarts(
 
 /** Return `fault`, which `nodeId` met, with the provider the flow writes for that agent. A memory's isn't an agent's. */
 function nodeFault(state: RunState, nodeId: string, fault: ConnectionFault): ConnectionFault {
-  return fault.memory !== null ? fault : fault.ofAgent(runWrittenProvider(state.flow, state.pool, nodeId));
+  return fault.memory !== null ? fault : fault.ofAgent(runWrittenProvider(state.flow, nodeId));
 }
 
 /** The node's calls as its evaluation sees them, each answer a copy the state doesn't hold. */

@@ -1001,11 +1001,13 @@ name: f
 typedefs:
   Pick: {connection: str, provider: str}
   Tune: {model: str, provider: Optional(str)}
+  Size: {model: str}
 input:
   given: !str openai
   unset: !Optional(str) null
   pick: !Pick {connection: work, provider: openai}
   tune: !Tune {model: gpt-y}
+  size: !Size {model: gpt-y}
 llm_config: ${flow}
 defs:
   child:
@@ -1050,8 +1052,11 @@ output: \${c.output}
       ["its own layer, as a tagged text", agent("{connection: work, provider: !str openai }"), null, "openai"],
       ["its own layer, beside a connection an input gives", agent("{connection: '${input.pick.connection}', provider: openai}"), null, "openai"],
       ["its flow's layer", { flow: "{provider: openai}", ...agent("{}") }, START, "openai"],
-      ["its flow's, as its own value gives none", { flow: "{provider: openai}", ...agent("{provider: '${input.unset}'}") }, START, "openai"],
-      ["its flow's, as the record its own layer is gives none", { flow: "{provider: openai}", ...agent("'${input.tune}'") }, START, "openai"],
+      ["its flow's layer, beside a connection an input gives", { flow: "{connection: '${input.pick.connection}', provider: openai}", ...agent("{}") }, null, "openai"],
+      ["none: its own connection is a value, null now", { flow: "{provider: openai}", ...agent("{connection: '${input.unset}'}") }, START, null],
+      ["none: its own provider is a value, null now", { flow: "{provider: openai}", ...agent("{provider: '${input.unset}'}") }, START, null],
+      ["none: its own layer is a value, without a provider now", { flow: "{provider: openai}", ...agent("'${input.tune}'") }, START, null],
+      ["none: its own layer is a value, though one that never has a provider", { flow: "{provider: openai}", ...agent("'${input.size}'") }, START, null],
       ["its flow's, as its own is null", { flow: "{provider: openai}", ...agent("{provider: null}") }, START, "openai"],
       ["its own over another its flow's gives", { flow: "{provider: '${input.given}'}", ...agent("{provider: openai, model: m}") }, START, "openai"],
       ["none: the run's start gives it", agent("{}"), START, null],
@@ -1083,8 +1088,9 @@ output: \${c.output}
       ["none: its login does, as its flow's connection drops the calling flow's", { flow: "{provider: openai}", child: "{connection: work}" }, null, null],
       ["none: a node does", { flow: "{provider: anthropic}", ...agent("{connection: work, provider: '${pick.output}'}") }, null, null],
       ["none: the called flow's input does", { flow: "{provider: anthropic}", own: "{connection: work, provider: '${input.given}'}" }, null, null],
-      ["the calling flow's, as the called flow's input gives none", { flow: "{provider: openai}", own: "{provider: '${input.unset}'}" }, START, "openai"],
-      ["the calling flow's, as a record the called flow has leaves it out", { flow: "{provider: openai}", own: "{provider: '${input.tune.provider}'}" }, START, "openai"],
+      ["none: a connection in the called flow's layer is a value, null now", { flow: "{provider: openai}", child: "{connection: '${input.unset}'}" }, START, null],
+      ["none: its own provider is the called flow's input, null now", { flow: "{provider: openai}", own: "{provider: '${input.unset}'}" }, START, null],
+      ["none: its own provider is a field that the called flow's record lacks now", { flow: "{provider: openai}", own: "{provider: '${input.tune.provider}'}" }, START, null],
     ];
 
     test.each(known)("as the run's start refuses it: %s", async (_, parts, llmConfig, writtenProvider) => {
@@ -1124,7 +1130,8 @@ output: \${c.output}
     // Beside another's login, each fails at its field.
     test.each<Written>([
       ["its own layer, beside a connection that a node gives", agent("{connection: !str '${a0.output}', provider: openai}"), null, "openai"],
-      ["its flow's layer, as a node gives none in its own", { flow: "{provider: openai}", ...agent("{provider: '${absent.output}'}") }, START, "openai"],
+      ["its own, over its flow's connection, a value", { child: "{connection: '${input.unset}'}", own: "{provider: openai, model: m}" }, START, "openai"],
+      ["none: its own provider is a node's output, null now", { flow: "{provider: openai}", ...agent("{provider: '${absent.output}'}") }, START, null],
     ])("as its start finds the login gone: %s", async (_, parts, llmConfig, writtenProvider) => {
       await stopsWith(remove, await writing(parts), llmConfig, { code: "provider.connection_missing", writtenProvider });
     });

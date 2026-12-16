@@ -344,7 +344,7 @@ refuses that default only when your list leaves it out. It is a `RangeError` wit
 - `reason`: `not_allowed` (not in [`allowConnections`](#limit-the-connections)), `no_such_connection`,
   `variable_unset` (an `env:` connection whose variable isn't set), `no_default` (the default names no
   connection there is) or `other_provider` (the connection is another provider's than the agent asks for);
-- `writtenProvider`: the provider the flow itself writes for the agent, or `null`.
+- `writtenProvider`: the provider the flow itself writes for the agent, when no value can change it, or `null`.
 
 Its message is in yian's terms, so say it in your own words if you like. Nothing started, so there is nothing to
 resume. An agent that asks for its connection only as it starts, such as one a value names, stops the run with a
@@ -356,8 +356,9 @@ says what can help:
 
 - With a provider, the agent runs only on that one, in any run of the flow. Pause, and ask for a login of that
   provider.
-- With `null`, a value, the run's own `llmConfig` or the login gave the provider, so a new pick or a new run can
-  work.
+- With `null`, another pick or a new run may help. The run's own `llmConfig`, the login or a value gives the
+  provider, or a value could. So a default `provider: openai` gives `null` when a layer inside it has a value for its
+  `provider:` or `connection:`, such as an optional pick, even one that is null in this run.
 
 The log doesn't hold it. After a restart, `advance` throws the fault again, with the field.
 

@@ -17,6 +17,7 @@ import { inspect } from "node:util";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import { BUILTIN, ENTRIES, install } from "../../src/defaults.ts";
+import { addNote } from "../../src/diagnostics.ts";
 import { ProviderError } from "../../src/llm/errors.ts";
 import { OPTIONAL_API_KEY_PROVIDERS, PROVIDER_API_KEY_ENV } from "../../src/llm_clients/api_key_env.ts";
 import {
@@ -552,11 +553,14 @@ describe("ConnectionFault", () => {
     for (const message of [undefined, "the host's own words"]) {
       const fault = new ConnectionFault({ code, ...fields, message });
       fault.cause = new Error("why");
+      addNote(fault, () => "a host's note");
       expect([fault.writtenProvider, fault.ofAgent(null)]).toEqual([null, fault]);
       const written = fault.ofAgent("openai");
       expect(written).toMatchObject({ code, ...fields, memory: null, writtenProvider: "openai" });
       expect([written.message, written.stack, written.cause]).toEqual([fault.message, fault.stack, fault.cause]);
-      expect(fault.writtenProvider).toBeNull();
+      // It is a copy: the same fault may stop another agent, whose provider another layer gives.
+      addNote(written, () => "this agent's");
+      expect([fault, written]).toMatchObject([{ writtenProvider: null, notes: ["a host's note"] }, { notes: ["a host's note", "this agent's"] }]);
       // As another message says it.
       expect(written.saying("in other words")).toMatchObject({ code, ...fields, writtenProvider: "openai" });
     }

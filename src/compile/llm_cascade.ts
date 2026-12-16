@@ -41,8 +41,6 @@ import {
   resolveLayers,
   typesNullable,
   valueLeaves,
-  type WrittenLayer,
-  writtenLiterals,
   writtenProvider,
 } from "../nodes/agent/llm_values.ts";
 import { AgentNode } from "../nodes/agent/node.ts";
@@ -53,7 +51,6 @@ import { staticPathOf } from "../nodes/ids.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import { isRecord, type Type, TypeCheckError, type Value, type ValueRecord, VariablePool } from "../typesys/index.ts";
 import { setField, writeAsText } from "../typesys/values.ts";
-import { poolDeclaredTypes } from "./declared_types.ts";
 import { childPath, type CompiledFlow, copyGraph, nodeChildren, setNodeChildren, type StaticChild } from "./model.ts";
 
 /**
@@ -487,17 +484,16 @@ function resolveFlow(
   scope: {
     view: ConnectionView | null;
     path: readonly string[];
-    /** The layers of the flows that hold this one, the innermost first. */
-    above: readonly WrittenLayer[];
+    /** The layers that the flows which hold this one write, the innermost first. */
+    above: readonly unknown[];
     effective: Record<string, Config>;
     callTime: Record<string, Config>;
     inputs: RunInputs;
   },
 ): void {
   const { view, path, inputs } = scope;
-  const own = runStartFlowLayer(flow, path.length === 0, inputs);
-  const flowLayer = mergeLlmConfig(own, parentConfig);
-  const layers = [{ written: flow.flowLlmConfig, resolved: own }, ...scope.above];
+  const flowLayer = mergeLlmConfig(runStartFlowLayer(flow, path.length === 0, inputs), parentConfig);
+  const layers = [flow.flowLlmConfig, ...scope.above];
   checkWrittenName(flow.flowLlmConfig, view, agentLabel(`${FLOW_SUBJECT}.connection`, pathKey(path))!);
 
   for (const [nodeId, node] of flow.nodes) {
@@ -508,26 +504,24 @@ function resolveFlow(
       const subject = label ?? `node ${reprText(key)} llm_config`;
       checkWrittenName(node.ownLlmConfig, view, fieldWhere(subject, ["connection"]));
       const carried = flow.wiring.get(nodeId)?.get(LLM_CONFIG_KEY) ?? null;
-      const provider = (layer: WrittenLayer) => writtenProvider([layer, ...(node.llmInherit ? layers : [])]);
+      const written = writtenProvider([node.ownLlmConfig, ...(node.llmInherit ? layers : [])]);
       if (carried !== null && (path.length > 0 || !readsOnlyInputs(carried))) {
         // Its own layers resolve when it runs; only the layers below them are known now, and recorded.
         const base = node.llmInherit ? copied(parentConfig) : {};
         const agent = label ?? `Agent ${reprText(key)}`;
         checkName(base["connection"], view, agent);
-        checkKnownRequest(carried, base, view, { subject: agent, writtenProvider: provider(writtenLiterals(node.ownLlmConfig)) });
+        checkKnownRequest(carried, base, view, { subject: agent, writtenProvider: written });
         setField(scope.callTime as ValueRecord, key, base as Value);
         node.llmConfig = null;
       } else {
-        let resolved: Config;
         let authored: Config;
         if (carried === null) {
-          resolved = literalLayer(node.ownLlmConfig, inputs);
-          validateLayer(resolved);
-          authored = mergeLlmConfig(resolved, node.llmInherit ? flowLayer : {});
+          const own = literalLayer(node.ownLlmConfig, inputs);
+          validateLayer(own);
+          authored = mergeLlmConfig(own, node.llmInherit ? flowLayer : {});
         } else {
-          [resolved, authored] = resolveCarried(carried, node, parentConfig, { path: key, label, inputs });
+          authored = resolveCarried(carried, node, parentConfig, { path: key, label, inputs });
         }
-        const written = provider({ written: node.ownLlmConfig, resolved });
         const config = resolveAgentConfig(authored, { view, path: key, label, writtenProvider: written });
         node.llmConfig = copied(config);
         setField(scope.effective as ValueRecord, key, copied(config) as Value);
@@ -628,8 +622,7 @@ function literalLayer(layer: unknown, inputs: RunInputs): Config {
 }
 
 /**
- * Resolve an agent's reserved `__llm_config` layers and merge them over the caller's; return its own layer, resolved,
- * and the merge.
+ * Resolve an agent's reserved `__llm_config` layers and merge them over the caller's.
  *
  * The agent is in the run's flow, and its values read just the run's inputs.
  */
@@ -638,7 +631,7 @@ function resolveCarried(
   node: AgentNode,
   parentConfig: Readonly<Config>,
   options: { path: string; label: string | null; inputs: RunInputs },
-): [own: Config, merged: Config] {
+): Config {
   const subject = options.label || `node ${reprText(options.path)} llm_config`;
   const nodeWhere = (field: ValuePath) => fieldWhere(subject, field);
   const flowWhere = (field: ValuePath) => fieldWhere(FLOW_SUBJECT, field);
@@ -650,27 +643,20 @@ function resolveCarried(
   const written = (carried.source as ValueTemplate).value as Record<string, unknown>;
   checkResolvedLayer(nodeLayer, subject, { written: Object.hasOwn(written, "node") ? written["node"] : null });
   checkResolvedLayer(flowLayer, FLOW_SUBJECT, { written: Object.hasOwn(written, "flow") ? written["flow"] : null });
-  return [nodeLayer, node.llmInherit ? mergeLlmConfig(nodeLayer, mergeLlmConfig(flowLayer, parentConfig)) : nodeLayer];
+  if (!node.llmInherit) return nodeLayer;
+  return mergeLlmConfig(nodeLayer, mergeLlmConfig(flowLayer, parentConfig));
 }
 
 /**
  * Return the provider the flow of a run writes for its agent `nodeId` (`writtenProvider`), or `null` for another node.
  *
  * @param flow The run's flow, grown as the run has.
- * @param pool The run's values. The agent has started, so those its layers read are there.
  */
-export function runWrittenProvider(flow: CompiledFlow, pool: VariablePool, nodeId: string): string | null {
+export function runWrittenProvider(flow: CompiledFlow, nodeId: string): string | null {
   const node = flow.nodes.get(nodeId);
   if (!(node instanceof AgentNode)) return null;
   const flows = node.llmInherit ? flowsTo(flow, staticPathOf(nodeId).split("/")).reverse() : [];
-  const above = flows.map(({ flowLlmConfig }) => writtenLiterals(flowLlmConfig));
-  const carried = flow.wiring.get(nodeId)?.get(LLM_CONFIG_KEY) ?? null;
-  if (carried === null) return writtenProvider([writtenLiterals(node.ownLlmConfig), ...above]);
-  const where = (field: ValuePath) => fieldWhere(LLM_CONFIG_KEY, field);
-  const parts = (carried.source as ValueTemplate).value as Record<string, unknown>;
-  const [own, ownFlow] = resolveLayers(carried, pool, { nodeWhere: where, flowWhere: where, declared: poolDeclaredTypes(flow) });
-  // A value of a flow further out reaches the agent only from the run's own flow, the last: it writes no provider.
-  return writtenProvider([{ written: parts["node"], resolved: own }, { written: parts["flow"], resolved: ownFlow }, ...above.slice(1)]);
+  return writtenProvider([node.ownLlmConfig, ...flows.map(({ flowLlmConfig }) => flowLlmConfig)]);
 }
 
 /** Return the flows that hold the agent at static `path`, `flow`, the outermost, first. */

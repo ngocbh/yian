@@ -88,8 +88,10 @@ const CONTEXT_PHRASES = [
 ];
 // OpenAI's insufficient_quota, and ChatGPT's usage-limit codes on its 429s.
 const QUOTA_CODES = ["insufficient_quota", "usage_limit_reached", "usage_not_included"];
-// OpenAI's and Azure's content-filter codes, and OpenRouter's moderation error type.
+// OpenAI's and Azure's content-filter codes, and OpenRouter's content-filter error type.
 const CONTENT_FILTER_CODES = ["content_filter", "content_policy_violation", "ResponsibleAIPolicyViolation"];
+// OpenRouter's `limit_source` values for a spent budget or key limit.
+const SPENT_LIMITS = ["openrouter_guardrail_budget", "openrouter_workspace_budget", "openrouter_key_limit"];
 const MAX_DETAIL_CHARS = 2000;
 
 // RFC 5322 dates as HTTP sends them: `[Day, ]D[D] Mon YYYY HH:MM[:SS] zone`.
@@ -206,9 +208,12 @@ function parseHttpDate(text: string): number | null {
  * - A 4xx whose JSON `error.code`, `error.innererror.code` or `error.metadata.error_type`
  *   is "content_filter", "content_policy_violation" or "ResponsibleAIPolicyViolation":
  *   refused.
- * - 401 auth, 402 quota, 403 permission, 404 not found, 408 timeout.
+ * - 403: refused or quota when the fields of OpenRouter's body say so (`openRouterKind`), else
+ *   permission.
+ * - 401 auth, 402 quota, 404 not found, 408 timeout.
  * - 429: quota when the body says "insufficient_quota", "usage_limit_reached" or
- *   "usage_not_included", else rate limit.
+ *   "usage_not_included"; context length when it says that the request itself is over the limit
+ *   (`isOverLimit`); else rate limit.
  * - 529, or a 503 whose body says "overloaded": overloaded.
  * - Any other 5xx: server.
  * - 3xx: redirect.
@@ -221,7 +226,8 @@ function parseHttpDate(text: string): number | null {
  * - Anything else: protocol.
  */
 export function kindForStatus(status: number, body: string): ErrorKind {
-  if (status >= 400 && status < 500 && isContentFilter(body)) return "refused";
+  const data = status >= 400 && status < 500 ? readJson(body) : undefined;
+  if (isContentFilter(data)) return "refused";
   const lowered = body.toLowerCase();
   switch (status) {
     case 401:
@@ -229,13 +235,14 @@ export function kindForStatus(status: number, body: string): ErrorKind {
     case 402:
       return "quota";
     case 403:
-      return "permission";
+      return openRouterKind(data) ?? "permission";
     case 404:
       return "not_found";
     case 408:
       return "timeout";
     case 429:
-      return QUOTA_CODES.some((code) => lowered.includes(code)) ? "quota" : "rate_limit";
+      if (QUOTA_CODES.some((code) => lowered.includes(code))) return "quota";
+      return isOverLimit(body) ? "context_length" : "rate_limit";
     case 529:
       return "overloaded";
   }
@@ -251,14 +258,49 @@ export function kindForStatus(status: number, body: string): ErrorKind {
   return "protocol";
 }
 
+/**
+ * Return whether a rate-limit error's `text` says that the request alone is over the account's
+ * limit, so it can't succeed at any time: OpenAI's "Request too large for <model> ... The input or
+ * output tokens must be reduced in order to run successfully."
+ */
+export function isOverLimit(text: string): boolean {
+  const lowered = text.toLowerCase();
+  return lowered.includes("request too large") && lowered.includes("must be reduced");
+}
+
+/**
+ * Return whether `reply` is a failed reply of OpenRouter's Responses API that a content filter or
+ * the model declined. Its `error_type` beside `error` says so; `error.code` is less exact.
+ */
+export function isDeclinedReply(reply: unknown): boolean {
+  const type = field(reply, "error_type");
+  return field(reply, "status") === "failed" && (type === "refusal" || type === "content_policy_violation");
+}
+
+/**
+ * Return the kind that the fields of OpenRouter's 403 body name, or `null` for any other body:
+ *
+ * - quota: `error.metadata.limit_source` is a spent budget or key limit.
+ * - refused: `error.metadata.error_type` is "refusal", the metadata has `reasons` and
+ *   `flagged_input`, as moderation's does, or the body is a reply `isDeclinedReply` takes.
+ *
+ * The metadata counts only beside OpenRouter's `error.code`, the status as a number. Message text
+ * never counts, since a person's input can end up in it. OpenRouter documents no field that always
+ * marks a guardrail's block, so that stays `null`.
+ */
+function openRouterKind(data: unknown): ErrorKind | null {
+  if (isDeclinedReply(data)) return "refused";
+  const error = field(data, "error");
+  if (field(error, "code") !== 403n) return null;
+  const metadata = field(error, "metadata");
+  if (isOneOf(field(metadata, "limit_source"), SPENT_LIMITS)) return "quota";
+  if (field(metadata, "error_type") === "refusal") return "refused";
+  const flagged = Array.isArray(field(metadata, "reasons")) && typeof field(metadata, "flagged_input") === "string";
+  return flagged ? "refused" : null;
+}
+
 /** Return whether a JSON error body names a content-filter code in one of the fields providers use. */
-function isContentFilter(body: string): boolean {
-  let data;
-  try {
-    data = parseReceivedJson(body);
-  } catch {
-    return false;
-  }
+function isContentFilter(data: unknown): boolean {
   const error = field(data, "error");
   const codes = [
     field(error, "code"),
@@ -266,7 +308,21 @@ function isContentFilter(body: string): boolean {
     field(field(error, "metadata"), "error_type"),
   ];
   // Exact strings only: OpenRouter's `error.code` is a number, and a code in message text doesn't count.
-  return codes.some((code) => typeof code === "string" && CONTENT_FILTER_CODES.includes(code));
+  return codes.some((code) => isOneOf(code, CONTENT_FILTER_CODES));
+}
+
+/** Return an error body's JSON, or `undefined` when it can't be read within `parseReceivedJson`'s bounds. */
+function readJson(body: string): unknown {
+  try {
+    return parseReceivedJson(body);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Return whether `value` is one of the strings in `known`. */
+function isOneOf(value: unknown, known: readonly string[]): boolean {
+  return typeof value === "string" && known.includes(value);
 }
 
 /** Return member `name` of `value` when `value` is a JSON object, else `undefined`. */
@@ -290,8 +346,8 @@ export interface ErrorFromResponseOptions {
  * Build the error for a non-2xx HTTP reply; `body` must already be stripped of
  * credentials. The kind comes from `kindForStatus`. `retryable` follows openai's
  * `_should_retry`: a finite retry-after over `MAX_RETRY_AFTER_SECONDS` refuses, then
- * `x-should-retry` decides, then a quota or refused error refuses, then 408, 409, 429 and 5xx
- * retry.
+ * `x-should-retry` decides, then a quota, context-length or refused error refuses, then 408, 409,
+ * 429 and 5xx retry.
  */
 export function errorFromResponse(
   status: number,
@@ -335,7 +391,7 @@ function isRetryable(status: number, kind: ErrorKind, headers: Headers, retryAft
   const shouldRetry = headers.get("x-should-retry");
   if (shouldRetry === "true") return true;
   if (shouldRetry === "false") return false;
-  if (kind === "quota" || kind === "refused") return false;
+  if (kind === "quota" || kind === "context_length" || kind === "refused") return false;
   return [408, 409, 429].includes(status) || status >= 500;
 }
 

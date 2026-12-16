@@ -312,10 +312,12 @@ test("modelFailureCode gives provider.auth for an auth failure first", () => {
     markModelFailure(error);
     expect(modelFailureCode(error)).toBe("provider.auth");
   }
-  // A content-policy refusal is not an auth failure, whatever its status.
-  const refused = new ProviderError("refused", "content policy", { status: 403 });
-  markModelFailure(refused);
-  expect(modelFailureCode(refused)).toBe("provider.refused");
+  // A content-policy refusal or a spent budget is not an auth failure, whatever its status.
+  for (const [kind, code] of [["refused", "provider.refused"], ["quota", "provider.quota"]] as const) {
+    const error = new ProviderError(kind, "no", { status: 403 });
+    markModelFailure(error);
+    expect(modelFailureCode(error)).toBe(code);
+  }
 });
 
 test("modelFailureCode is null for an unmarked error and a thrown primitive", () => {

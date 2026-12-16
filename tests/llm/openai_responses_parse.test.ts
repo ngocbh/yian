@@ -8,7 +8,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 
 import { BUILTIN, install } from "../../src/defaults.ts";
 import { encodeBody } from "../../src/llm/body.ts";
-import { type ErrorKind, ProviderError } from "../../src/llm/errors.ts";
+import { type ErrorKind, kindForStatus, ProviderError } from "../../src/llm/errors.ts";
 import {
   collect,
   type Event,
@@ -37,6 +37,7 @@ import {
 } from "../../src/llm/messages.ts";
 import { matchTerminal, OpenAIResponses, PROTOCOL } from "../../src/llm/protocols/openai_responses.ts";
 import type { JsonObject, JsonValue } from "../../src/typesys/json.ts";
+import { LIMIT_REACHED, OPENROUTER_DECLINED_REPLIES, TOO_LARGE } from "./request_errors.ts";
 
 afterEach(() => install(BUILTIN));
 
@@ -1373,6 +1374,33 @@ describe("stream failures", () => {
     // A string code wins over the type, even an unknown one.
     const unknown = await failure([{ type: "error", error: { ...error, code: "something_new" } }]);
     expect(unknown.kind).toBe("server");
+  });
+
+  test.each(SOURCES)("a rate limit for a request over the account's limit is context_length: %s", async (_, source) => {
+    const error = await failure([created(), source("rate_limit_exceeded", TOO_LARGE)]);
+    expect(error.kind).toBe("context_length");
+    expect(error.retryable).toBe(false);
+    expect(error.message).toBe(`openai stream failed (context_length): ${TOO_LARGE}`);
+    expect((await failure([source("rate_limit_exceeded", LIMIT_REACHED)])).kind).toBe("rate_limit");
+    expect((await failure([source("server_error", TOO_LARGE)])).kind).toBe("server");
+  });
+
+  test.each(OPENROUTER_DECLINED_REPLIES)("OpenRouter's error for %s is refused, as on the HTTP path", async (_, declined) => {
+    const message = (declined["error"] as JsonObject)["message"] as string;
+    for (const type of ["response.failed", "response.done"]) {
+      const error = await failure([created(), { type, response: declined }]);
+      expect(error.kind).toBe("refused");
+      expect(error.retryable).toBe(false);
+      expect(error.message).toBe(`openai stream failed (refused): ${message}`);
+    }
+    expect(kindForStatus(403, JSON.stringify(declined))).toBe("refused");
+  });
+
+  test("another error type beside the error leaves the kind to its code", async () => {
+    for (const error_type of ["authentication", "invalid_request", "Refusal", null, ["refusal"]]) {
+      const response = reply([], { status: "failed", error: { code: "invalid_prompt", message: "No." }, error_type });
+      expect((await failure([{ type: "response.failed", response }])).kind).toBe("bad_request");
+    }
   });
 
   test("a failed response without an error is a server error with no message", async () => {

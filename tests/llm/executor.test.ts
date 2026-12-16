@@ -26,6 +26,7 @@ import { OpenAIResponses } from "../../src/llm/protocols/openai_responses.ts";
 import { type Cassette, CassetteReplay, ScriptedModel } from "../../src/llm/testing.ts";
 import { Route } from "../../src/llm/route.ts";
 import type { JsonObject } from "../../src/typesys/json.ts";
+import { LIMIT_REACHED, TOO_LARGE } from "./request_errors.ts";
 
 function route(overrides: Partial<ConstructorParameters<typeof Route>[0]> = {}): Route {
   return new Route({
@@ -1170,6 +1171,14 @@ const STOPPED: Row[] = [
   ...rows("403", "permission", () => statusError(403)),
   ...rows("404", "not_found", () => statusError(404)),
   ...rows("402 quota", "quota", () => statusError(402)),
+  ...rows("429 for a request over the account's limit", "context_length", () => statusError(429, {}, TOO_LARGE)),
+  routed(
+    "a stream error for a request over the account's limit",
+    false,
+    "context_length",
+    { body: [`data: ${JSON.stringify({ error: { code: "rate_limit_exceeded", message: TOO_LARGE } })}\n\n`] },
+    new OpenAIChat({ model: "gpt-5.5", provider: "openai" }),
+  ),
   ...rows("429 insufficient_quota", "quota", () => statusError(429, {}, "insufficient_quota")),
   ...rows("x-should-retry: false on a 500", "server", () => statusError(500, { "x-should-retry": "false" })),
   ...rows("retry-after: 121", "rate_limit", () => statusError(429, { "retry-after": "121" })),
@@ -1238,6 +1247,24 @@ describe("callWithRetries retry table", () => {
     expect(error).toBeInstanceOf(ProviderError);
     expect(error).toMatchObject({ kind });
     expect(retries).toHaveLength(0);
+  });
+
+  test("a request over the account's limit is sent once; one over a limit that passes takes the whole budget", async () => {
+    const limited = (message: string): Reply => ({
+      status: 429,
+      body: [JSON.stringify({ error: { message, type: "tokens", param: null, code: "rate_limit_exceeded" } })],
+    });
+    for (const [message, kind, requests] of [
+      [TOO_LARGE, "context_length", 1],
+      [LIMIT_REACHED, "rate_limit", 4],
+    ] as const) {
+      const clock = virtualScheduler(0);
+      const { send, sent } = fake(...Array.from({ length: 4 }, () => limited(message)));
+      const model = new RouteModel({ route: route(), protocol: sse(), send, scheduler: clock });
+      const error = await rejection(callWithRetries(model, REQUEST, { budget: 3, scheduler: clock, random: () => 0 }));
+      expect(error).toMatchObject({ kind, status: 429, message: `openai returned HTTP 429 (${kind}): ${message}` });
+      expect(sent).toHaveLength(requests);
+    }
   });
 
   test("a defect thrown mid-stream propagates at once, with no retry", async () => {

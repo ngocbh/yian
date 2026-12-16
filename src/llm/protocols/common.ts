@@ -3,7 +3,14 @@
 import { YianTypeError } from "../../typesys/errors.ts";
 import { JSONDecodeError, type JsonValue } from "../../typesys/json.ts";
 import { encodeBody } from "../body.ts";
-import { type ErrorKind, kindForStatus, parseReceivedJson, ProviderError, receivedBound } from "../errors.ts";
+import {
+  type ErrorKind,
+  isOverLimit,
+  kindForStatus,
+  parseReceivedJson,
+  ProviderError,
+  receivedBound,
+} from "../errors.ts";
 import { MediaPart, type Message, MessageFormatError, type Part, ReasoningPart, Usage } from "../messages.ts";
 
 const BAD_REQUEST_CODES = [
@@ -23,7 +30,7 @@ const BAD_REQUEST_CODES = [
   "unsupported_image_media_type",
   "failed_to_download_image",
 ];
-/** OpenAI's in-stream error codes, for Responses and chat; any other code, or none, is a server error. */
+/** OpenAI's in-stream error codes, for Responses and chat, read by `namedCodeKind`. */
 export const OPENAI_STREAM_ERROR_KINDS: ReadonlyMap<string, ErrorKind> = new Map<string, ErrorKind>([
   ["rate_limit_exceeded", "rate_limit"],
   ["server_error", "server"],
@@ -94,6 +101,20 @@ export function httpCodeKind(code: JsonValue | undefined, body: JsonValue): Erro
   // A 1xx-3xx code would map to kinds that don't fit an error inside a 200 stream.
   if (typeof code !== "bigint" || code < 400n || code > 599n) return null;
   return kindForStatus(Number(code), encodeBody(body, "stream error"));
+}
+
+/**
+ * Return the kind for an in-stream error's `code`: its kind in `kinds`, or `server` when it has
+ * none there. A rate limit whose `message` says that the request itself is over the limit is
+ * `context_length`, as on the HTTP path.
+ */
+export function namedCodeKind(
+  kinds: ReadonlyMap<string, ErrorKind>,
+  code: JsonValue | undefined,
+  message: string,
+): ErrorKind {
+  const kind = (typeof code === "string" ? kinds.get(code) : undefined) ?? "server";
+  return kind === "rate_limit" && isOverLimit(message) ? "context_length" : kind;
 }
 
 /**

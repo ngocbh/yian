@@ -60,6 +60,7 @@ import { Type, TypeCheckError, ValueKind } from "../../src/typesys/values.ts";
 import { drive, engine, graph, NO_ENV, noGrowth, rejected, runWith, serving, textReply } from "../helpers/run_state_fixtures.ts";
 import { thrownClass } from "../helpers/own_errors.ts";
 import { YianRangeError } from "../../src/typesys/errors.ts";
+import { TOO_LARGE } from "../llm/request_errors.ts";
 
 test("ReplyInterrupted carries the partial reply and the usage so far", () => {
   const reply = new Message({ role: "assistant", parts: [new TextPart("partial")] });
@@ -566,7 +567,11 @@ describe("forward", () => {
     ["provider.quota", 429, "You exceeded your current quota (insufficient_quota)"],
     ["provider.unavailable", 503, "The server is temporarily unavailable"],
     ["provider.context_length", 400, "This model's maximum context length is 128000 tokens (context_length_exceeded)"],
+    ["provider.context_length", 429, TOO_LARGE],
     ["provider.refused", 400, '{"error": {"code": "content_filter", "message": "The response was filtered"}}'],
+    ["provider.refused", 403, '{"error": {"code": 403, "message": "No.", "metadata": {"error_type": "refusal"}}}'],
+    ["provider.quota", 403, '{"error": {"code": 403, "message": "Spent.", "metadata": {"limit_source": "openrouter_key_limit"}}}'],
+    ["provider.auth", 403, '{"error": {"code": 403, "message": "Forbidden."}}'],
   ])("%s through the node", async (code, status, message) => {
     const error = new ProviderError(kindForStatus(status, message), message, { status });
     const failure = failureOf(await evaluate(agent(), new ScriptedModel([error], NATIVE)));

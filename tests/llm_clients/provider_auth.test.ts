@@ -360,6 +360,9 @@ describe("isAuthFailure", () => {
     ["provider-error-bad-request", new ProviderError("bad_request", "invalid argument", { status: 400 }), false],
     // A content-filter 403 (OpenRouter's content-policy reply) is a refusal, not an auth failure.
     ["provider-error-refused-403", new ProviderError("refused", "flagged", { status: 403 }), false],
+    // A 403 for a spent budget (OpenRouter's) is a quota error.
+    ["provider-error-quota-403", new ProviderError("quota", "budget spent", { status: 403 }), false],
+    ["wrapped-quota-403", new Error("wrapped", { cause: new ProviderError("quota", "spent", { status: 403 }) }), false],
     ["provider-error-permission-403", new ProviderError("permission", "forbidden", { status: 403 }), true],
     ["not an object", "401", false],
     ["null", null, false],

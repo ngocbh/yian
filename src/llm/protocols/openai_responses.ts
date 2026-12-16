@@ -20,7 +20,7 @@ import { YianTypeError } from "../../typesys/errors.ts";
 import type { JsonObject, JsonValue } from "../../typesys/json.ts";
 import { encodeBody, mergeRequestBody, withAuthorWrapper } from "../body.ts";
 import { asksFullToolSchemas } from "../capabilities.ts";
-import { ProviderError } from "../errors.ts";
+import { isDeclinedReply, ProviderError } from "../errors.ts";
 import {
   type Event,
   Finish,
@@ -62,6 +62,7 @@ import {
 import {
   checkMedia,
   eventData,
+  namedCodeKind,
   notIntMessage,
   OPENAI_STREAM_ERROR_KINDS,
   tokenCount,
@@ -378,7 +379,7 @@ export class OpenAIResponses implements SseProtocol {
       } else if (type === "response.failed") {
         const response = data["response"];
         const error = isPlainObject(response) ? response["error"] : undefined;
-        throw this.#streamFailure(isPlainObject(error) ? error : {});
+        throw this.#streamFailure(isPlainObject(error) ? error : {}, response);
       }
     }
     const message = this.subscription
@@ -415,7 +416,7 @@ export class OpenAIResponses implements SseProtocol {
     } else if (status === "incomplete" && reason === "max_output_tokens" && type !== "response.completed") {
       finishReason = "length";
     } else if (status === "failed" && isPlainObject(response["error"])) {
-      throw this.#streamFailure(response["error"]);
+      throw this.#streamFailure(response["error"], response);
     } else {
       const prefix = this.subscription ? "OpenAI subscription response" : `${this.provider} response`;
       const shown = typeof reason === "string" && reason ? reason : "unknown";
@@ -438,14 +439,15 @@ export class OpenAIResponses implements SseProtocol {
 
   /**
    * Return the error for `response.failed`, a failed terminal reply or an `error` event; its
-   * kind from the error's code, else its type.
+   * kind from the error's code, else its type. A failed `response` that OpenRouter says was
+   * declined is `refused`.
    */
-  #streamFailure(error: JsonObject): ProviderError {
+  #streamFailure(error: JsonObject, response?: JsonValue): ProviderError {
     // An error without a string code may still name its kind in `type` (`invalid_request_error`).
     const code = typeof error["code"] === "string" ? error["code"] : error["type"];
-    const kind = (typeof code === "string" ? OPENAI_STREAM_ERROR_KINDS.get(code) : undefined) ?? "server";
     const rawMessage = error["message"];
     const message = typeof rawMessage === "string" && rawMessage ? rawMessage : "no message";
+    const kind = isDeclinedReply(response) ? "refused" : namedCodeKind(OPENAI_STREAM_ERROR_KINDS, code, message);
     const prefix = this.subscription ? "OpenAI subscription" : this.provider;
     return new ProviderError(kind, `${prefix} stream failed (${kind}): ${message}`);
   }

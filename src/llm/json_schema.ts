@@ -3,12 +3,12 @@
  * program wrote for a tool (`toolSchemaFault`).
  *
  * Each function reads a schema as `typeToSchema` emits it (or one written by hand) and returns
- * what a route sends: whether the schema has an open part or stays within Anthropic's grammar
- * limits, the forced tool LangChain builds from it, or the schema rewritten for what a provider
- * takes. `planStructured` reads the open part and the limits to pick a structured call's route,
- * and the Responses adapter reads the open part to send a tool whose `strict` is unset with
- * `strict: false`. None changes its input. Ints in a schema are `bigint`s and floats numbers, so
- * numbers are compared as JSON values, never across kinds.
+ * what a route sends: whether the schema has an open part, fits OpenAI's strict mode or stays within
+ * Anthropic's grammar limits, the forced tool LangChain builds from it, or the schema rewritten for
+ * what a provider takes. `planStructured` reads the open part and the limits to pick a structured
+ * call's route, and the Responses adapter sends a tool whose `strict` is unset with `strict: false`
+ * when its schema doesn't fit strict mode. None changes its input. Ints in a schema are `bigint`s and
+ * floats numbers, so numbers are compared as JSON values, never across kinds.
  * Some transforms are ported from the provider SDKs and langchain-core; each such function names
  * its source.
  */
@@ -25,23 +25,62 @@ import { copyJson, isPlainObject, put, ToolSpec } from "./messages.ts";
  *
  * These are the shapes `typeToSchema` emits for an `object`, a dict, `Any` or an elementless-list
  * output or tool argument; strict structured-output modes reject them, or close a dict to `{}`.
- * `planStructured` reads it to choose a non-strict route, and the Responses adapter to send a tool
- * whose `strict` is unset with `strict: false`. It reads the root and the subschemas under
- * `items`, the `properties` and `$defs` maps, and the `anyOf`, `oneOf` and `allOf` lists; other
- * keywords (`prefixItems`, `not`, `patternProperties`, `definitions`) are not inspected. So an
- * open schema written another way, such as `{type: "object"}` or a `{title}`-only subschema, reads
- * as closed.
+ * `planStructured` reads it to choose a non-strict route. Only the root and the subschemas under
+ * `items`, the `properties` and `$defs` maps, and the `anyOf`, `oneOf` and `allOf` lists are read;
+ * other keywords (`prefixItems`, `not`, `patternProperties`, `definitions`) are not. So an open schema
+ * written another way, such as `{type: "object"}` or a `{title}`-only subschema, reads as closed.
  *
  * @param schema The JSON schema; it is only read.
  * @returns `true` when it has an open part; `false` when it has none or is not an object.
  */
 export function hasOpenSchema(schema: JsonValue): boolean {
+  return someSchema(schema, isOpen);
+}
+
+/**
+ * Return whether OpenAI's strict mode can take a JSON schema and leave its meaning: it has no open
+ * part, and no object in it has a property that its `required` leaves out. Strict mode requires every
+ * property, so a model couldn't leave such a one out. A property that accepts null and defaults to it,
+ * as an optional field of a record does (`typeToSchema`), counts as required: null says the same. It
+ * reads the subschemas `hasOpenSchema` reads.
+ *
+ * The Responses API tries strict mode for a tool whose `strict` is unset, so the adapter sends any
+ * other tool with `strict: false`.
+ *
+ * @param schema The JSON schema; it is only read.
+ */
+export function fitsStrictMode(schema: JsonValue): boolean {
+  return !someSchema(schema, (node) => isOpen(node) || hasOptionalProperty(node));
+}
+
+/** Return whether `node` itself is open, as `hasOpenSchema` says. */
+function isOpen(node: JsonObject): boolean {
+  const extra = node["additionalProperties"];
+  return Object.keys(node).length === 0 || extra === true || isPlainObject(extra);
+}
+
+/** Return whether `node` has a property its `required` leaves out, other than one that defaults to null. */
+function hasOptionalProperty(node: JsonObject): boolean {
+  const { properties, required } = node;
+  if (!isPlainObject(properties)) return false;
+  const listed = new Set(Array.isArray(required) ? required : []);
+  return Object.keys(properties).some((name) => !listed.has(name) && !defaultsToNull(properties[name]!));
+}
+
+/** Return whether `schema` has null as its default and among its `anyOf`. */
+function defaultsToNull(schema: JsonValue): boolean {
+  if (!isPlainObject(schema) || schema["default"] !== null) return false;
+  const arms = schema["anyOf"];
+  return Array.isArray(arms) && arms.some((arm) => isPlainObject(arm) && arm["type"] === "null");
+}
+
+/** Return whether `test` holds for `schema` or a subschema `hasOpenSchema` reads. */
+function someSchema(schema: JsonValue, test: (node: JsonObject) => boolean): boolean {
   const stack: JsonValue[] = [schema];
   while (stack.length > 0) {
     const node = stack.pop()!;
     if (!isPlainObject(node)) continue;
-    const extra = node["additionalProperties"];
-    if (Object.keys(node).length === 0 || extra === true || isPlainObject(extra)) return true;
+    if (test(node)) return true;
     if (isPlainObject(node["items"])) stack.push(node["items"]);
     // Walk the maps by value, so an empty `properties: {}` is not itself open.
     for (const key of ["properties", "$defs"]) {

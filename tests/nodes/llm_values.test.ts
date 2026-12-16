@@ -755,7 +755,7 @@ describe("callTimeConfig", () => {
   });
 
   // Which layer gives the provider, and whether it writes it there, is known only once the values are.
-  const PROVIDER = "${pick.output.provider}";
+  const [CONNECTION, PROVIDER, MODEL] = ["${pick.output.connection}", "${pick.output.provider}", "${pick.output.model}"];
   const written = { provider: "openai", connection: "work", model: "gpt-x" };
   const picked = { provider: "openai", connection: "work", model: "gpt-x" };
   test.each<[string, "stops" | "fails", unknown, unknown, unknown, Record<string, unknown>?]>([
@@ -769,7 +769,13 @@ describe("callTimeConfig", () => {
     ["the flow's whole value", "stops", {}, new Binding("${pick.output}"), picked],
     ["the run's start, where both values are null", "stops", new ValueTemplate({ provider: PROVIDER }), {}, { provider: null }, written],
     ["the run's start, where the flow writes a null", "stops", new ValueTemplate({ provider: PROVIDER }), { provider: null }, { provider: null }, written],
-    ["a tagged literal", "fails", new ValueTemplate({ ...written, provider: typed("openai", STR), model: "${pick.output.model}" }), {}, picked],
+    ["a literal beside a value for the connection", "fails", new ValueTemplate({ ...written, connection: CONNECTION }), {}, picked],
+    ["a tagged literal beside one", "fails", new ValueTemplate({ ...written, provider: typed("openai", STR), connection: CONNECTION }), {}, picked],
+    ["a literal beside the connection", "stops", new ValueTemplate({ ...written, model: MODEL }), {}, picked],
+    ["a tagged literal beside it", "stops", new ValueTemplate({ ...written, provider: typed("openai", STR), model: MODEL }), {}, picked],
+    ["the flow's literal beside it", "stops", new ValueTemplate({ model: MODEL }), written, picked],
+    ["the agent's literal, over the run start's connection", "stops", new ValueTemplate({ provider: "openai", model: MODEL }), {}, picked, { connection: "work" }],
+    ["literals over a value for the connection, which they always override", "stops", new ValueTemplate({ ...written, model: MODEL }), new ValueTemplate({ connection: CONNECTION }), picked],
   ])("a connection of another provider than %s asks for %s the run", async (_, how, node, flow, pick, base = {}) => {
     await store().add("work", { provider: "anthropic", credentials: new ApiKeyCredentials("sk-work-secret"), model: "claude-x" });
     const message = "node 'chat' llm_config.connection: connection 'work' is a connection of provider anthropic, not openai";

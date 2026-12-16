@@ -1,0 +1,20 @@
+# A connection and a provider that no value can change are checked against each other at run start, as a static
+# agent's are, though a value gives the agent's model: nothing is logged.
+kind: run
+flow: |
+  id: picked
+  name: picked
+  nodes:
+    pick: {kind: code, output: !str , code: "return 'gpt-5.5'"}
+    chat: {kind: agent, prompt: hi, llm_config: {connection: work, provider: openai, model: !str '${pick.output}'}}
+  output: ${chat.output}
+run: {run_id: r1, num_workers: 0}
+host:
+  connections:
+    work: {id: 1, provider: anthropic, model: claude-opus-4-8, key: <key:1>}
+expect:
+  raises:
+    class: RangeError
+    message: "Agent 'chat': connection 'work' is a connection of provider anthropic, not openai"
+  trace: []
+  events: []

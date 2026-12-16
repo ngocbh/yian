@@ -192,6 +192,16 @@ test("the key check covers the connection a call time agent names", async () => 
   expect(calls).toHaveLength(1);
 });
 
+test("a call time agent's connection of another provider than the flow writes fails before the log exists", async () => {
+  await new ConnectionStore(null, { env }).add("work", { provider: "vllm", credentials: null, model: "served-model" });
+  const { flow, log } = flowFile(callTimeFlow("{connection: work, provider: openai, model: '${pick.output}'}"));
+  const result = await invoke([flow, "--log", log]);
+  expect(result.code, result.output).toBe(1);
+  expect(compact(result.output)).toContain(compact("Agent 'chat': connection 'work' is a connection of provider vllm, not openai"));
+  expect(existsSync(log)).toBe(false);
+  expect(calls).toEqual([]);
+});
+
 describe("a provider a value may still set is not checked up front", () => {
   const cases: [string, string][] = [
     [

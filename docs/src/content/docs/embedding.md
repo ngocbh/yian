@@ -379,10 +379,10 @@ await advance({ log, env, connections, rebind: { work: "work-2" } });
 - An entry that changes nothing writes nothing, and a finished run gives its result as without `rebind`, so
   after a crash you can make the same call again.
 - yian doesn't check that the new connection serves the agents' models. Check that yourself: a model it lacks
-  fails the next call. Nor can it check an agent that starts later and takes its connection from a value, such
-  as a node's output. The run stops if a value gives that agent another provider. It fails if the flow writes
-  another one, if the agent sets no model and the new connection has none, as an `env:` one, or if it sets a
-  provider option the new connection's API refuses.
+  fails the next call. Nor does it check an agent that starts later and whose `llm_config` takes a value, such
+  as a node's output. The run stops if that agent asks for another provider. It fails if the flow writes that
+  provider beside a connection from a value, if the agent sets no model and the new connection has none, as an
+  `env:` one, or if it sets a provider option the new connection's API refuses.
 
 A rebind that can't be done throws a `RebindRefused`, a `RangeError` with a `code`, and leaves the log as it
 was. Its `connection` is the name whose entry was refused, or `null` for `rebind.name` and `rebind.models`:
@@ -425,8 +425,8 @@ output: ${reply.output}
 If the name is another provider's by the time the agent starts, the run stops with a `ConnectionFault`
 (`provider.connection_changed`), and nothing is sent. [Rebind the name](#rebind-a-connection) to a login of the
 picked provider, or [interrupt](#interrupt-and-cancel) an agent that has a `steer_inbox:` and send a new pick.
-Without a `provider`, the agent goes to whatever provider the name has. One written out in the flow fails the
-run instead.
+Without a `provider`, the agent goes to whatever provider the name has. One written out in the flow, beside a
+picked connection, fails the run instead.
 
 ### Check inputs before a run
 

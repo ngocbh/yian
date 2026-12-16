@@ -20,7 +20,7 @@ import { compareCodeUnits, type OriginRef, reprText } from "../diagnostics.ts";
 import { declaredAt, type DeclaredTypes } from "../expr/index.ts";
 import { Verbatim } from "../expr/template.ts";
 import { mergeLlmConfig } from "../llm_clients/config.ts";
-import type { ConnectionView } from "../llm_clients/connection.ts";
+import { type ConnectionView, otherProvider } from "../llm_clients/connection.ts";
 import { checkRequestedName } from "../llm_clients/connection_settings.ts";
 import { requireConcreteSelection, resolveAgentConfig, validateLayer } from "../llm_clients/layers.ts";
 import {
@@ -32,6 +32,7 @@ import {
   type FieldWhere,
   fieldWhere,
   keepValues,
+  knownRequest,
   LLM_CONFIG_KEY,
   layerRefs,
   type Nullable,
@@ -500,7 +501,9 @@ function resolveFlow(
       if (carried !== null && (path.length > 0 || !readsOnlyInputs(carried))) {
         // Its own layers resolve when it runs; only the layers below them are known now, and recorded.
         const base = node.llmInherit ? copied(parentConfig) : {};
-        checkName(base["connection"], view, label ?? `Agent ${reprText(key)}`);
+        const agent = label ?? `Agent ${reprText(key)}`;
+        checkName(base["connection"], view, agent);
+        checkKnownRequest(carried, base, view, agent);
         setField(scope.callTime as ValueRecord, key, base as Value);
         node.llmConfig = null;
       } else {
@@ -560,6 +563,25 @@ function checkName(name: unknown, view: ConnectionView | null, subject: string):
 }
 
 /**
+ * Throw `RangeError`, its message starting with `subject`, when the connection a call-time agent asks for is
+ * another provider's than the one it asks for, and no value can change either (`knownRequest`). So where its start
+ * finds the two apart, the name has moved since. A name that gives no connection now is left to the agent's start,
+ * which stops for it.
+ */
+function checkKnownRequest(carried: Binding, base: Readonly<Config>, view: ConnectionView | null, subject: string): void {
+  const { connection = null, provider = null } = knownRequest(carried, base) ?? {};
+  if (view === null || connection === null || provider === null) return;
+  let reached: string | undefined;
+  try {
+    reached = view.byName(connection)?.provider;
+  } catch (error) {
+    // An environment connection whose variables are refused.
+    if (!(error instanceof RangeError)) throw error;
+  }
+  if (reached !== undefined && reached !== provider) throw new YianRangeError(`${subject}: ${otherProvider(connection, reached, provider)}`);
+}
+
+/**
  * Return a flow's layer as its agents inherit it at run start.
  *
  * The run's flow keeps its values that read only its inputs, resolved; every other value is
@@ -615,7 +637,7 @@ function resolveCarried(
 
 /**
  * Return the `connection` and `provider` each call-time agent requests its connection by, keyed by static agent
- * path, where run start knows them: no value in the agent's layers can set either.
+ * path, where run start knows them (`knownRequest`).
  *
  * @param flow The run's flow; its static call tree is walked, unchanged.
  * @param callTime Each call-time agent's base, keyed by static agent path (`RunLLM.callTime`).
@@ -625,19 +647,10 @@ export function knownCallTimeRequests(
   callTime: Readonly<Record<string, Readonly<Config>>>,
 ): Record<string, Config> {
   const known: Record<string, Config> = {};
-  const selects = (field: ValuePath) => field.length === 0 || field[0] === "connection" || field[0] === "provider";
-  // What a layer's literals set, every value in it dropped.
-  const literal = (layer: unknown) =>
-    isRecord(layer) ? layer : resolveLayer(keepValues(layer, () => false), new VariablePool(flow.startId));
   for (const [path, node, owner] of staticAgents(flow)) {
     if (!Object.hasOwn(callTime, path)) continue;
-    const own = node.llmInherit ? [owner.flowLlmConfig ?? {}, node.ownLlmConfig] : [node.ownLlmConfig];
-    if (own.some((layer) => valueLeaves(layer).some(([field]) => selects(field)))) continue;
-    const merged = own.reduce<Readonly<Config>>((base, layer) => mergeLlmConfig(literal(layer), base), callTime[path]!);
-    setField(known as ValueRecord, path, {
-      connection: (merged["connection"] ?? null) as Value,
-      provider: (merged["provider"] ?? null) as Value,
-    });
+    const request = knownRequest(owner.wiring.get(node.id)!.get(LLM_CONFIG_KEY)!, callTime[path]!);
+    if (request !== null) setField(known as ValueRecord, path, { ...request });
   }
   return known;
 }

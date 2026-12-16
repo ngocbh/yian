@@ -855,11 +855,12 @@ describe("a chat whose connection is another by its next turn", () => {
     expect(sentTo(models).at(-1)).toEqual(["api.anthropic.com", "sk-c"]);
   });
 
-  test("stops at a turn that asks for the old provider after all, until a rebind gives it one", async () => {
-    // The run's start asks for the provider, and only the model takes a value, so the rebind can't tell.
-    const { rig, models, options, say } = await chatting(`{model: !str "\${'gpt-' + turn.output.text}"}`, answers("from the key"), {
-      llmConfig: { connection: "office", provider: "openai" },
-    });
+  // Only the model takes a value, and a rebind doesn't look at such an agent before it is about to start.
+  test.each([
+    ["the run's start", "", { connection: "office", provider: "openai" }],
+    ["its flow, which names no connection", "provider: openai, ", undefined],
+  ])("stops at a turn that asks for the old provider after all, until a rebind gives it one: as %s says", async (_, provider, llmConfig) => {
+    const { rig, models, options, say } = await chatting(`{${provider}model: !str "\${'gpt-' + turn.output.text}"}`, answers("from the key"), { llmConfig });
     await say("one");
     await rig.save("claude", "sk-c", { provider: "anthropic", model: "claude-test" });
     expect((await advance({ ...options, rebind: { office: "claude" } })).status).toBe("waiting");
@@ -879,7 +880,7 @@ describe("a chat whose connection is another by its next turn", () => {
   });
 });
 
-describe("an agent whose provider comes from a value", () => {
+describe("an agent whose provider a value gives, or its flow writes beside the connection", () => {
   /** What a person picked: `office`, while it was an OpenAI key. */
   const OPENAI = { connection: "office", provider: "openai", model: "gpt-x" };
   const CLAUDE = { connection: "office", provider: "anthropic", model: "claude-test" };
@@ -927,9 +928,13 @@ describe("an agent whose provider comes from a value", () => {
       return chat;
     },
   };
-  const cases = Object.keys(stopped).flatMap((name) => [[name, "each field", PICK_FIELDS], [name, "the whole config", PICK]] as const);
+  /** One that takes only its model from the pick. */
+  const WRITTEN = '{connection: office, provider: openai, model: "${turn.output.pick?.model}"}';
+  const names = Object.keys(stopped);
+  const cases = names.flatMap((name) => [[name, "each field", PICK_FIELDS], [name, "the whole config", PICK]] as const);
+  const written = names.map((name) => [name, "only the model", WRITTEN] as const);
 
-  test.each(cases)("stops the run on a name %s that is another provider's now, and goes on rebound to one of its own: %s", async (name, _, config) => {
+  test.each([...cases, ...written])("stops the run on a name %s that is another provider's now, and goes on rebound to one of its own: %s", async (name, _, config) => {
     const chat = await stopped[name]!(config);
     const { rig, models, options, flow } = chat;
     // The name stands for that connection already once the run rebound it.
@@ -957,14 +962,28 @@ describe("an agent whose provider comes from a value", () => {
     expect(sentTo(models).at(-1)).toEqual(["api.anthropic.com", "sk-c"]);
   });
 
-  test("goes on once the name is back with the provider, and can be cancelled", async () => {
-    const chat = await stopped["the run never bound"]!(PICK);
+  test.each(names)("ends on an interrupt of that stop, and the next turn stops too, until a rebind: the flow writes both, on a name %s", async (name) => {
+    const chat = await stopped[name]!(WRITTEN);
+    const { rig, models, options, say } = chat;
+    const before = [models.requests.length, rig.bound().length];
+    await interrupt(rig.log, "notes", { env: rig.env });
+    expect((await advance(options)).status).toBe("waiting");
+    expect([models.requests.length, rig.bound().length]).toEqual(before);
+    await stops(chat, () => say("again", null, OPENAI), "openai");
+    await rig.save("spare", "sk-d");
+    const result = await advance({ ...options, rebind: { office: "spare" } });
+    expect(["waiting", "succeeded"]).toContain(result.status);
+    expect(sentTo(models).at(-1)).toEqual(["api.openai.com", "sk-d"]);
+  });
+
+  test.each([["the pick gives it", PICK], ["the flow writes it", WRITTEN]])("goes on once the name is back with the provider, and can be cancelled: %s", async (_, config) => {
+    const chat = await stopped["the run never bound"]!(config);
     const { rig, models, options } = chat;
     await rig.store.remove("office");
     await rig.save("office", "sk-e");
     expect((await advance(options)).status).toBe("waiting");
     expect(sentTo(models)).toEqual([["api.openai.com", "sk-e"]]);
-    const other = await stopped["the run never bound"]!(PICK);
+    const other = await stopped["the run never bound"]!(config);
     await cancel(other.rig.log, { env: other.rig.env });
     expect((await advance(other.options)).status).toBe("cancelled");
     expect(other.models.requests).toEqual([]);
@@ -1003,7 +1022,30 @@ describe("an agent whose provider comes from a value", () => {
     expect(sentTo(models)).toEqual([["api.anthropic.com", "sk-c"]]);
   });
 
-  test("fails at the field when the flow writes the provider, whatever else comes from the pick", async () => {
+  test("stops there again after a crash at any record of it, and goes on rebound", async () => {
+    const chat = await chatting(WRITTEN, orClaude(answers("from the key")));
+    const { rig, models, options, flow } = chat;
+    await replaced["another provider's key"](rig);
+    await rig.save("spare", "sk-d");
+    const before = rig.records().length;
+    await stops(chat, () => chat.say("one", null, OPENAI), "openai");
+    const lines = rig.text().trimEnd().split("\n");
+    expect(rig.records().slice(-2).map(({ kind }) => kind)).toEqual(["node_started", "run_stopped"]);
+    // From the one that holds the message.
+    for (let k = before + 1; k <= lines.length; k++) {
+      writeFileSync(rig.log, `${lines.slice(0, k).join("\n")}\n`);
+      const fault = { code: "provider.connection_changed", connection: "office", provider: "openai", message: now("anthropic", "openai") };
+      expect([k, await rejected(advance(options))]).toMatchObject([k, fault]);
+      expect([k, models.requests.length]).toEqual([k, k - before - 1]);
+      const result = await advance({ ...options, rebind: { office: "spare" } });
+      expect([k, result.status, result.failure?.message]).toEqual([k, "waiting", undefined]);
+      expect(sentTo(models).at(-1)).toEqual(["api.openai.com", "sk-d"]);
+      const replayed = replayRunLog(flow, MemoryRunLog.fromRecords(readRunLog(rig.log)));
+      expect([...replayed.connections]).toMatchObject([["office", { name: "spare", provider: "openai" }]]);
+    }
+  });
+
+  test("fails at the field when the flow writes the provider, and the connection comes from the pick", async () => {
     const config = PICK_FIELDS.replace(/provider: "[^"]*"/, "provider: openai");
     const { rig, models, say } = await chatting(config, orClaude(answers("from the key")));
     await replaced["another provider's key"](rig);

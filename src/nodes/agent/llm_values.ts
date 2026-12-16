@@ -43,7 +43,7 @@ import {
   type Value,
   ValueKind,
   type ValueRecord,
-  type VariablePool,
+  VariablePool,
 } from "../../typesys/index.ts";
 import { setField } from "../../typesys/values.ts";
 import { BindingError, resolveSource } from "../binding.ts";
@@ -276,6 +276,33 @@ export function splitLayers(
     for (const [path, origin] of partOrigins) origins.push([[part, ...path], origin]);
   }
   return new Binding(new ValueTemplate(tree, origins));
+}
+
+/**
+ * Return the `connection` and `provider` a call-time agent asks for, each `null` when no layer sets it, or `null`
+ * when a value of its layers can set either. Run start knows the two just when this does, so it checks them against
+ * each other there; a resume finds the same from the flow and the recorded `base`.
+ *
+ * @param template The binding `splitLayers` built for the agent.
+ * @param base The layers below its own and its flow's (`CallTimeLLM.base`).
+ */
+export function knownRequest(
+  template: Binding,
+  base: Readonly<Record<string, unknown>>,
+): { readonly connection: string | null; readonly provider: string | null } | null {
+  const source = template.source as ValueTemplate;
+  if (valueLeaves(source).some(([path]) => path.length < 2 || path[1] === "connection" || path[1] === "provider")) return null;
+  const tree = source.value as Record<string, unknown>;
+  const pool = new VariablePool();
+  const layers = ["flow", "node"].flatMap((part) => {
+    const layer = tree[part];
+    return layer === undefined ? [] : [isRecord(layer) ? new ValueTemplate(layer as ValueTemplate["value"]) : layer];
+  });
+  const { connection = null, provider = null } = layers.reduce<Readonly<Record<string, unknown>>>(
+    (below, layer) => mergeLlmConfig(resolveLayer(keepValues(layer, () => false), pool), below),
+    base,
+  ) as Partial<Record<string, string | null>>;
+  return { connection, provider };
 }
 
 /**
@@ -593,14 +620,13 @@ export function callTimeConfig(
  * @param agent.literalProvider Whether a call-time agent's provider is one its own or its flow's `llm_config:`
  *   writes as a literal (`callTimeConfig`).
  * @param agent.restarts Whether an earlier start of the agent recorded its config, which this one asks for again.
- * @throws {ConnectionFault} The connection is gone or changed; or the name reaches another provider than a
- *   static agent's config asks for, which run start checked against it, or than a call-time agent's value or run
- *   start or an earlier start of it asks for, as after the name was saved again, or another agent or a rebind
- *   bound it so: a rebind can put each right. Or a static agent's reaches an API that refuses its provider
- *   block, though run start took it.
+ * @throws {ConnectionFault} The connection is gone or changed; or the name reaches another provider than the
+ *   config asks for, which run start checked against it (`knownRequest`, for a call-time agent), or a value or an
+ *   earlier start gave, as after the name was saved again, or another agent or a rebind bound it so: a rebind can
+ *   put each right. Or a static agent's reaches an API that refuses its provider block, though run start took it.
  * @throws {BindingError} A call-time agent's config gives no provider or model, or its connection refuses
- *   its provider block; or, on its first start, the connection is another provider's than the one that its own
- *   or its flow's layer writes (`contract.input`, with the field's authored site when known).
+ *   its provider block; or, on its first start, the connection a value chose is another provider's than the one
+ *   that its own or its flow's layer writes (`contract.input`, with the field's authored site when known).
  *   One that wraps a `RangeError` keeps it as its `cause`.
  */
 export function bindStart(
@@ -646,10 +672,14 @@ export function bindStart(
   if (connection !== null && connection.provider !== bound["provider"]) {
     const why = otherProvider(bound["connection"] as string, connection.provider, bound["provider"] as string);
     const text = `${fieldWhere(site, ["connection"])}${callsite}: ${why}`;
-    // A provider the flow itself writes is the flow's mistake, or its inputs', unless the agent was on it before.
-    // Any other was right when run start checked it or a value gave it, and the name has moved since.
-    if (callTime === null || !agent.literalProvider || agent.restarts) throw changed(connection, text);
-    throw refused(text, originOf("connection"));
+    // Beside a connection from a value, a provider the flow writes may be the flow's mistake, or its inputs', unless
+    // the agent was on it before. Any other is a value's, or fitted when run start checked the two, and the name has
+    // moved since. A run that an earlier yian started may have the flow's mistake here, as its log can't say that
+    // nothing was checked; a rebind, an interrupt or a cancel ends its stop.
+    if (callTime !== null && agent.literalProvider && !agent.restarts && knownRequest(callTime.template, callTime.base) === null) {
+      throw refused(text, originOf("connection"));
+    }
+    throw changed(connection, text);
   }
   if (bound["model"] === null) {
     const error = new YianRangeError(missingModelMessage(path, bound["provider"], { label }));

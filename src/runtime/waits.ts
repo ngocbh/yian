@@ -963,6 +963,24 @@ export function unreadEvents(w: WaitsState): ReadonlyMap<string, readonly number
 }
 
 /**
+ * Return, by inbox and in seq order, the send seqs an ended run leaves for a host that replaces it:
+ * the unread ones (`unreadEvents`, which keeps an inline take's until its node succeeds), and those
+ * assigned to a take whose node hasn't succeeded, woken or not. An inbox with none is left out.
+ */
+export function unreadAtEnd(w: WaitsState): ReadonlyMap<string, readonly number[]> {
+  const left = new Map([...unreadEvents(w)].map(([name, seqs]) => [name, [...seqs]]));
+  // A settled node's calls are forgotten, so each one here is of a node that hasn't succeeded.
+  for (const { assigned, assignedInboxes } of w.calls.values()) {
+    for (const [index, seq] of assigned.entries()) {
+      const name = assignedInboxes[index]!;
+      left.set(name, [...(left.get(name) ?? []), seq]);
+    }
+  }
+  for (const seqs of left.values()) seqs.sort((a, b) => a - b);
+  return left;
+}
+
+/**
  * Return `inbox`'s unread send seqs that no pending take commit holds, one a resume dropped
  * included: those a new take may read.
  */

@@ -34,6 +34,7 @@ import {
   dueTimeouts,
   isWakeable,
   nodeCalls,
+  unreadAtEnd,
   unreadEvents,
   wakeableNodes,
   wakeAt,
@@ -129,6 +130,29 @@ test("an inline take holds its events until its success removes them from unread
   expect(unreadEvents(w).get("msgs")).toEqual([3]);
   expect(availableUnread(w, "msgs")).toEqual([3]);
   expect(w._pendingTakes.size).toBe(0);
+});
+
+test("unreadAtEnd lists the unread sends and those of each take whose node hasn't succeeded, in seq order", () => {
+  // seq 2: s, which a's inline commit (4) holds; 5: b waits; 6: t to b; 7: u unread; 8: b wakes, and commits (9).
+  const records = [
+    ...START,
+    send("msgs", "s"),
+    new NodeStartedRecord("a"),
+    takeCommit("a", [2]),
+    takeWait("b", "one"),
+    send("msgs", "t"),
+    send("msgs", "u"),
+    new NodeWokenRecord("b"),
+    takeCommit("b", [6]),
+  ];
+  for (const end of [new RunCancelledRecord(), new NodeFailedRecord(failure("c"))]) {
+    for (const kept of [8, 9, 10]) expect([kept, unreadAtEnd(fold(...records.slice(0, kept), end))]).toEqual([kept, new Map([["msgs", [2, 6, 7]]])]);
+    expect(unreadAtEnd(fold(...records, new NodeSucceededRecord("b", 9), end))).toEqual(new Map([["msgs", [2, 7]]]));
+  }
+  // It changes nothing: the unread list stays as it was.
+  const w = fold(...records);
+  unreadAtEnd(w);
+  expect(unreadEvents(w)).toEqual(new Map([["msgs", [2, 7]]]));
 });
 
 test("a steer step removes its from from unread", () => {

@@ -2183,6 +2183,24 @@ test("an ended run's owed notes are those of its held calls, a closed inbox's to
   }
 });
 
+test("a run ended before its take woke lists each background note once: unread when it was sent, else owed", async () => {
+  // Sent to the waiting take; sent there after a hold; and still held as the run ends.
+  for (const [held, released] of [[false, false], [true, true], [true, false]] as const) {
+    const { log, env, drive, build, H } = await movedCallWithNotes();
+    const hold = held ? await holdNotes(log) : null;
+    build.finish("done");
+    await until(() => settled(log, H));
+    if (released) await hold!.release();
+    const sent = inspectRun(log).unread.map(({ seq }) => seq);
+    const said = await send(log, "m", userText("and you?"), { env });
+    await cancel(log, { env });
+    const { unread } = await advance(drive);
+    expect([held, released, sent.length, unread]).toEqual([held, released, held && !released ? 0 : 1, new Map([["m", [...sent, said]]])]);
+    expect(owedNotes(log, { ended: true }).map(({ handle }) => handle)).toEqual(sent.length === 0 ? [H] : []);
+    if (!released) await hold?.release();
+  }
+});
+
 test("a call that moves after its host detached the run, while a segment of it runs here, is detached at once", async () => {
   const build = slowTool({ wait: 1 });
   const log = freshLog();

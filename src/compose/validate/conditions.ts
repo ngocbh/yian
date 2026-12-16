@@ -99,10 +99,12 @@ function evaluations(
     const refType: RefType = (path) => outputContractType(referenceContract(path, producers, inputs));
     return [evaluation(poolDeclaredTypes(flow), refType, poolRootLength)];
   }
+  /** Whether `name` is the node's own output: in an assert only, so a LOOP may carry a field `output`. */
+  const isResult = (name: string) => kind === "assert" && name === "output";
   /** Types a reference by the contract of its local. */
   const local = (contractOf: (name: string) => OutputContract | null): RefType => (path) => {
     const [name, ...fields] = path.split(".") as [string, ...string[]];
-    const contract = name === "output" ? node.outputContract : contractOf(name);
+    const contract = isResult(name) ? node.outputContract : contractOf(name);
     return contract && contractType(projectOutputContract(contract, fields));
   };
   const declared = localDeclared(localTypes(flow, node));
@@ -111,7 +113,7 @@ function evaluations(
   if (node instanceof LoopNode) {
     const carried = (name: string) => node.outputContract && projectOutputContract(node.outputContract, [name]);
     const carriedTypes = localDeclared(node.carriedTypes());
-    const turn = evaluation((names) => (names[0] === "output" ? declared : carriedTypes)(names), local(carried));
+    const turn = evaluation((names) => (isResult(names[0]!) ? declared : carriedTypes)(names), local(carried));
     // An `until:` never tests the seeds.
     if (kind === "predicate" && node.predicateKind === "until") return [turn];
     // A null seed has the type of the value to come.

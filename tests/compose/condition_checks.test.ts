@@ -283,6 +283,58 @@ output: \${lp.output}
   });
 });
 
+describe("a loop's field named `output` is a field in its `while:` and `until:`", () => {
+  /** A loop over a field `output` of `type`, and `n` unless `alone`: each turn makes it `next`, while `holds`. */
+  const flow = (key: string, [type, seed, next, holds]: readonly string[], alone = true) => {
+    const also = (text: string) => (alone ? "" : text);
+    return `id: p
+name: p
+nodes:
+  lp:
+    kind: loop
+    ${key}: ${JSON.stringify((key === "while" ? "" : "not ") + `(${holds}${also(" and n < 9")})`)}
+    max: 5
+    input: {output: !${type} ${seed}${also(", n: !int 0")}}
+    nodes:
+      p:
+        kind: code
+        input: {v: "\${input.output}"${also(', n: "${input.n}"')}}
+        output: {output: !${type}${also(", n: !int")}}
+        code: "return {output: ${next}${also(", n: inputs.n + 1")}}"
+    output: \${p.output}
+output: \${lp.output}
+`;
+  };
+  const fields = [
+    ["str", "a", "inputs.v + 'a'", "len(output) < 3"],
+    ["list(int)", "[1]", "[...inputs.v, 1]", "len(output) < 3 and output[0] == 1"],
+    ["dict(str;int)", "{a: 1}", "({a: inputs.v.a + 1})", "output['a'] < 3 and len(output) == 1"],
+    ["Optional(str)", "null", "(inputs.v ?? '') + 'a'", "output == null or len(output) < 3"],
+  ] as const;
+  const ends = ["aaa", [1n, 1n, 1n], { a: 3n }, "aaa"];
+  const turns = [2n, 2n, 2n, 3n];
+
+  for (const key of ["while", "until"]) {
+    test.each(fields.map((field, i) => [field[0], field[3], field, ends[i], turns[i]] as const))(
+      `\`${key}:\` on a %s: %s`,
+      async (_type, _holds, field, end, n) => {
+        for (const alone of [true, false]) {
+          const result = await runFlow(await loadFlow(flow(key, field, alone)), {}, { env });
+          expect(result.failure).toBeNull();
+          expect(result.output).toEqual(alone ? { output: end } : { output: end, n });
+        }
+      },
+    );
+
+    test.each([
+      [["int", "1", "inputs.v + 1", "len(output) < 3"], "len() takes str or list, got int"],
+      [["list(int)", "[1]", "inputs.v", "output['a'] == 1"], "an index takes int, got Literal(a)"],
+    ] as const)(`a mistake on it is a load error in \`${key}:\`: %j`, async (field, problem) => {
+      expect((await loadError(flow(key, field))).message).toBe(`loop node 'lp' ${key}: ${problem}`);
+    });
+  }
+});
+
 describe("a value the routing narrows", () => {
   /** A flow that runs node `c` (flow-style YAML) when `isinstance(input.<name>, <type>)`. */
   const routed = (name: string, type: string, c: string) => `${HEAD}nodes:

@@ -3,7 +3,7 @@
  * arguments and its scope, the run grows the flow's scope under the agent and answers the call
  * from its END, cut to `YIAN_MAX_FLOW_RESULT_CHARS`; hosts never see the call, but its live
  * events name it and its scope as its records do. On the Responses API, a flow tool whose inputs
- * take any keys goes with `strict: false`.
+ * take any keys, or that has an input the model may leave out, goes with `strict: false`.
  */
 
 import { afterAll, expect, test } from "bun:test";
@@ -24,9 +24,10 @@ import {
   ToolCallFinished,
 } from "../../src/events.ts";
 import { NoAuth } from "../../src/llm/auth.ts";
+import { encodeBody } from "../../src/llm/body.ts";
 import { Finish, TextDelta } from "../../src/llm/events.ts";
 import { RouteModel } from "../../src/llm/executor.ts";
-import { ToolResultPart } from "../../src/llm/messages.ts";
+import { ToolResultPart, type ToolSpec } from "../../src/llm/messages.ts";
 import { AnthropicMessages } from "../../src/llm/protocols/anthropic_messages.ts";
 import { OpenAIChat } from "../../src/llm/protocols/openai_chat.ts";
 import { OpenAIResponses } from "../../src/llm/protocols/openai_responses.ts";
@@ -45,7 +46,7 @@ import {
 import { DeliveryRefused } from "../../src/runtime/state.ts";
 import { pending } from "../../src/tools/context.ts";
 import { tool } from "../../src/tools/function_tools.ts";
-import type { JsonObject } from "../../src/typesys/json.ts";
+import type { JsonObject, JsonValue } from "../../src/typesys/json.ts";
 import { ACTED, APPROVED, ASKED, AUTHORED, FORGERIES, nested, PASSED, turnsOf, USER_MESSAGES } from "../helpers/forged_messages.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import {
@@ -248,6 +249,61 @@ nodes:
 output: \${helper.output}
 `;
 
+/**
+ * A flow whose agent grants `cut`, with a defaulted input, `note`, with an `Optional` one, `file`, whose
+ * record has an `Optional` field, which null leaves out as well, and `pick`, whose inputs are all
+ * required: a scalar, a union and a list.
+ */
+const OPTIONAL_INPUTS_FLOW = `
+id: cutting
+name: cutting
+llm_config: {provider: openai, model: gpt-5.5}
+typedefs:
+  Ticket: {title: str, level: Optional(int)}
+  Buy: {kind: 'Literal(buy)', amount: int}
+  Sell: {kind: 'Literal(sell)', reason: str}
+  Trade: 'Union(Buy, Sell)'
+defs:
+  cut:
+    description: Cut a text.
+    input:
+      text: !str
+      words: !int(1..100) 20
+    nodes:
+      done: !str cut
+    output: \${done.output}
+  note:
+    description: Note a text.
+    input:
+      text: !str
+      tag: !Optional(str)
+    nodes:
+      done: !str noted
+    output: \${done.output}
+  file:
+    description: File a ticket.
+    input:
+      ticket: !Ticket
+    nodes:
+      done: !str filed
+    output: \${done.output}
+  pick:
+    description: Pick a trade.
+    input:
+      at_most: !int(1..100)
+      trade: !Trade
+      tags: !list(str)
+    nodes:
+      done: !str picked
+    output: \${done.output}
+nodes:
+  helper:
+    kind: agent
+    prompt: go
+    tools: [cut, note, file, pick]
+output: \${helper.output}
+`;
+
 /** The parameters of `sort`, whose input is a closed record. */
 const SORT_PARAMETERS = {
   $defs: {
@@ -282,13 +338,13 @@ const FLOW_TOOL_ROUTES: [string, () => FlowToolProtocol, string, Reply][] = [
   ["Anthropic", () => new AnthropicMessages({ model: "claude-x", provider: "anthropic" }), "messages", anthropicText("done")],
 ];
 
-/** Run `OPEN_INPUTS_FLOW` on a route over a stub transport, to a log; return the tools its one request sent, and the log. */
-async function sentFlowTools(protocol: FlowToolProtocol, path: string, reply: Reply) {
+/** Run the flow `text` on a route over a stub transport, to a log; return the tools its one request sent, and the log. */
+async function sentFlowTools(protocol: FlowToolProtocol, path: string, reply: Reply, text = OPEN_INPUTS_FLOW) {
   const { requests, send } = recorder(reply);
   const route = new Route({ provider: protocol.provider, baseUrl: "https://api.example", path, auth: new NoAuth() });
   const model = new RouteModel({ route, protocol, send });
   const log = freshLog();
-  const result = await runFlow(await loadFlow(OPEN_INPUTS_FLOW), {}, { log, models: serving(model), env: hostEnv(dir) });
+  const result = await runFlow(await loadFlow(text), {}, { log, models: serving(model), env: hostEnv(dir) });
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(requests).toHaveLength(1);
   return { tools: requests[0]!.body["tools"] as Record<string, unknown>[], log };
@@ -308,6 +364,30 @@ for (const [name, protocol, path, reply] of FLOW_TOOL_ROUTES) {
     if (responses) {
       expect(tools[2]).toEqual({ type: "function", name: "sort", description: "Sort a ticket.", parameters: SORT_PARAMETERS });
     }
+  });
+}
+
+for (const [name, protocol, path, reply] of FLOW_TOOL_ROUTES) {
+  const strict = path === "responses" ? { strict: false } : {};
+  test(`on ${name}, a flow tool with an input the model may leave out goes ${path === "responses" ? "with strict: false" : "as it did"}, and one that needs them all goes as it did`, async () => {
+    const { tools, log } = await sentFlowTools(protocol(), path, reply, OPTIONAL_INPUTS_FLOW);
+    const [call] = agentCalls(log);
+    const view = await agentCall(log, call!, { env: hostEnv(dir) });
+    expect(view.digestMismatch).toBe(false);
+    expect(helperSteps(log).find((each) => each["kind"] === "model_call")!["request_sha256"]).toBe("b41c929445b196b734eb83a3c9d76f6cd6b97cad4514a634148836436259b0fa");
+    // The recorded request leaves `strict` unset on every route.
+    // As the wire writes it: the view holds a schema's ints as `bigint`s.
+    const sent = JSON.parse(encodeBody(view.request!.tools as unknown as JsonValue)) as ToolSpec[];
+    expect(view.request!.tools.map((each) => [each.name, each.strict])).toEqual(["cut", "note", "file", "pick"].map((each) => [each, null]));
+    const fields = tools.map((each) => (each["function"] ?? each) as Record<string, unknown>);
+    const given = path === "messages" ? "input_schema" : "parameters";
+    const typed = path === "responses" ? { type: "function" } : {};
+    const want = (index: number) => {
+      const { name, description, parameters } = sent[index]!;
+      return { ...typed, name, description, [given]: parameters };
+    };
+    expect(fields).toEqual([{ ...want(0), ...strict }, { ...want(1), ...strict }, want(2), want(3)]);
+    expect(sent.map((each) => each.parameters["required"])).toEqual([["text"], ["text"], ["ticket"], ["at_most", "trade", "tags"]]);
   });
 }
 

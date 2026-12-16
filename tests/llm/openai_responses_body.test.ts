@@ -954,6 +954,25 @@ describe("tools, tool choice, parallel tool calls", () => {
     expect(tools[0]!.strict).toBeNull();
   });
 
+  test("a tool with strict unset and a property missing from `required` is sent with strict: false, on every Responses route", () => {
+    const optional = { ...CLOSED, required: [] };
+    const tools = [
+      spec("optional", optional),
+      spec("inside", { ...field({ $ref: "#/$defs/x" }), $defs: { x: optional } }),
+      // As an MCP server may write it: no `required` at all.
+      spec("unlisted", { type: "object", properties: { title: { type: "string" } } }),
+      spec("closed", CLOSED),
+      spec("kept", optional, true),
+    ];
+    for (const route of [{ provider: "openai" }, { provider: "azure" }, { provider: "openai", subscription: true }]) {
+      const sent = bodyOf([user("Hi.")], { ...route, tools })["tools"] as JsonObject[];
+      expect(sent.map((each) => each["strict"] ?? "unset")).toEqual([false, false, false, "unset", true]);
+      expect(sent[0]).toEqual({ type: "function", name: "optional", description: "", parameters: optional, strict: false });
+      expect(sent[3]).toEqual({ type: "function", name: "closed", description: "", parameters: CLOSED });
+    }
+    expect(tools[0]!.strict).toBeNull();
+  });
+
   test("an explicit strict: false on a closed schema is sent as given", () => {
     const sent = bodyOf([user("Hi.")], { tools: [spec("closed", CLOSED, false)] })["tools"] as JsonObject[];
     expect(sent).toEqual([{ type: "function", name: "closed", description: "", parameters: CLOSED, strict: false }]);

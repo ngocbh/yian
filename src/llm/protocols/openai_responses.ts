@@ -33,7 +33,7 @@ import {
 } from "../events.ts";
 import type { SseProtocol } from "../executor.ts";
 import type { SSEEvent } from "../framing.ts";
-import { hasOpenSchema, openAIToolSchema } from "../json_schema.ts";
+import { fitsStrictMode, openAIToolSchema } from "../json_schema.ts";
 import {
   checkJsonValue,
   copyJson,
@@ -917,8 +917,8 @@ function instructionText(message: Message, subscription: boolean): string {
 
 /**
  * Render a tool as a Responses function tool, its schema filled or as given, with `strict` when set.
- * An unset `strict` is sent as `false` when the schema sent is open (`hasOpenSchema`): Responses would
- * otherwise try strict mode, which can't hold one.
+ * An unset `strict` is sent as `false` when the schema sent doesn't fit strict mode (`fitsStrictMode`):
+ * Responses would otherwise try that mode, which can't hold an open schema and requires every property.
  */
 function tool(spec: ToolSpec, fill: boolean): JsonObject {
   // Copied so changing a body cannot change the spec it came from.
@@ -929,7 +929,7 @@ function tool(spec: ToolSpec, fill: boolean): JsonObject {
     description: spec.description,
     parameters,
   };
-  const strict = spec.strict ?? (hasOpenSchema(parameters) ? false : null);
+  const strict = spec.strict ?? (fitsStrictMode(parameters) ? null : false);
   if (strict !== null) rendered["strict"] = strict;
   return rendered;
 }

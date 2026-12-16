@@ -329,10 +329,16 @@ $ yian run extract.yaml --input text="Ada loved the new release."
 ## Tools
 
 `tools:` grants tools by name. The model sees each tool's name, description and argument schema,
-and decides when to call it. On OpenAI's Responses API, a tool whose schema has
-`additionalProperties` set to `true` or to a schema, or an empty `{}`, isn't sent as strict, since
-strict mode can't take it. A flow's `object`, `Any` and dict inputs give these shapes. Any other
-tool goes with `strict` unset.
+and decides when to call it. On OpenAI's Responses API, a tool goes with `strict: false` when strict
+mode can't take its schema as it is:
+
+- The schema has `additionalProperties` set to `true` or to a schema, or an empty `{}`. A flow's
+  `object`, `Any` and dict inputs give these shapes.
+- An object in it has a property that isn't in `required`, and that doesn't both take null and
+  default to it. A flow's `Optional` input, and an input with a default, give this shape. So the
+  model can leave such an input out, and the flow then uses its default.
+
+Any other tool goes with `strict` unset.
 
 OpenAI's and Azure's APIs refuse a request when a tool's schema has no `properties` at its root, or
 has an array without `items`. yian sends them, and OpenRouter for an OpenAI model, such a schema with

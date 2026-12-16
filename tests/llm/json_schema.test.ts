@@ -1,5 +1,5 @@
 /**
- * Tests for the structured-output schema transforms in `src/llm/json_schema.ts`: `hasOpenSchema`,
+ * Tests for the structured-output schema transforms in `src/llm/json_schema.ts`: `hasOpenSchema`, `fitsStrictMode`,
  * `functionTool`, `constAsEnum`, `strictJsonSchema`, `moveAzureKeywords` and
  * `anthropicOutputSchema`, checked against recorded results (LangChain's, openai's and
  * anthropic's among them) for the schemas `typeToSchema` emits, and on hand-written schemas; and
@@ -16,6 +16,7 @@ import {
   anthropicOutputSchema,
   constAsEnum,
   functionTool,
+  fitsStrictMode,
   hasOpenSchema,
   moveAzureKeywords,
   openAIToolSchema,
@@ -1311,6 +1312,53 @@ function fields(schema: JsonObject, strict: boolean | null = null): JsonObject {
   const tool = functionTool(schema, strict);
   return { name: tool.name, description: tool.description, parameters: tool.parameters, strict: tool.strict };
 }
+
+describe("fitsStrictMode", () => {
+  const record: JsonObject = { type: "object", properties: { a: { type: "integer" }, b: { type: "string" } }, required: ["b", "a"] };
+  const defaulted: JsonObject = { ...record, required: ["a"] };
+
+  test("no schema with an open part fits", () => {
+    for (const { open, schema } of Object.values(FIXTURES)) if (open) expect(fitsStrictMode(schema)).toBe(false);
+    expect(fitsStrictMode({ ...record, additionalProperties: true })).toBe(false);
+  });
+
+  test("an object fits when every property is in its `required`", () => {
+    expect(fitsStrictMode(record)).toBe(true);
+    expect(fitsStrictMode(defaulted)).toBe(false);
+    expect(fitsStrictMode({ type: "object", properties: { a: { type: "integer" } } })).toBe(false);
+    expect(fitsStrictMode({ type: "object", properties: {} })).toBe(true);
+    expect(fitsStrictMode({ type: "object" })).toBe(true);
+    // A name every object inherits counts only when `required` lists it.
+    expect(fitsStrictMode({ type: "object", properties: { toString: { type: "string" } }, required: [] })).toBe(false);
+  });
+
+  test("a property left out of `required` that takes null and defaults to it fits: null says the same", () => {
+    const anyOf = [{ type: "string" }, { type: "null" }];
+    const fits = (b: JsonObject) => fitsStrictMode({ ...defaulted, properties: { a: { type: "integer" }, b } });
+    expect(fits({ anyOf, default: null })).toBe(true);
+    expect(fits({ anyOf })).toBe(false);
+    expect(fits({ anyOf, default: "x" })).toBe(false);
+    expect(fits({ type: "string", default: null })).toBe(false);
+    expect(fits({ anyOf: [{ type: "string" }], default: null })).toBe(false);
+    // An optional field of a structured reply is written so.
+    expect(fitsStrictMode(FIXTURES["corpus:_ReflectionResponse"]!.schema)).toBe(true);
+  });
+
+  test("reads the objects `hasOpenSchema` reads, at any depth, and no others", () => {
+    const at = (schema: JsonObject): JsonObject[] => [
+      { type: "array", items: schema },
+      { type: "object", properties: { f: schema }, required: ["f"] },
+      { type: "string", $defs: { D: schema } },
+      { anyOf: [{ type: "null" }, schema] },
+      { oneOf: [schema] },
+      { allOf: [{ type: "array", items: schema }] },
+    ];
+    for (const schema of at(record)) expect(fitsStrictMode(schema)).toBe(true);
+    for (const schema of at(defaulted)) expect(fitsStrictMode(schema)).toBe(false);
+    expect(fitsStrictMode({ type: "string", not: defaulted })).toBe(true);
+    expect(fitsStrictMode({ type: "object", properties: { f: { type: "string", default: defaulted } }, required: ["f"] })).toBe(true);
+  });
+});
 
 describe("hasOpenSchema", () => {
   test.each(Object.keys(FIXTURES))("%s", (name) => {

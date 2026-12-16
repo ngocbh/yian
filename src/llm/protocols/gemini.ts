@@ -32,7 +32,7 @@ import { YianTypeError } from "../../typesys/errors.ts";
 import { encodeBody, escapeAuthorTagsInJson, mergeRequestBody, withAuthorWrapper } from "../body.ts";
 import { JSONDecodeError, type JsonObject, type JsonValue, parseJson } from "../../typesys/json.ts";
 import { ProviderError } from "../errors.ts";
-import { type Event, Finish, PartDone, ReasoningDelta, TextDelta, ToolCallDelta, UsageReport } from "../events.ts";
+import { type Event, Finish, PartDone, readArguments, ReasoningDelta, TextDelta, ToolCallDelta, UsageReport } from "../events.ts";
 import type { SseProtocol } from "../executor.ts";
 import type { SSEEvent } from "../framing.ts";
 import { warn } from "../../platform.ts";
@@ -602,7 +602,7 @@ function candidateParts(candidate: JsonObject, invalid: (field: string) => Provi
 
 /**
  * Read a `functionCall`: its id (`null` when missing or empty), name, and arguments: `{}` when
- * missing, an object as sent, else `null` with the raw args.
+ * missing, else as `readArguments` reads them.
  *
  * @throws {ProviderError} From `invalid`, when the call is not an object, its id not a string, or
  *   its name missing, empty or not a string.
@@ -620,8 +620,8 @@ function readCall(
   const id = rawId || null;
   const args = call["args"] ?? null;
   if (args === null) return { id, name, args: {}, rawArguments: null };
-  if (isPlainObject(args)) return { id, name, args, rawArguments: null };
-  return { id, name, args: null, rawArguments: encodeBody(args) };
+  const [read, rawArguments] = readArguments(args);
+  return { id, name, args: read, rawArguments };
 }
 
 /**

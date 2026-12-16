@@ -53,6 +53,8 @@ import {
   callReply,
   chatText,
   crashAfter,
+  deepArguments,
+  deepArgumentsText,
   recorder,
   type Reply,
   responsesText,
@@ -649,6 +651,58 @@ test("arguments too large to record are the call's error result, and the flow ne
   expect(content).toMatch(/^Arguments for shout make a call of \d+ bytes, over the run's limit of 2000 \(YIAN_MAX_EVENT_BYTES\); send less\.$/);
   expect(readFileSync(log, "utf8")).not.toContain("helper/shout#0");
   expect(eventsOf(events, ToolCallFinished).map(({ result, error }) => [result, error])).toEqual([[null, "failed"]]);
+});
+
+test("arguments that nest too deep are the call's error result, and the flow never starts; the reply's other flow call runs", async () => {
+  const log = freshLog();
+  const model = new ScriptedModel([callReply(["shout", deepArguments("text"), "c1"], ["shout", { text: "hi" }, "c2"]), textReply("done")]);
+  const result = await runFlow(await loadFlow(shoutFlow()), {}, { log, runId: "r1", models: serving(model), env: hostEnv(dir) });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  expect(sentResults(model, 1)).toEqual([["c1", deepArgumentsText("shout", "text"), true], ["c2", "HI", false]]);
+  const pended = helperSteps(log).filter((step) => step["kind"] === "pending");
+  expect(pended.map((step) => [step["tool_call_id"], step["scope"]])).toEqual([["c2", "helper/shout#0"]]);
+});
+
+test("under a lower limit, arguments a host's model built past it are the call's error result, and one level less runs", async () => {
+  const flow = await loadFlow(`
+id: helping
+name: helping
+llm_config: {provider: openai, model: test-model}
+defs:
+  keep:
+    description: Read the text inside.
+    input:
+      deep: !Any
+    nodes:
+      read:
+        kind: code
+        input:
+          deep: \${input.deep}
+        output: !str
+        code: return JSON.stringify(inputs.deep).replace(/[^0-9]/g, "");
+    output: \${read.output}
+nodes:
+  helper:
+    kind: agent
+    prompt: go
+    tools: [keep]
+output: \${helper.output}
+`);
+  const log = freshLog();
+  const env = hostEnv(dir, { YIAN_MAX_VALUE_NESTING: "6" });
+  const keep = (levels: number, id: string) => ["keep", { deep: nested(levels, { x: "1" }) }, id] as [string, JsonObject, string];
+  const model = new ScriptedModel([callReply(keep(5, "c1"), keep(4, "c2")), textReply("done")]);
+  const result = await runFlow(flow, {}, { log, runId: "r1", models: serving(model), env });
+  expect(result.status, result.failure?.message).toBe("succeeded");
+  const text =
+    "Arguments for keep at deep.k.k.k.k.k: value nests deeper than 6 levels, the limit for a yian value " +
+    "(each record and list is a level); send them with fewer levels.";
+  expect(sentResults(model, 1)).toEqual([["c1", text, true], ["c2", "1", false]]);
+  // The log keeps that call's arguments as their text, which its readers take.
+  const reply = helperSteps(log)[0]!["output"] as { parts: JsonObject[] };
+  expect(reply.parts.map((part) => Object.keys(part).sort())).toEqual([["id", "name", "raw_arguments", "type"], ["arguments", "id", "name", "type"]]);
+  const last = agentCalls(log).at(-1)!;
+  expect((await agentCall(log, last, { env })).digestMismatch).toBe(false);
 });
 
 test("a failure inside a flow stops its other running nodes, whose late outcomes are dropped", async () => {

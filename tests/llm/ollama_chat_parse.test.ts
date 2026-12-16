@@ -36,6 +36,7 @@ import {
 } from "../../src/llm/messages.ts";
 import { OllamaChat, PROTOCOL } from "../../src/llm/protocols/ollama_chat.ts";
 import type { JsonObject, JsonValue } from "../../src/typesys/json.ts";
+import { nested } from "../helpers/forged_messages.ts";
 
 const MODEL = "qwen3";
 const KEY: ReplayKey = { protocol: PROTOCOL, provider: "ollama", model: MODEL };
@@ -332,6 +333,12 @@ describe("tool calls", () => {
       expect(out[0]).toEqual(callDelta(0, "yian_call_0", raw));
       expect((await collect(out)).message.parts).toEqual([callPart("yian_call_0", null, raw)]);
     }
+  });
+
+  test("an object nested past the limit makes an invalid call with its JSON as the raw text, and one at it doesn't", async () => {
+    const [deep, atLimit] = [nested(101, 1n), nested(100, 1n)] as [JsonObject, JsonObject];
+    const out = await parse([oChunk("", { toolCalls: [wireCall(undefined, deep), wireCall(undefined, atLimit)] }), oDone()]);
+    expect((await collect(out)).message.parts).toEqual([callPart("yian_call_0", null, encodeBody(deep)), callPart("yian_call_1", atLimit)]);
   });
 });
 

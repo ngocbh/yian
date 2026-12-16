@@ -58,7 +58,7 @@
 
 import { escapeText, reprText } from "../../diagnostics.ts";
 import { ReplayDegraded } from "../../events.ts";
-import { ArgumentsTooDeepError, type ChatModel, parseDeepArguments } from "../../llm/events.ts";
+import type { ChatModel } from "../../llm/events.ts";
 import { RouteModel } from "../../llm/executor.ts";
 import { AuthError } from "../../llm_clients/auth/common.ts";
 import { connectionsOption, scrubCallCredentials } from "../../llm_clients/connection.ts";
@@ -103,7 +103,7 @@ import { type CheckedCall, ToolSet } from "../../tools/registry.ts";
 import { YianRangeError } from "../../typesys/errors.ts";
 import type { JsonObject } from "../../typesys/json.ts";
 import { formatRecordTime, parseDuration } from "../../typesys/temporal.ts";
-import { rejectDeepNesting, type Type, TypeCheckError, type ValueRecord } from "../../typesys/values.ts";
+import { type Type, TypeCheckError, type ValueRecord } from "../../typesys/values.ts";
 import {
   CapabilityFault,
   credentialFault,
@@ -162,6 +162,7 @@ import {
 import {
   type CloserReason,
   closerResult,
+  refusedArgumentsText,
   reportedText,
   SKIPPED_TOOL_RESULT,
   TOOL_INTERRUPTED_OUTCOME,
@@ -169,7 +170,6 @@ import {
   toolLimitText,
   toolText,
   unavailableText,
-  unparsedText,
 } from "./results.ts";
 import { foldSteps, type SteerRender, steerMessages, steerValues } from "./messages.ts";
 import { keepsSentTools, type StructuredTarget } from "../../llm/structured.ts";
@@ -204,7 +204,7 @@ import { generateStructured, OutputTruncatedError, rebuildStructuredRequests, ty
  *   honored a host interrupt (`honor`); or `Pending` naming the calls of the latest reply whose
  *   handler returned `pending()`, once the reply's other calls ran.
  * @throws RangeError when a grant names no tool of the run (`ToolSet.resolve`).
- * @throws TypeCheckError when a reply repeats a tool call id or its tool call arguments nest too deep.
+ * @throws TypeCheckError when a reply repeats a tool call id.
  * @throws AgentLoopError when a tool returns `pending()` outside a durable run, or when the host's
  *   `beforeToolCall` would be asked about a call outside a run.
  * @throws OutputTruncatedError when a reply was cut off at the token limit with no runnable call.
@@ -365,7 +365,7 @@ export async function runAgent(ctx: AgentRunContext): Promise<Output | Pending |
     reply = response.message;
     iterations += 1;
     messages.push(reply);
-    // Every call gets a result, one whose arguments didn't parse included: a provider refuses a
+    // Every call gets a result, one whose arguments were refused included: a provider refuses a
     // conversation that leaves a call unanswered.
     const calls = reply.parts.filter((part): part is ToolCallPart => part instanceof ToolCallPart);
     if (calls.length === 0) {
@@ -937,9 +937,9 @@ function skipCall(turn: ToolTurn, call: ToolCallPart, index: number): void {
  * Check one call before it may start: that its arguments parsed, its grant, then its arguments and
  * whether it is safe to run beside others. A check the stop cut short throws the stop's reason.
  * The model's mistakes plan a call refused before its tool (`refused`), whose error result the
- * model reads: arguments that didn't parse, a name it wasn't granted, a bad `ask_user` timeout or
- * `wait` (`readWait`), and arguments the schema or the validator refuses (the check's message, or
- * the message of a `ReportedToolError` the validator threw). So is a call in background mode once
+ * model reads: arguments that didn't parse or nest too deep, a name it wasn't granted, a bad
+ * `ask_user` timeout or `wait` (`readWait`), and arguments the schema or the validator refuses (the
+ * check's message, or that of a `ReportedToolError` the validator threw). So is a call in background mode once
  * `YIAN_BACKGROUND_MAX_OPEN` calls are open, those before it in its group counted with them; it
  * joins that group, which writes its refusal first (`runGroup`). The cap never refuses a call that
  * passed it before: one the host released, or one that started.
@@ -950,7 +950,9 @@ function skipCall(turn: ToolTurn, call: ToolCallPart, index: number): void {
 async function checkCall(turn: ToolTurn, call: ToolCallPart, index: number, group: readonly PlannedCall[] = []): Promise<CallCheck> {
   const { ctx, toolset, skills } = turn;
   const args = call.arguments;
-  if (args === null) return refused(call, index, new ReportedToolError(unparsedText(call.name)));
+  if (args === null) {
+    return refused(call, index, new ReportedToolError(refusedArgumentsText(call.name, call.rawArguments!)));
+  }
   if (skills.size > 0 && call.name === LOAD_SKILL) {
     // `load_skill` only reads the granted skills. Every `SkillError` it throws refuses the
     // model's arguments, so the model reads it as the call's result; any other error is a fault.
@@ -1616,15 +1618,11 @@ function identityOf(turn: ToolTurn, call: ToolCallPart, index: number): ToolCall
 }
 
 /**
- * @internal Throw `TypeCheckError` if two of a reply's tool calls share an id, or a tool call's arguments
- * nest too deep.
+ * @internal Throw `TypeCheckError` if two of a reply's tool calls share an id.
  *
  * Results are paired with their calls by id, so calls sharing one couldn't be told apart (the
  * conversation sent next, a replay and an AGENT's new messages would all give each the last
- * result). An unparsed call's raw arguments text is parsed at any depth and checked the same way,
- * since the assembler leaves a call unparsed when its arguments nest too deep; text that is not
- * JSON, or that passes the received value bound before it nests too deep, is left to the invalid
- * call's own handling.
+ * result).
  */
 export function rejectInvalidReply(reply: Message): void {
   const names = new Map<string, string>();
@@ -1638,19 +1636,5 @@ export function rejectInvalidReply(reply: Message): void {
       );
     }
     names.set(part.id, part.name);
-  }
-  for (const part of reply.parts) {
-    if (!(part instanceof ToolCallPart)) continue;
-    // `ToolCallPart` already refuses parsed arguments past the limit; checking them again matters
-    // only if the depth limit changed after the part was built.
-    const where = `tool call ${reprText(part.name)} arguments`;
-    let args = part.arguments;
-    try {
-      args ??= parseDeepArguments(part.rawArguments!);
-    } catch (error) {
-      if (!(error instanceof ArgumentsTooDeepError)) throw error;
-      throw new TypeCheckError(`${where}: ${error.message}`);
-    }
-    if (args !== null) rejectDeepNesting(args, where);
   }
 }

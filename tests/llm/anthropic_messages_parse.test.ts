@@ -38,6 +38,7 @@ import {
 } from "../../src/llm/messages.ts";
 import { AnthropicMessages, PROTOCOL } from "../../src/llm/protocols/anthropic_messages.ts";
 import type { JsonObject, JsonValue } from "../../src/typesys/json.ts";
+import { nested } from "../helpers/forged_messages.ts";
 
 const SONNET = "claude-sonnet-4-5";
 const KEY: ReplayKey = { protocol: PROTOCOL, provider: "anthropic", model: SONNET };
@@ -557,7 +558,8 @@ describe("tool calls", () => {
   test("with no input_json_delta the start input is the arguments", async () => {
     expect((await callOf(undefined)).arguments).toEqual({});
     expect((await callOf({ value: 3n })).arguments).toEqual({ value: 3n });
-    for (const input of ["x", [1n], 5n, null] as JsonValue[]) {
+    expect((await callOf(nested(100, 1n) as JsonObject)).arguments).toEqual(nested(100, 1n) as JsonObject);
+    for (const input of ["x", [1n], 5n, null, nested(101, 1n)] as JsonValue[]) {
       const part = await callOf(input);
       expect(part.arguments).toBeNull();
       expect(part.rawArguments).toBe(encodeBody(input));

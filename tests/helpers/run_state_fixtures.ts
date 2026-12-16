@@ -478,11 +478,26 @@ export function writeSmallBudgetChat(dir: string): string {
   return path;
 }
 
-/** One assistant reply calling `calls` (`[name, args, id]`), finished with `tool_calls`. */
-export function callReply(...calls: [string, JsonObject, string][]): Response {
-  const parts = calls.map(([name, args, id]) => new ToolCallPart({ id, name, arguments: args }));
+/**
+ * One assistant reply calling `calls` (`[name, args, id]`), finished with `tool_calls`. `args` given as a string is
+ * the raw text of arguments that didn't parse.
+ */
+export function callReply(...calls: [string, JsonObject | string, string][]): Response {
+  const parts = calls.map(([name, args, id]) =>
+    typeof args === "string"
+      ? new ToolCallPart({ id, name, arguments: null, rawArguments: args })
+      : new ToolCallPart({ id, name, arguments: args }),
+  );
   return new Response({ message: new Message({ role: "assistant", parts }), finishReason: "tool_calls" });
 }
+
+/** The raw text of arguments that nest 101 levels, one past the limit: `{<key>: {a: {a: ...}}}` around `SECRET`. */
+export const deepArguments = (key: string) => `{${JSON.stringify(key)}: ${'{"a": '.repeat(100)}"SECRET"${"}".repeat(101)}`;
+
+/** What the model reads for a call of `name` with `deepArguments(key)`. */
+export const deepArgumentsText = (name: string, key: string) =>
+  `Arguments for ${name} at ${key}${".a".repeat(99)}: value nests deeper than 100 levels, the limit for a yian value ` +
+  "(each record and list is a level); send them with fewer levels.";
 
 /**
  * An environment holding only the test's `YIAN_AUTH_FILE` and `HOME`, read per call, so a run

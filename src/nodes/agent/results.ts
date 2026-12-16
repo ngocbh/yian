@@ -3,12 +3,13 @@
  * crash, a deadline or an interrupt closed, a call a steer stopped, or a call the loop refused
  * before its tool.
  *
- * Knows about: diagnostics, typesys, and the peer AGENT module `live`.
+ * Knows about: diagnostics, typesys, llm's reading of arguments, and the peer AGENT module `live`.
  */
 
 import { escapeText, reprText } from "../../diagnostics.ts";
+import { ArgumentsTooDeepError, parseDeepArguments } from "../../llm/events.ts";
 import { modelText } from "../../tools/errors.ts";
-import { fromHost, quoteAsText } from "../../typesys/values.ts";
+import { fromHost, quoteAsText, rejectDeepNesting, TypeCheckError } from "../../typesys/values.ts";
 import { errorName } from "./live.ts";
 
 /** The result the model reads for a tool call a host interrupt skipped. */
@@ -35,6 +36,25 @@ export const TOOL_STEERED_OUTCOME =
  */
 export function unparsedText(name: string): string {
   return `Arguments for ${escapeText(name)} are not valid JSON; send them as one JSON object.`;
+}
+
+/**
+ * The result the model reads for a tool call whose arguments `raw` gave no object yian takes: that
+ * they nest past `YIAN_MAX_VALUE_NESTING`, and where, or that they aren't valid JSON. It holds none
+ * of them but the keys of that place, cut as any path.
+ */
+export function refusedArgumentsText(name: string, raw: string): string {
+  const where = `Arguments for ${escapeText(name)}`;
+  const fewer = "; send them with fewer levels.";
+  try {
+    const args = parseDeepArguments(raw);
+    if (args !== null) rejectDeepNesting(args, where);
+  } catch (error) {
+    if (error instanceof ArgumentsTooDeepError) return `${where}: ${error.message}${fewer}`;
+    if (error instanceof TypeCheckError) return error.message + fewer;
+    throw error;
+  }
+  return unparsedText(name);
 }
 
 /** The result the model reads for a call to a tool it wasn't granted, or that doesn't exist. */

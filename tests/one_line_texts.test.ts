@@ -30,7 +30,7 @@ import { VectorDBMemory } from "../src/memory/vectordb.ts";
 import { listText, runBuiltin } from "../src/nodes/agent/background.ts";
 import { rejectInvalidReply } from "../src/nodes/agent/loop.ts";
 import { checkModelConversation, steerMessages } from "../src/nodes/agent/messages.ts";
-import { toolText, unavailableText, unparsedText } from "../src/nodes/agent/results.ts";
+import { refusedArgumentsText, toolText, unavailableText, unparsedText } from "../src/nodes/agent/results.ts";
 import { offerNotes } from "../src/nodes/agent/servers.ts";
 import { generateStructured } from "../src/nodes/agent/structured.ts";
 import { checkInputNames } from "../src/nodes/binding.ts";
@@ -240,6 +240,7 @@ const TEXTS: [place: string, write: (text: string) => string | Promise<string>][
     const call = (name: string) => new ToolCallPart({ id: text, name, arguments: {} });
     return failure(() => rejectInvalidReply(new Message({ role: "assistant", parts: [call(text), call(`b${text}`)] })));
   }],
+  ["arguments that nest too deep", (text) => refusedArgumentsText(text, `{${JSON.stringify(text)}: `.repeat(101) + "1" + "}".repeat(101))],
   ["a call without a result in a list prompt", (text) =>
     failure(() => checkModelConversation([{ role: "assistant", parts: [{ type: "tool_call", id: text, name: text }] } as never]))],
   ["an input a flow doesn't have", (text) => failure(() => checkInputNames([], { [text]: 1n }))],
@@ -462,7 +463,8 @@ const BARE_NAMES: Record<string, [count: number, why: string]> = {
   "nodes/agent/context.ts": [5, "a granted tool's name, and a file yian names"],
   "nodes/agent/flow_tools.ts": [2, "a granted flow's name"],
   "nodes/agent/llm_values.ts": [3, "a check's own error"],
-  "nodes/agent/loop.ts": [4, "a granted tool's name, and a check's own error"],
+  "nodes/agent/loop.ts": [3, "a granted tool's name, and a check's own error"],
+  "nodes/agent/results.ts": [1, "the nesting limit's own error"],
   "nodes/agent/servers.ts": [2, "names in a flow's grants"],
   "nodes/agent/structured.ts": [1, "a check's own error"],
   "nodes/binding.ts": [4, "a check's own error"],

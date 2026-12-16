@@ -32,6 +32,7 @@ import {
   type RefStep,
   referenceText,
   splitReference,
+  surelyDeclaredAt,
 } from "../../expr/index.ts";
 import { bindingCoSkips, scanTemplate, Span } from "../../expr/template.ts";
 import {
@@ -63,6 +64,7 @@ import {
 import { LoadDiagnostics, shownLiteral } from "../helpers/errors.ts";
 import {
   assertExactContracts,
+  contractType,
   directReferenceParts,
   itemContract,
   literalValue,
@@ -412,16 +414,27 @@ function readsDictKey(node: ExprNode, scope: Scope): boolean {
 function dictKeyType(node: ExprNode, scope: Scope): Type | null {
   if (!(node instanceof Tree) || node.data !== "subscript" || (node.children[1] as Tree).data !== "index") return null;
   const parts = directReferenceParts(node.children[0]!);
-  const dict = parts === null ? null : typeAfter(parts, parts.length, scope.declared);
+  if (parts === null) return null;
+  const root = contractType(rootContract(parts, scope.declared));
+  const dict = surelyDeclaredAt(root, parts.slice(rootLength(parts)), typeAfter(parts, parts.length, scope));
   return isDictType(dict) ? dict.element.replace({ nullable: true }) : null;
+}
+
+/** How many names the root of the plain reference `parts` takes: `item` one, `input.<name>` or `<id>.output` two. */
+function rootLength(parts: readonly string[]): number {
+  return parts[0] === "item" ? 1 : 2;
+}
+
+/** The contract of the root of the plain reference `parts` in `views`, a MAP's item for `item`; `null` when unproven. */
+function rootContract(parts: readonly string[], views: Views): OutputContract | null {
+  if (parts[0] === "item") return views.item;
+  return referenceContract(parts.slice(0, 2).join("."), views.producers, views.flowInputs);
 }
 
 /** The exact type the plain reference `parts` reads in `views` after its first `end` fields; `null` when unproven. */
 function typeAfter(parts: readonly string[], end: number, views: Views): Type | null {
-  // `item` is the MAP's item; any other root is two names, as `input.<name>` or `<id>.output`.
-  const item = parts[0] === "item";
-  const used = item ? 1 : 2;
-  const root = item ? views.item : referenceContract(parts.slice(0, 2).join("."), views.producers, views.flowInputs);
+  const used = rootLength(parts);
+  const root = rootContract(parts, views);
   const contract = root === null ? null : projectOutputContract(root, parts.slice(used, used + end));
   return isExactly(contract, ValueContract) ? contract.type : null;
 }

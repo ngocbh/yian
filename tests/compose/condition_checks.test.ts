@@ -137,6 +137,7 @@ const loadError = async (text: string) => await loadErrorAsync(loadFlow(text));
 const runs = async (text: string) => {
   const result = await runFlow(await loadFlow(text), {}, { env });
   expect(result.failure).toBeNull();
+  return result.output;
 };
 
 describe.each(Object.entries(SITES))("in %s", (_name, site) => {
@@ -282,6 +283,275 @@ output: \${lp.output}
   });
 });
 
+describe("a loop's field named `output` is a field in its `while:` and `until:`", () => {
+  /** A loop over a field `output` of `type`, and `n` unless `alone`: each turn makes it `next`, while `holds`. */
+  const flow = (key: string, [type, seed, next, holds]: readonly string[], alone = true) => {
+    const also = (text: string) => (alone ? "" : text);
+    return `id: p
+name: p
+nodes:
+  lp:
+    kind: loop
+    ${key}: ${JSON.stringify((key === "while" ? "" : "not ") + `(${holds}${also(" and n < 9")})`)}
+    max: 5
+    input: {output: !${type} ${seed}${also(", n: !int 0")}}
+    nodes:
+      p:
+        kind: code
+        input: {v: "\${input.output}"${also(', n: "${input.n}"')}}
+        output: {output: !${type}${also(", n: !int")}}
+        code: "return {output: ${next}${also(", n: inputs.n + 1")}}"
+    output: \${p.output}
+output: \${lp.output}
+`;
+  };
+  const fields = [
+    ["str", "a", "inputs.v + 'a'", "len(output) < 3"],
+    ["list(int)", "[1]", "[...inputs.v, 1]", "len(output) < 3 and output[0] == 1"],
+    ["dict(str;int)", "{a: 1}", "({a: inputs.v.a + 1})", "output['a'] < 3 and len(output) == 1"],
+    ["Optional(str)", "null", "(inputs.v ?? '') + 'a'", "output == null or len(output) < 3"],
+  ] as const;
+  const ends = ["aaa", [1n, 1n, 1n], { a: 3n }, "aaa"];
+  const turns = [2n, 2n, 2n, 3n];
+
+  for (const key of ["while", "until"]) {
+    test.each(fields.map((field, i) => [field[0], field[3], field, ends[i], turns[i]] as const))(
+      `\`${key}:\` on a %s: %s`,
+      async (_type, _holds, field, end, n) => {
+        for (const alone of [true, false]) {
+          const result = await runFlow(await loadFlow(flow(key, field, alone)), {}, { env });
+          expect(result.failure).toBeNull();
+          expect(result.output).toEqual(alone ? { output: end } : { output: end, n });
+        }
+      },
+    );
+
+    test.each([
+      [["int", "1", "inputs.v + 1", "len(output) < 3"], "len() takes str or list, got int"],
+      [["list(int)", "[1]", "inputs.v", "output['a'] == 1"], "an index takes int, got Literal(a)"],
+    ] as const)(`a mistake on it is a load error in \`${key}:\`: %j`, async (field, problem) => {
+      expect((await loadError(flow(key, field))).message).toBe(`loop node 'lp' ${key}: ${problem}`);
+    });
+  }
+});
+
+describe("a value that holds nothing may be of any kind once it holds something", () => {
+  const CODE = "{kind: code, code: return 1}";
+  const whenOf = (text: string) => `
+    kind: case
+    cases: [{when: ${JSON.stringify(text)}, then: yes}]
+    else: no`;
+  /** Flows that give `x` only as null, each with a condition over it, where `x` is read as `reads`. */
+  const NULLS: Readonly<Record<string, readonly [reads: string, flow: (text: string) => string]>> = {
+    "an assert on a call's input": [
+      "v",
+      (text) => `defs:
+  f: {input: {v: !Optional(str) }, nodes: {p: ${CODE}}, output: "\${p.output}"}
+nodes:
+  c: {kind: call, call: f, input: {v: null}${asserts(text)}}
+output: \${c.output}
+`,
+    ],
+    "an assert on a node's input": [
+      "v",
+      (text) => `nodes:\n  c: {kind: code, input: {v: null}, code: return 1${asserts(text)}}\noutput: \${c.output}\n`,
+    ],
+    "a `when:` in an inline body": [
+      "input.v",
+      (text) => `nodes:
+  c:
+    kind: call
+    input: {v: null}
+    nodes:
+      route: ${whenOf(text).replaceAll("\n", "\n    ")}
+      "yes": ${CODE}
+      "no": ${CODE}
+    output: \${yes.output | no.output}
+output: \${c.output}
+`,
+    ],
+    "a `while:` on a seed the body passes on": [
+      "v",
+      (text) => `nodes:
+  c:
+    kind: loop
+    while: ${JSON.stringify(`(${text}) and n < 2`)}
+    max: 5
+    input: {v: null, n: !int 0}
+    nodes:
+      p: {kind: code, input: {n: "\${input.n}"}, output: !int , code: return inputs.n + 1}
+    output: {v: "\${input.v}", n: "\${p.output}"}
+output: \${c.output}
+`,
+    ],
+    "a `when:` where the routing proves it null": [
+      "input.w.v",
+      (text) => `typedefs:
+  A: {kind: Literal(a), v: None}
+  B: {kind: Literal(b), v: str}
+  W: Union(A, B)
+input: {w: !W {kind: a, v: null}}
+nodes:
+  pick: {kind: case, on: "\${input.w.kind}", cases: [{when: a, then: route}], else: other}
+  route: ${whenOf(text)}
+  "yes": ${CODE}
+  "no": ${CODE}
+  other: ${CODE}
+output: \${yes.output | no.output | other.output}
+`,
+    ],
+    "a `when:` on an input typed None": [
+      "input.v",
+      (text) => `input: {v: !None null}
+nodes:
+  route: ${whenOf(text)}
+  "yes": ${CODE}
+  "no": ${CODE}
+output: \${yes.output | no.output}
+`,
+    ],
+    "a flow assert on an input typed None": [
+      "v",
+      (text) => `input: {v: !None null}\nasserts: [${JSON.stringify(text)}]\nnodes:\n  c: ${CODE}\noutput: \${c.output}\n`,
+    ],
+    "an assert on a list of nulls": [
+      "v[0]",
+      (text) => `nodes:\n  c: {kind: code, input: {v: [null]}, code: return 1${asserts(text)}}\noutput: \${c.output}\n`,
+    ],
+  };
+  const reads = [
+    "startswith(@, 'x')",
+    "len(@) > 0",
+    "abs(@) == 1",
+    "@[0] == 1",
+    "@['k'] == 1",
+    "@[1:] == 'a'",
+    "1 in @",
+    "[r['k'] for r in @] == [1]",
+    "[r.d['k'] for r in @ if r.n['k'] == 1] == [1]",
+    "[r.value['k'] for r in items(@)] == [1]",
+    "[s['k'] for r in @ for s in r.d] == [1]",
+    "[r['k'] for r in (@ :- [])] == [1]",
+    "len(@ if @ != null else 5) > 0",
+  ];
+
+  /** The reads a value at `path` takes: a key needs a named one. */
+  const named = (path: string) => (path.endsWith("]") ? reads.filter((read) => read !== "@['k'] == 1") : reads);
+
+  for (const [name, [path, flow]] of Object.entries(NULLS)) {
+    const text = (condition: string) => `id: p\nname: p\n${flow(condition.replaceAll("@", path))}`;
+    test.each(named(path).flatMap((read) => [`@ == null or ${read}`, `not (@ != null and ${read})`]))(
+      `${name}: %s`,
+      async (condition) => {
+        const result = await runFlow(await loadFlow(text(condition)), {}, { env });
+        expect(result.failure).toBeNull();
+      },
+    );
+
+    test(`${name}: a literal null is still refused`, async () => {
+      expect((await loadError(text("len(null) == 0"))).message).toContain("len() ");
+    });
+  }
+
+  test.each([
+    ["[null]", "all([y == null or (len(y) > 0 and y['k'] == 1) for y in v])"],
+    ["[[null]]", "all([y == null or (len(y) > 0 and y['k'] == 1) for x in v for y in x])"],
+    ["{r: {k: null}}", "len(v.r.k if v.r.k != null else 'none') > 0"],
+    ["{r: {k: null}}", "v.r.k == null or v.r.k['k'] == 1"],
+    ["[{k: null}]", "all([y.k == null or (len(y.k) > 0 and y.k['k'] == 1) for y in v])"],
+  ])("a null inside `%s`: %s", async (value, condition) => {
+    const [, flow] = NULLS["an assert on a node's input"]!;
+    const text = flow(condition).replace("v: null", `v: ${value}`);
+    expect((await runFlow(await loadFlow(`id: p\nname: p\n${text}`), {}, { env })).failure).toBeNull();
+  });
+
+  /** An empty list or record an author leaves untyped, at each site that takes one, with its path in the input. */
+  const EMPTY: readonly (readonly [site: string, value: string, path: string, guards: readonly string[]])[] = [
+    ["an assert on a call's input", "[]", "v", ["len(v) == 0 or #", "not (v and #)"]],
+    ["an assert on a node's input", "[]", "v", ["len(v) == 0 or #", "not (v and #)"]],
+    ["an assert on a node's input", "[[]]", "v[0]", ["len(v[0]) == 0 or #", "not (v[0] and #)"]],
+    ["an assert on a node's input", "{a: []}", "v.a", ["len(v.a) == 0 or #", "not (v.a and #)"]],
+    ["an assert on a call's input", "{}", "v", ["keys(v) == [] or #", "not ('k' in v) or #"]],
+    ["an assert on a node's input", "{}", "v", ["keys(v) == [] or #", "not ('k' in v) or #"]],
+    ["an assert on a node's input", "{a: {}}", "v.a", ["keys(v.a) == [] or #", "not ('k' in v.a) or #"]],
+    ["a `when:` in an inline body", "{}", "input.v", ["keys(input.v) == [] or #", "not ('k' in input.v) or #"]],
+    ["a `while:` on a seed the body passes on", "{}", "v", ["keys(v) == [] or #", "not ('k' in v) or #"]],
+  ];
+  for (const [site, value, path, guards] of EMPTY) {
+    const [, flow] = NULLS[site]!;
+    const text = (condition: string) => {
+      const typed = flow(condition.replaceAll("@", path)).replace("!Optional(str)", "!Optional(Any)");
+      return `id: p\nname: p\n${typed.replace("v: null", `v: ${value}`)}`;
+    };
+    const overList = ["[r['k'] for r in @] == []", "[r.d['k'] for r in @ if r['b'] == 1] == []"];
+    const overRecord = ["[r.value['k'] for r in items(@)] == []", "[r['k'] for r in values(@)] == []"];
+    const taken = [...named(path), "[r['k'] for r in values(@)] == [1]"];
+    const unguarded = value.includes("[") ? overList : overRecord;
+    test.each([...unguarded, ...taken.flatMap((read) => guards.map((guard) => guard.replace("#", read)))])(
+      `${site} given \`${value}\`: %s`,
+      async (condition) => {
+        const result = await runFlow(await loadFlow(text(condition)), {}, { env });
+        expect(result.failure).toBeNull();
+      },
+    );
+  }
+
+  test.each([
+    ["!list(Any) []", "[r['k'] for r in v] == []", "an index takes int, got Literal(k)"],
+    ["!list(int) []", "len(v) == 0 or [r[0] for r in v] == [1]", "indexing takes a list or text, got int"],
+    ["[1]", "v == null or [r['k'] for r in v] == [1]", "indexing takes a list or text, got int"],
+    ["[1]", "v == null or upper(v) == 'A'", "upper() takes str, got list(int)"],
+    ["[1]", "v == null or v['k'] == 1", "an index takes int, got Literal(k)"],
+    ["[null]", "v == null or v['k'] == 1", "an index takes int, got Literal(k)"],
+    ["[null]", "v[0] == null or v[0]['k'] == 1", "an index takes int, got Literal(k)"],
+    ["{r: {k: null}}", "v == null or v.r['k'] == null", "indexing takes a list or text"],
+    ["{n: 1}", "v == null or len(v) > 0", 'len() takes str or list, got {"n":int}'],
+    ["[[1]]", "v == null or [s['k'] for r in v for s in r] == [1]", "indexing takes a list or text, got int"],
+  ])("a value with a type or a part is still checked: %j", async (value, condition, problem) => {
+    const [, flow] = NULLS["an assert on a node's input"]!;
+    const text = `id: p\nname: p\n${flow(condition).replace("v: null", `v: ${value}`)}`;
+    expect((await loadError(text)).message).toContain(problem);
+  });
+
+  test.each([
+    ["[r.key['k'] for r in items(v)] == [1]", "an index takes int, got Literal(k)"],
+    ["[r['k'] for v2 in v for r in w] == [1]", "an index takes int, got Literal(k)"],
+  ])("beside a null, a variable with a type of its own is still checked: %s", async (condition, problem) => {
+    const [, flow] = NULLS["an assert on a node's input"]!;
+    const text = flow(condition).replace("v: null", "v: null, w: !list(Any) [1]");
+    expect((await loadError(`id: p\nname: p\n${text}`)).message).toEndWith(problem);
+  });
+
+  test.each([
+    ["len(input.v)", "len() takes str or list, got null"],
+    ["input.v['k']", "an index takes int, got Literal(k)"],
+    ["K(input.v)", "K(...): the value is None, which can never be a K"],
+  ])("a binding reads one by its type: %s", async (read, problem) => {
+    const binding = (text: string) => `id: p
+name: p
+typedefs: {K: {k: int}}
+input: {v: !None null}
+nodes:
+  c: {kind: code, input: {v: ${JSON.stringify(`\${${text}}`)}}, code: return 1}
+output: \${c.output}
+`;
+    for (const text of [read, `${read} if input.v != null else 0`]) {
+      expect((await loadError(binding(text))).message).toContain(problem);
+    }
+  });
+
+  test.each(["len(@) > 0", "@ == null or len(@) > 0", "@ == null or @[0] == 1"])(
+    "an Optional(int) that is null is still no text or list: %s",
+    async (condition) => {
+      for (const site of ["a `when:` on an input typed None", "a flow assert on an input typed None"]) {
+        const [path, flow] = NULLS[site]!;
+        const text = flow(condition.replaceAll("@", path)).replace("!None", "!Optional(int)");
+        expect((await loadError(`id: p\nname: p\n${text}`)).message).toEndWith(", got Optional(int)");
+      }
+    },
+  );
+});
+
 describe("a value the routing narrows", () => {
   /** A flow that runs node `c` (flow-style YAML) when `isinstance(input.<name>, <type>)`. */
   const routed = (name: string, type: string, c: string) => `${HEAD}nodes:
@@ -325,6 +595,38 @@ output: \${${c.includes("kind: case") ? "d" : "c"}.output | e.output | f.output}
 
   test("keeps the dict a union member declares", async () => {
     await runs(routed("w", "A", nested("input.w.m['a'] > 1")));
+    // On a branch that no value takes, the routing says nothing of it.
+    const never = routed("w", "M", nested("input.w?.m['a'] > 1"));
+    await runs(never.replace("typedefs:\n", 'typedefs:\n  M: "dict(str, int)"\n'));
+  });
+});
+
+describe("a union's field that one member declares a dict and another leaves untyped may be a list", () => {
+  const flow = (condition: string, value: string) =>
+    when
+      .flow(condition)
+      .replace("B: {kind: Literal(b), s: str}", "B: {kind: Literal(b), m: Any}")
+      .replace("{kind: a, m: {a: 2}}", value);
+  const list = "{kind: b, m: [2, 3]}";
+
+  test.each([
+    ["input.w.m[0] == 2", list],
+    ["input.w.m[0:1] == [2]", list],
+    ["len(input.w.m) == 2", list],
+    ["2 in input.w.m", list],
+    ["input.w.m['a'] == 2", "{kind: a, m: {a: 2}}"],
+    ["len(input.w.m) == 1", "{kind: a, m: {a: 2}}"],
+  ])("%s holds for %s", async (condition, value) => {
+    expect(await runs(flow(condition, value))).toBe(1n);
+  });
+
+  test("but no read takes a key of another kind", async () => {
+    expect((await loadError(flow("input.w.m[[1]] == 2", list))).message).toBe(
+      "case node 'route' cases[0].when: an index takes int, got list(int)",
+    );
+    expect((await loadError(flow("input.w.m['a':] == []", list))).message).toBe(
+      "case node 'route' cases[0].when: slice bounds take int, got Literal(a)",
+    );
   });
 });
 

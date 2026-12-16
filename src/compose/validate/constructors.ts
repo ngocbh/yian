@@ -58,8 +58,10 @@ import {
   canonicalTypeLabel,
   isDictType,
   isInboxType,
+  isListKind,
   isMemoryType,
-  type Type,
+  listKindForElement,
+  Type,
   ValueKind,
 } from "../../typesys/values.ts";
 import { constructorTypeFn } from "../helpers/isinstance_types.ts";
@@ -165,6 +167,8 @@ export function builtinFieldErrors(
  * @param typeFn Resolves a constructor name to its type; `null` leaves them unknown.
  * @param declared Resolves a reference path to its declared, un-narrowed type, which alone decides
  *   what is a dict.
+ * @param emptyIsAny Whether a value that holds nothing (`holdsNothing`) is of unknown kind, as in a
+ *   condition: a check such as `x == null or len(x) > 0` guards it.
  * @returns One message per argument, in source order.
  */
 export function builtinArgumentErrors(
@@ -172,9 +176,10 @@ export function builtinArgumentErrors(
   refType: RefType,
   typeFn: TypeFn | null,
   declared: RefType,
+  emptyIsAny = false,
 ): string[] {
   const errors: string[] = [];
-  const typing = siteTyping(refType, declared, typeFn);
+  const typing = siteTyping(refType, declared, typeFn, emptyIsAny);
   visitScoped(tree, typing, (node, scope) => {
     const callSuffix = node.data === "refcall" ? callSuffixOf(node) : undefined;
     const name = String(node.children[0]);
@@ -214,6 +219,7 @@ export function builtinArgumentErrors(
  * @param typeFn Resolves a constructor name to its type; `null` leaves them unknown.
  * @param declared Resolves a reference path to its declared, un-narrowed type, which alone decides
  *   what is a dict.
+ * @param emptyIsAny As `builtinArgumentErrors`'.
  * @returns One message per problem, in source order.
  */
 export function subscriptErrors(
@@ -221,9 +227,10 @@ export function subscriptErrors(
   refType: RefType,
   typeFn: TypeFn | null,
   declared: RefType,
+  emptyIsAny = false,
 ): string[] {
   const errors: string[] = [];
-  const typing = siteTyping(refType, declared, typeFn);
+  const typing = siteTyping(refType, declared, typeFn, emptyIsAny);
   visitScoped(tree, typing, (node, scope) => {
     const kindsOf = (part: ExprNode) => {
       if (part instanceof Tree && part.data === "omitted") return null;
@@ -263,9 +270,10 @@ export function subscriptErrors(
       errors.push(`${index ? "indexing" : "slicing"} takes a list or text, got ${label}${hint}`);
       if (isDictType(baseType)) return;
     }
+    const takes = index && typing.mayBeDict(base, scope) ? ["int", "bool", "str"] : ["int", "bool"];
     for (const bound of part.children) {
       const found = kindsOf(bound);
-      if (found?.kinds && found.kinds.size > 0 && !found.kinds.has("int") && !found.kinds.has("bool")) {
+      if (found?.kinds && found.kinds.size > 0 && !takes.some((kind) => found.kinds!.has(kind))) {
         errors.push(`${index ? "an index takes" : "slice bounds take"} int, got ${found.label}`);
       }
     }
@@ -280,32 +288,95 @@ interface Scope {
   /** The same, from the declared types, as run time types it. */
   readonly declared: ReadonlyMap<string, Type | null>;
   readonly iterables: ReadonlyMap<string, ExprNode>;
+  /** Those whose list draws on a value that holds nothing (`Typing.drawsOnNothing`). */
+  readonly drawn: ReadonlySet<string>;
 }
 
-const NO_VARS: Scope = { vars: new Map(), declared: new Map(), iterables: new Map() };
+const ANY = new Type({ kind: ValueKind.ANY, nullable: true });
+
+const NO_VARS: Scope = { vars: new Map(), declared: new Map(), iterables: new Map(), drawn: new Set() };
 
 /** How a site types an expression's parts in a scope: as narrowed there, and as declared. */
 interface Typing {
   typeOf(node: ExprNode, scope: Scope): Type | null;
   declaredOf(node: ExprNode, scope: Scope): Type | null;
   /**
-   * The declared dict type of a dict-typed operand (`isDictOperand`), else `null`. Run time knows
-   * only the declared types, so narrowing never makes a value a dict, nor a dict a record.
+   * The declared dict type of a dict-typed operand (`isDictOperand`) whose value can't be a list or
+   * a text, else `null`. Run time knows only the declared types, so narrowing never makes a value a
+   * dict, nor a dict a record.
    */
   dictOf(node: ExprNode, scope: Scope): Type | null;
+  /**
+   * Whether `node` is a dict-typed operand whose value is of unknown kind: a union's field that
+   * another member leaves untyped. Run time reads it as a dict when it is a record. So is one of
+   * unknown kind that `drawsOnNothing`.
+   */
+  mayBeDict(node: ExprNode, scope: Scope): boolean;
+  /**
+   * Whether `node` is or has a value that holds nothing, or is a comprehension variable whose list
+   * draws on one, at a site where such a value is of unknown kind.
+   */
+  drawsOnNothing(node: ExprNode, scope: Scope): boolean;
 }
 
-/** The `Typing` of a site whose references `refType` types as narrowed and `declared` as declared. */
-function siteTyping(refType: RefType, declared: RefType, typeFn: TypeFn | null): Typing {
+/** Whether a value of type `typ` is always null or an empty record, which tell nothing of a kind meant. */
+function holdsNothing(typ: Type | null): boolean {
+  return typ !== null && (typ.kind === ValueKind.NONE || typ.fields?.size === 0);
+}
+
+/** Whether a value of type `typ` holds nothing, or has a part that does, at any depth. */
+function hasNothing(typ: Type | null): boolean {
+  if (typ === null) return false;
+  return holdsNothing(typ) || hasNothing(typ.element ?? null) || [...(typ.fields?.values() ?? [])].some(hasNothing);
+}
+
+/** Return `typ` with each part that holds nothing (`holdsNothing`) read as `Any`, at every depth. */
+function nothingAsAny(typ: Type): Type {
+  if (holdsNothing(typ)) return ANY;
+  if (typ.element !== undefined) {
+    const element = nothingAsAny(typ.element);
+    return typ.replace({ kind: isListKind(typ.kind) ? listKindForElement(element) : typ.kind, element });
+  }
+  if (typ.fields === undefined) return typ;
+  return typ.replace({ fields: new Map([...typ.fields].map(([name, field]) => [name, nothingAsAny(field)])) });
+}
+
+/**
+ * The `Typing` of a site whose references `refType` types as narrowed and `declared` as declared.
+ * With `emptyIsAny`, a value that holds nothing has an unknown type, but for a literal `null`.
+ */
+function siteTyping(refType: RefType, declared: RefType, typeFn: TypeFn | null, emptyIsAny: boolean): Typing {
   const fn = typeFn ?? (() => null);
+  const known = (typ: Type | null) => (typ !== null && emptyIsAny ? nothingAsAny(typ) : typ);
+  const typeOf = (node: ExprNode, scope: Scope) => {
+    const typ = argumentType(node, (path) => known(refType(path)), fn, scope.vars);
+    return node instanceof Tree ? known(typ) : typ;
+  };
+  const drawsOnNothing = (node: ExprNode, scope: Scope) => {
+    if (!emptyIsAny || !(node instanceof Tree)) return false;
+    if (node.data === "comp_var" && scope.drawn.has(String(node.children[0]))) return true;
+    return hasNothing(argumentType(node, refType, fn, scope.vars));
+  };
+  const ofUnknownKind = (typ: Type | null) => typ === null || valueKinds(typ) === null;
   const declaredOf = (node: ExprNode, scope: Scope) => inferExprType(node, declared, fn, scope.declared);
+  /** The declared dict type of a dict-typed operand, and the kinds its value may have; `null` when unknown. */
+  const operand = (node: ExprNode, scope: Scope) => {
+    const typ = isNamedOperand(node) ? declaredOf(node, scope) : null;
+    if (!isDictType(typ)) return null;
+    const narrowed = typeOf(node, scope);
+    return { typ, kinds: narrowed && valueKinds(narrowed) };
+  };
   return {
-    typeOf: (node, scope) => argumentType(node, refType, fn, scope.vars),
+    typeOf,
     declaredOf,
     dictOf: (node, scope) => {
-      const typ = isNamedOperand(node) ? declaredOf(node, scope) : null;
-      return isDictType(typ) ? typ : null;
+      const found = operand(node, scope);
+      return found?.kinds && !found.kinds.has("list") && !found.kinds.has("str") ? found.typ : null;
     },
+    mayBeDict: (node, scope) =>
+      operand(node, scope)?.kinds === null ||
+      (isNamedOperand(node) && drawsOnNothing(node, scope) && ofUnknownKind(typeOf(node, scope))),
+    drawsOnNothing,
   };
 }
 
@@ -334,10 +405,14 @@ function visitScoped(
     const [target, iterable] = clause.children as [Token, ExprNode];
     visitScoped(iterable, typing, visit, scope);
     const name = String(target);
+    const outer = scope;
+    const parts = iterable instanceof Tree ? [...iterSubtreesTopdown(iterable)] : [];
+    const draws = parts.some((part) => typing.drawsOnNothing(part, outer));
     scope = {
       vars: new Map(scope.vars).set(name, elementType(typing.typeOf(iterable, scope))),
       declared: new Map(scope.declared).set(name, elementType(typing.declaredOf(iterable, scope))),
       iterables: new Map(scope.iterables).set(name, iterable),
+      drawn: draws ? new Set([...scope.drawn, name]) : scope.drawn,
     };
   }
   visitScoped(tree.children[0]!, typing, visit, scope);

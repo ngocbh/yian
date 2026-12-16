@@ -53,6 +53,7 @@ export {
   rewriteExprRefs,
   splitReference,
   stepsText,
+  surelyDeclaredAt,
 } from "./expressions.ts";
 export type { DeclaredTypes, RefRename, RefRenamed, RefStep, RootResolver } from "./expressions.ts";
 export { parseExpr } from "./grammar.ts";

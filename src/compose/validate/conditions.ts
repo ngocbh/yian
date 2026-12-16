@@ -5,8 +5,9 @@
  *
  * A reference has the type run time reads it with (`compile/declared_types`), or a narrower one the
  * CASE routing its node proves. So a part is refused only when run time would refuse every value it
- * may have, and a value is a dict here exactly when it is one at run time. A value load knows only
- * as null, such as an option that is switched off, may be of any kind: a null check guards its reads.
+ * may have, and a value is a dict here exactly when it is one at run time. A value that is always
+ * null, `[]` or `{}`, such as an option that is switched off, may be of any kind: a check that it
+ * holds something guards its reads.
  *
  * It runs on the compiled flow, whose contracts, wiring and type tables are final: run time keeps
  * the types it derives from them.
@@ -23,14 +24,16 @@ import { type DeclaredTypes, exprRefs, localDeclared, surelyDeclaredAt } from ".
 import type { ExprNode } from "../../expr/grammar.ts";
 import type { Node } from "../../nodes/base.ts";
 import { CallNode } from "../../nodes/call/node.ts";
-import { type OutputContract, outputContractType } from "../../nodes/contracts.ts";
+import { type Binding, type OutputContract, outputContractType, ValueTemplate } from "../../nodes/contracts.ts";
 import { LoopNode } from "../../nodes/loop/node.ts";
 import { poolRootLength } from "../../typesys/pool.ts";
-import { ValueKind } from "../../typesys/values.ts";
+import { isList, isRecord, Type, ValueKind } from "../../typesys/values.ts";
 import type { LoadDiagnostics } from "../helpers/errors.ts";
 import { builtinArgumentErrors, type RefType, subscriptErrors } from "./constructors.ts";
 import type { Narrowing } from "./narrowing.ts";
 import type { LocalInput } from "./typed_bindings.ts";
+
+const NULL = Type.scalar(ValueKind.NONE);
 
 /** One condition of a flow: a searched `when:`, a LOOP's `while:` or `until:`, or an assert. */
 export interface Condition {
@@ -137,7 +140,22 @@ function evaluations(
       ),
     ];
   }
-  return [evaluation(declared, local(bound))];
+  // Load has no type for an authored `[]`, which holds nothing.
+  const own = local(bound);
+  return [evaluation(declared, (path) => own(path) ?? (bindsEmptyList(flow.wiring.get(node.id), path) ? NULL : null))];
+}
+
+/**
+ * Whether a node's `wiring` binds an authored `[]`, or a list of such lists, at `path`: the name of
+ * an input, and fields in it.
+ */
+function bindsEmptyList(wiring: ReadonlyMap<string, Binding> | undefined, path: string): boolean {
+  const [name, ...fields] = path.split(".") as [string, ...string[]];
+  const source = wiring?.get(name)?.source;
+  let value = source instanceof ValueTemplate ? source.value : source;
+  for (const field of fields) value = isRecord(value) ? value[field] : undefined;
+  const isEmpty = (item: unknown): boolean => isList(item) && item.every(isEmpty);
+  return isEmpty(value);
 }
 
 /**

@@ -66,7 +66,7 @@ import type { JsonObject } from "../../src/typesys/json.ts";
 import { typeFor } from "../../src/typesys/types.ts";
 import { inboxType, Type, type ValueRecord, ValueKind } from "../../src/typesys/values.ts";
 import { inboxEngine } from "../helpers/inbox_fixtures.ts";
-import { crashAfter, graph, interruptible, NO_ENV, rejected, serving } from "../helpers/run_state_fixtures.ts";
+import { crashAfter, deepArguments, graph, interruptible, NO_ENV, rejected, serving } from "../helpers/run_state_fixtures.ts";
 
 beforeEach(() => install({ ...BUILTIN, modelRetries: 0 }));
 afterEach(forget);
@@ -673,24 +673,6 @@ test("an interrupt after the reader finished records an empty Stop and stops not
   const record = running!.log.records().find(({ seq }) => seq === seqs[0])!.record as InterruptedRecord;
   expect([...record.nodes]).toEqual([]);
   expect(shown(model.requests[1]!.messages).at(-1)).toEqual(["user", "summarize: chat done"]);
-});
-
-test("a too-deep tool call fails the node even with the interrupt pending", async () => {
-  const ran: string[] = [];
-  const lookup = lookupTool((topic) => (ran.push(topic), "found"));
-  const deep = '{"a": '.repeat(100) + '"leaf"' + "}".repeat(100);
-  const call = new ToolCallPart({ id: "call-1", name: "lookup", arguments: null, rawArguments: `{"x": ${deep}}` });
-  const model = new ScriptedModel(
-    [new Response({ message: new Message({ role: "assistant", parts: [call] }), finishReason: "tool_calls" })],
-    CONFIG,
-  );
-  // Once the whole reply arrived, so the interrupt is pending when the reply is checked.
-  const onEvent = (event: unknown) => void (event instanceof ModelCallFinished && interruptNow());
-  const last = await runEngine(chatFlow({ tools: ["lookup"] }), model, { tools: new ToolSet({ lookup }), onEvent });
-  expect(last).toBeInstanceOf(RunFailed);
-  expect((last as RunFailed).failure.code).toBe("node.execute");
-  expect((last as RunFailed).failure.message).toContain("tool call 'lookup' arguments at x");
-  expect(ran).toEqual([]);
 });
 
 // A LOOP flow whose agent reads a steer inbox: two LOOP turns, each an
@@ -1576,4 +1558,61 @@ test("a reader that honored the Stop before a crash gets no second record when i
   expect(model.requests).toHaveLength(0);
   const stops = readRunLog(log).flatMap(({ record }) => (record instanceof InterruptedRecord ? [[...record.nodes]] : []));
   expect(stops).toEqual([["reply"]]);
+});
+
+test.each([
+  ["are valid", { arguments: { x: 1 } }, { x: 1 }],
+  ["aren't JSON", { arguments: null, rawArguments: "{not json" }, null],
+  ["nest too deep", { arguments: null, rawArguments: deepArguments("x") }, null],
+])("a call whose arguments %s is skipped by a pending interrupt, and a resume from any later record ends the same", async (_, args, shown) => {
+  const flow = await loadFlow(REPLY_FLOW);
+  const ran: string[] = [];
+  const ping = new FunctionTool({
+    name: "ping",
+    description: "Ping.",
+    parametersJsonSchema: { type: "object", properties: {} },
+    execute: () => (ran.push("ping"), "pong"),
+  });
+  const options = (log: string, model: ScriptedModel) => ({ tools: { ping }, models: serving(model), env: NO_ENV, log, runId: "r" });
+  const newLog = (what: string | number) => `${process.env["TMPDIR"] ?? "/tmp"}/yian-agent-skip-${what}-${process.pid}-${Date.now()}.jsonl`;
+  const events: unknown[] = [];
+  const start = (log: string) => {
+    const call = new ToolCallPart({ id: "p-1", name: "ping", ...args });
+    const message = new Message({ role: "assistant", parts: [call] });
+    const model = new ScriptedModel([new Response({ message, finishReason: "tool_calls" })], CONFIG);
+    // Once the whole reply arrived, so the interrupt is pending before the call is checked.
+    const onEvent = (event: unknown) => {
+      events.push(event);
+      if (event instanceof ModelCallFinished) interrupt(log, "notes");
+    };
+    return runFlow(flow, {}, { ...options(log, model), onEvent, llmConfig: CONFIG });
+  };
+  /** What follows the model's reply in the agent's steps. */
+  const afterReply = (log: string) =>
+    readRunLog(log)
+      .flatMap(({ record }) => (record instanceof NodeStepRecord ? [record.step] : []))
+      .filter((step) => step["kind"] !== "llm_config" && step["kind"] !== "model_call");
+  const whole = newLog("whole");
+  const done = await start(whole);
+  expect([done.status, done.output], done.failure?.message).toEqual(["succeeded", null]);
+  const stop = readRunLog(whole).find(({ record }) => record instanceof InterruptedRecord)!.seq;
+  const steps: JsonObject[] = [
+    { kind: "tool_result", call_id: "p-1", output: SKIPPED_TOOL_RESULT, is_error: true, closed: "skipped", started_at: null },
+    { kind: "interrupted", by: BigInt(stop) },
+  ];
+  expect(afterReply(whole)).toEqual(steps);
+  expect(events.flatMap((event) => (event instanceof ToolCallStarted ? [event.arguments] : []))).toEqual([shown]);
+  expect(events.flatMap((event) => (event instanceof ToolCallFinished ? [[event.result, event.error]] : []))).toEqual([[null, "interrupted"]]);
+
+  // Cut after each record from the interrupt's on, and once not at all.
+  const records = readRunLog(whole).length;
+  for (let kept = stop + 1; kept <= records; kept += 1) {
+    const log = kept === records ? whole : newLog(kept);
+    if (kept < records) await crashAfter(kept, () => start(log));
+    const model = new ScriptedModel([], CONFIG);
+    const resumed = await advance(options(log, model));
+    expect([resumed.status, resumed.output, model.requests.length], `cut after ${kept} records`).toEqual(["succeeded", null, 0]);
+    expect(afterReply(log)).toEqual(steps);
+  }
+  expect(ran).toEqual([]);
 });

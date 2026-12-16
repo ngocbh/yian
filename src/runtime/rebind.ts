@@ -50,12 +50,19 @@ export class RebindRefused extends YianRangeError {
   readonly code: RebindRefusal;
   /** The name whose entry was refused; `null` when the whole rebind was. */
   readonly connection: string | null;
+  /**
+   * The ids of the agents at work on `connection`, with those the rebind would let pass: each has started on it and
+   * hasn't ended, nor will it on an interrupt it has. Empty with none, or when `connection` is `null`. An agent yet
+   * to start isn't one, though an interrupt may end its turn too.
+   */
+  readonly atWork: readonly string[];
 
-  /** Hold `code`, the message and `connection`. */
-  constructor(code: RebindRefusal, message: string, connection: string | null = null) {
+  /** Hold `code`, the message, `connection` and `atWork`. */
+  constructor(code: RebindRefusal, message: string, connection: string | null = null, atWork: readonly string[] = []) {
     super(message);
     this.code = code;
     this.connection = connection;
+    this.atWork = Object.freeze([...atWork]);
   }
 }
 
@@ -123,13 +130,15 @@ export function reboundConnections(
   const known = new Set([...state.connections.keys(), ...starting.flatMap(({ name }) => name ?? [])]);
   const rebound: [string, Connection][] = [];
   for (const [name, target] of entries) {
-    if (!known.has(name)) throw unknownName(view, name, known);
+    const holding = started.filter(([, config]) => nameOf(config) === name);
+    const atWork = holding.map(([node]) => node);
+    if (!known.has(name)) throw unknownName(view, name, known, atWork);
     const bound = state.connections.get(name) ?? null;
-    const given = targetOf(view, name, target);
+    const given = targetOf(view, name, target, atWork);
     if (bound !== null && isBound(given, bound)) continue;
     const refuse = (code: RebindRefusal, why: string) =>
-      new RebindRefused(code, `the run can't rebind ${reprText(name)} there: ${why}`, name);
-    for (const [node, config] of started.filter(([, each]) => nameOf(each) === name)) {
+      new RebindRefused(code, `the run can't rebind ${reprText(name)} there: ${why}`, name, atWork);
+    for (const [node, config] of holding) {
       // A start whose models bind no connection recorded its provider alone.
       const on = (config["_connection"] as Connection | null) ?? { provider: config["provider"], method: given.method };
       for (const [code, field] of [["rebind.provider", "provider"], ["rebind.method", "method"]] as const) {
@@ -215,8 +224,8 @@ export function laterStarts(state: RunState, ending: ReadonlySet<string>): (path
   return (path) => path.split("/").some((_, i, segments) => undecided.has(segments.slice(0, i + 1).join("/")));
 }
 
-/** The refusal of `name`, which isn't one of `known`, the names the run can rebind. */
-function unknownName(view: ConnectionView, name: string, known: ReadonlySet<string>): RebindRefused {
+/** The refusal of `name`, which isn't one of `known`, the names the run can rebind, with the agents `atWork` on it. */
+function unknownName(view: ConnectionView, name: string, known: ReadonlySet<string>, atWork: readonly string[]): RebindRefused {
   try {
     view.refuseKey(name);
   } catch (error) {
@@ -226,11 +235,11 @@ function unknownName(view: ConnectionView, name: string, known: ReadonlySet<stri
   const names = [...known].map((each) => reprText(each)).join(", ");
   const can = names === "" ? "it can rebind none" : `it can rebind ${names}`;
   const why = `the run can't rebind ${reprText(name)}: no agent has bound it or is about to; ${can}`;
-  return new RebindRefused("rebind.unknown_name", why, name);
+  return new RebindRefused("rebind.unknown_name", why, name, atWork);
 }
 
-/** Return the connection `target` names in `view`, which `name` is to stand for. */
-function targetOf(view: ConnectionView, name: string, target: string): NamedConnection {
+/** Return the connection `target` names in `view`, which `name` is to stand for; a refusal holds the agents `atWork` on it. */
+function targetOf(view: ConnectionView, name: string, target: string, atWork: readonly string[]): NamedConnection {
   let why = "there is no such connection, or this run or this yian can't use it";
   try {
     const found = isRequestedName(target) ? view.byName(target) : null;
@@ -240,7 +249,7 @@ function targetOf(view: ConnectionView, name: string, target: string): NamedConn
     if (!(error instanceof RangeError)) throw error;
     why = error.message;
   }
-  throw new RebindRefused("rebind.target", `the connection to rebind ${reprText(name)} to can't be used: ${why}`, name);
+  throw new RebindRefused("rebind.target", `the connection to rebind ${reprText(name)} to can't be used: ${why}`, name, atWork);
 }
 
 /** Why `connection` refuses what `config` sets; `null` when it takes it. */

@@ -104,6 +104,16 @@ async function answered(nodes: string[], change: (rig: Rig) => unknown = () => {
   return { rig, first, models, options, flow };
 }
 
+/** The refusal of `advance` with `rebind`, which leaves the log as it was. */
+async function refusal(options: Parameters<typeof advance>[0], rebind: Record<string, string>): Promise<RebindRefused> {
+  const before = readFileSync(options.log, "utf8");
+  const error = await rejected(advance({ ...options, rebind }));
+  expect(error).toBeInstanceOf(RebindRefused);
+  expect(error).toBeInstanceOf(RangeError);
+  expect(readFileSync(options.log, "utf8")).toBe(before);
+  return error as RebindRefused;
+}
+
 /** Expect `advance` with `rebind` to be refused with `code`, the log as it was and no value of `rebind` in the message; return that. */
 async function refused(
   rig: Rig,
@@ -113,13 +123,10 @@ async function refused(
   // The name whose entry is refused: none for a name no run can ask for, or for the whole rebind.
   name = code === "rebind.name" || code === "rebind.models" ? null : Object.keys(rebind)[0]!,
 ): Promise<string> {
-  const before = rig.text();
-  const error = await rejected(advance({ ...options, rebind }));
-  expect(error).toBeInstanceOf(RebindRefused);
-  expect(error).toBeInstanceOf(RangeError);
-  const { message, code: given, connection } = error as RebindRefused;
+  const { message, code: given, connection, atWork } = await refusal(options, rebind);
   expect([given, message, connection]).toEqual([code, message, name]);
-  expect(rig.text()).toBe(before);
+  // One at work that the message names is among those listed.
+  for (const [, node] of message.matchAll(/node '([^']+)' is in the middle of/g)) expect(atWork).toContain(node!);
   return message;
 }
 
@@ -1207,12 +1214,173 @@ describe("an agent still at work on the connection", () => {
   });
 });
 
+describe("the agents at work on the name, which a refusal lists", () => {
+  const asksUser = callReply(["ask_user", { question: "Go?" }, "call_1"]);
+  /** An agent that asks the user on the connection `name`, steered by `inbox`. */
+  const asks = (id: string, name: string, inbox = "one", more = "model: m-x") =>
+    `${id}: {kind: agent, prompt: hi, tools: [ask_user], steer_inbox: "\${input.${inbox}}", llm_config: {connection: ${name}, ${more}}, output: !Optional(str) }`;
+
+  /**
+   * A run of `nodes`, with the inboxes `one` and `two`, until nothing more can move. Each agent asks the user once,
+   * and one whose model is named `ends` just ends. `add` saves the connections it starts with.
+   */
+  async function asked(nodes: string[], add: (rig: Rig) => unknown) {
+    const rig = new Rig();
+    await add(rig);
+    const createModel: ModelAccess["createModel"] = async ({ provider, model }) =>
+      new ScriptedModel([model === "ends" ? textReply("done") : asksUser], { provider: provider as string, model: model as string });
+    const options = { log: rig.log, env: rig.env, models: { env: rig.env, connections: rig.store, createModel }, tools: { ask_user: async () => pending() } };
+    const flow = await loadFlow(
+      `id: f\nname: f\ninput:\n  one: !Inbox(str)\n  two: !Inbox(str)\nnodes:\n${nodes.map((node) => `  ${node}\n`).join("")}output: !str done\n`,
+    );
+    const { waits } = await runFlow(flow, {}, options);
+    const answer = (node: string) => complete(rig.log, waits.find((each) => each.node === node)!.callId!, { output: "yes" }, { env: rig.env });
+    /** The code and the list of the refusal of `rebind`. */
+    const atWork = async (rebind: Record<string, string>, models: ModelAccess = options.models) => {
+      const { code, atWork: listed } = await refusal({ ...options, models }, rebind);
+      expect(Object.isFrozen(listed)).toBe(true);
+      return [code, ...listed];
+    };
+    return { rig, options, answer, atWork };
+  }
+
+  test("are all that are, whatever the code: not one that has ended, one on another name, or one yet to start", async () => {
+    const { rig, options, answer, atWork } = await asked(
+      [
+        "ended: {kind: agent, prompt: hi, llm_config: {connection: office, model: ends}}",
+        asks("a", "office"),
+        asks("other", "spare"),
+        asks("b", "office", "two"),
+        "go: {kind: call, call: ask, input: {prompt: now?}, output: !str }",
+        'pick: {kind: code, depends_on: [go], output: !str , code: "return \'office\'"}',
+        'next: {kind: agent, prompt: hi, llm_config: {connection: !str "${pick.output}", openrouter: {temperature: 0.5}}}',
+      ],
+      async (at) => {
+        for (const name of ["office", "spare"]) await at.save(name, `sk-${name}`, { provider: "openrouter" });
+      },
+    );
+    await rig.save("claude", "sk-c", { provider: "anthropic" });
+    await rig.save("codex", "sk-d", { provider: "openrouter", model: "codex-x" });
+    rig.vars["OPENROUTER_API_KEY"] = "sk-e";
+    await answer("go");
+    await rejected(advance({ ...options, onEvent: stopAfter("pick") }));
+    expect(await atWork({ office: "claude" })).toEqual(["rebind.provider", "a", "b"]);
+    expect(await atWork({ office: "nope" })).toEqual(["rebind.target", "a", "b"]);
+    expect(await atWork({ office: "codex" })).toEqual(["rebind.block", "a", "b"]);
+    expect(await atWork({ office: "env:OPENROUTER_API_KEY" })).toEqual(["rebind.model", "a", "b"]);
+    expect(await atWork({ spare: "claude" })).toEqual(["rebind.provider", "other"]);
+    // The entry that is refused is the one whose agents are listed.
+    expect(await atWork({ office: "office", spare: "claude" })).toEqual(["rebind.provider", "other"]);
+    expect(await atWork({ never: "office" })).toEqual(["rebind.unknown_name"]);
+    expect(await atWork({ "two words": "office" })).toEqual(["rebind.name"]);
+    const { connections: _, ...own } = options.models;
+    expect(await atWork({ office: "claude" }, own)).toEqual(["rebind.models"]);
+  });
+
+  test("are the rest once one is to end on its interrupt, and the rebind goes through once each is", async () => {
+    const { rig, options, atWork } = await asked([asks("a", "office"), asks("b", "office", "two")], (at) => at.save("office", "sk-a"));
+    await rig.subscribe("plan");
+    const rebind = { office: "plan" };
+    expect(await atWork(rebind)).toEqual(["rebind.method", "a", "b"]);
+    await interrupt(rig.log, "one", { env: rig.env });
+    expect(await atWork(rebind)).toEqual(["rebind.method", "b"]);
+    await interrupt(rig.log, "two", { env: rig.env });
+    expect((await advance({ ...options, rebind })).status).toBe("succeeded");
+    expect(rig.rebound()).toHaveLength(1);
+  });
+
+  test("have those beside the one in the middle of its tool calls with manual thinking", async () => {
+    const add = (at: Rig) => at.save("office", "sk-a", { provider: "anthropic", model: "m-x" });
+    const { rig, options, atWork } = await asked([asks("a", "office"), asks("b", "office", "two", `model: m-x, ${MANUAL}`)], add);
+    await rig.save("spare", "sk-b", { provider: "anthropic" });
+    expect(await atWork({ office: "spare" })).toEqual(["rebind.thinking", "a", "b"]);
+    await interrupt(rig.log, "two", { env: rig.env });
+    expect((await advance({ ...options, rebind: { office: "spare" } })).status).toBe("waiting");
+  });
+
+  test("have one inside another's tool call, which the other's interrupt ends too", async () => {
+    const rig = new Rig();
+    for (const name of ["work", "office"]) await rig.save(name, `sk-${name}`);
+    const models = recording(rig.env, (sent, count) => (count === 1 ? toolReply("sub", '{"v":"z"}') : asksAfterReasoning()));
+    const options = { log: rig.log, env: rig.env, models, tools: { ask_user: async () => pending() } };
+    const flow = await loadFlow(
+      "id: f\nname: f\ninput:\n  notes: !Inbox(str)\ndefs:\n  sub:\n    description: a helper\n    input: {v: !str }\n    nodes:\n" +
+        `      ${asking("x", "{connection: office}")}\n    output: !str \${x.output}\n` +
+        'nodes:\n  c: {kind: agent, prompt: hi, tools: [sub], steer_inbox: "${input.notes}", llm_config: {connection: work}, output: !Optional(str) }\noutput: ${c.output}\n',
+    );
+    await runFlow(flow, {}, options);
+    await replaced["a ChatGPT login"](rig);
+    expect(await refusal(options, { office: "office" })).toMatchObject({ code: "rebind.method", atWork: ["c/sub#0/x"] });
+    await interrupt(rig.log, "notes", { env: rig.env });
+    expect((await advance({ ...options, rebind: { office: "office" } })).status).toBe("succeeded");
+  });
+});
+
+describe("a refusal that lists no agent at work", () => {
+  const none = { code: "rebind.provider", atWork: [] };
+  const rebind = { office: "office" };
+
+  // So a host can't take an empty list to mean that no interrupt helps.
+  test("doesn't last when an interrupt ends the turn that stopped on the old provider", async () => {
+    const { rig, models, options, say } = await chatting(PICK, orClaude(answers("from the key")));
+    const pick = { connection: "office", provider: "openai", model: "gpt-x" };
+    await say("one", null, pick);
+    await replaced["another provider's key"](rig);
+    expect(await rejected(say("two", null, pick))).toBeInstanceOf(ConnectionFault);
+    const refused = await refusal(options, rebind);
+    expect(refused).toMatchObject(none);
+    expect(refused.message).toContain("node 'turns#1/reply' asks for provider openai");
+    expect((await interrupt(rig.log, "notes", { env: rig.env, until: "now" })).nodes).toEqual(["turns#1/reply"]);
+    expect((await advance({ ...options, rebind })).status).toBe("waiting");
+    expect((await say("three", null, { connection: "office", provider: "anthropic", model: "claude-test" })).status).toBe("succeeded");
+    expect(sentTo(models)).toEqual([["api.openai.com", "sk-a"], ["api.anthropic.com", "sk-c"]]);
+  });
+
+  test("doesn't last when a branch leaves out the agent that asks for the old provider", async () => {
+    const rig = new Rig();
+    await rig.save("office", "sk-a");
+    const models = recording(rig.env, orClaude(answers("office")));
+    const options = { log: rig.log, env: rig.env, models, tools: { ask: async () => pending() } };
+    const flow = await flowOf(
+      "a: {kind: agent, prompt: hi, llm_config: {connection: office}}",
+      "go: {kind: call, call: ask, depends_on: [a], input: {prompt: now?}, output: !str }",
+      "gate: {kind: case, cases: [{when: \"go.output == 'yes'\", then: fixed}], else: free}",
+      "fixed: {kind: agent, prompt: hi, llm_config: {connection: office}}",
+      'free: {kind: agent, prompt: hi, llm_config: {connection: !str "${a.output}"}}',
+    );
+    const { waits } = await runFlow(flow, {}, options);
+    await replaced["another provider's key"](rig);
+    const refused = await refusal(options, rebind);
+    expect(refused).toMatchObject(none);
+    expect(refused.message).toContain("node 'fixed' asks for provider openai");
+    await complete(rig.log, waits[0]!.callId!, { output: "no" }, { env: rig.env });
+    expect(await rejected(advance(options))).toBeInstanceOf(ConnectionFault);
+    expect((await advance({ ...options, rebind })).output).toBe("from claude");
+  });
+
+  test("lasts for a chat whose provider run start fixed, once its turn is interrupted", async () => {
+    const { rig, options, say } = await chatting("{connection: office}", asksAfterReasoning);
+    await say("one");
+    await replaced["another provider's key"](rig);
+    expect(await refusal(options, rebind)).toMatchObject({ code: "rebind.provider", atWork: ["turns#0/reply"] });
+    await interrupt(rig.log, "notes", { env: rig.env });
+    expect(await refusal(options, rebind)).toMatchObject(none);
+    expect((await advance(options)).status).toBe("waiting");
+    const refused = await refusal(options, rebind);
+    expect(refused).toMatchObject(none);
+    expect(refused.message).toContain("node 'turns/reply' asks for provider openai");
+  });
+});
+
 test("an agent in flight that started on a host's own model holds the name to its provider alone", async () => {
   const rig = new Rig();
   const own = new ScriptedModel([callReply(["ask_user", { question: "Go?" }, "call_1"])], { provider: "openai", model: "gpt-x" });
   const options = { log: rig.log, env: rig.env, tools: { ask_user: async () => pending() } };
   const { waits } = await runFlow(await flowOf(asking("a", "{connection: office, provider: openai, model: gpt-x}")), {}, { ...options, models: serving(own) });
   expect(rig.steps("llm_config").map((step) => step["effective_llm_config"]["_connection"])).toEqual([null]);
+  // Nothing has bound the name, and while its question is open the agent doesn't ask for it again.
+  const bindable = { ...options, models: recording(rig.env, answers("done")) };
+  expect(await refusal(bindable, { office: "office" })).toMatchObject({ code: "rebind.unknown_name", atWork: ["a"] });
   await complete(rig.log, waits[0]!.callId!, { output: "yes" }, { env: rig.env });
   await rig.subscribe("plan");
   await rig.save("claude", "sk-c", { provider: "anthropic", model: "claude-test" });

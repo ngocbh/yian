@@ -86,7 +86,7 @@ test("the bundled chat loads, with two Inbox(Message) inputs and its optional on
   expect(inputs.slice(0, 3)).toEqual([
     ["flow", "Optional(str)", false],
     ["focus", "Optional(str)", false],
-    ["model", 'Optional({"connection":str,"model":str})', false],
+    ["model", 'Optional({"connection":str,"model":str,"provider":Optional(str)})', false],
   ]);
   expect([inputs[3]![0], inputs[3]![2]]).toEqual(["transcript", false]);
 });
@@ -362,7 +362,7 @@ test("a transcript and a model given at the start seed the chat's first reply", 
         ],
       ],
     };
-    const chosen = { connection: OPENAI, model: "gpt-5.5" };
+    const chosen = { connection: OPENAI, provider: "openai", model: "gpt-5.5" };
     // A chat going on from a named one keeps its name: no call names it again.
     const inputs = { flow: null, focus: null, transcript, model: chosen, title: "Ada's flow" };
     expect((await runFlow(flow, inputs, { ...options, llmConfig, log })).status).toBe("waiting");
@@ -621,7 +621,11 @@ test(
   20_000,
 );
 
-test("after a /model choice, compaction folds the history on the chosen model", async () => {
+test.each([
+  ["with its provider", { provider: "openai" }, { provider: "openai" }],
+  ["of an older chat, with none", {}, {}],
+  ["with one that isn't text, as if with none", { provider: 7 }, {}],
+])("after a /model choice %s, the summary, the reply and the name are asked of the chosen model", async (_, given, asked) => {
   // Five turns, one more than compaction keeps, over the budget.
   const big = "x".repeat(9_000);
   const history = Array.from({ length: 5 }, () => [
@@ -632,12 +636,16 @@ test("after a /model choice, compaction folds the history on the chosen model", 
   const run = await chatFlowRun(replies, { transcript: { summary: "", history } });
   try {
     // A turn of only the choice answers nothing, so it compacts nothing.
-    await run.turn(chose(OPENAI, "gpt-5.5"));
+    await run.turn(acted("/model", { connection: OPENAI, model: "gpt-5.5", ...given }));
     expect(run.built()).toEqual([]);
     // The turn that answers folds the oldest turn first, then replies, then names the chat.
     await run.turn(said("hi"));
     expect(run.built()).toEqual(Array(3).fill(`${OPENAI}/gpt-5.5`));
     expect(run.model.requests[0]!.messages[0]!.text()).toContain("running summary");
+    const configs = readRunLog(run.log).flatMap(({ record }) =>
+      record instanceof NodeStepRecord && record.step["kind"] === "llm_config" ? [record.step["layered_llm_config"]] : [],
+    );
+    expect(configs).toEqual(Array(3).fill({ connection: OPENAI, ...asked, model: "gpt-5.5" }));
   } finally {
     run.done();
   }

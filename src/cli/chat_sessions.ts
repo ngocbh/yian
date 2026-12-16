@@ -52,6 +52,8 @@ export function chatOf(runId: string): string {
 /** A model the assistant's replies use, and the name of the connection they call it on. */
 export interface ModelChoice {
   readonly connection: string;
+  /** The connection's provider as the model was chosen; absent when it isn't known, as from an older chat's log. */
+  readonly provider?: string;
   readonly model: string;
 }
 
@@ -65,10 +67,10 @@ const MODEL_TOOL = "/model";
 
 /**
  * The message `/model` sends to the chat's inbox for `choice`: `person`'s action, its arguments
- * the connection and model.
+ * the connection, its provider and the model.
  */
-export function modelMessage(choice: ModelChoice, person: string): Record<string, unknown> {
-  const chosen = { connection: choice.connection, model: choice.model };
+export function modelMessage({ connection, provider, model }: ModelChoice, person: string): Record<string, unknown> {
+  const chosen = { connection, ...(provider !== undefined && { provider }), model };
   return { role: "user", author: person, parts: [{ type: "action", tool: MODEL_TOOL, arguments: chosen }] };
 }
 
@@ -152,10 +154,11 @@ export function spokenCount(history: unknown): number {
   return history.flat().filter(spoken).length;
 }
 
-/** The choice a recorded `{connection, model}` is, or null for anything else. */
+/** The choice a recorded `{connection, provider, model}` is, the provider absent in older logs; null for anything else. */
 function recordedModel(recorded: unknown): ModelChoice | null {
-  const { connection, model } = (recorded ?? {}) as { connection?: unknown; model?: unknown };
-  return typeof connection === "string" && typeof model === "string" ? { connection, model } : null;
+  const { connection, provider, model } = (recorded ?? {}) as Record<string, unknown>;
+  if (typeof connection !== "string" || typeof model !== "string") return null;
+  return { connection, ...(typeof provider === "string" && { provider }), model };
 }
 
 /** Where a record the cheap pass over a log found sits, so it can be read alone. */

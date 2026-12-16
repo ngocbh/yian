@@ -124,7 +124,7 @@ async function chatRun(
 }
 
 test("a model message is the person's /model action, reads back as its choice, and no other message does", () => {
-  const choice = { connection: "work", model: "gpt-5.5" };
+  const choice = { connection: "work", provider: "openai", model: "gpt-5.5" };
   expect(modelMessage(choice, "Ada")).toEqual({
     role: "user",
     author: "Ada",
@@ -144,6 +144,12 @@ test("a model message is the person's /model action, reads back as its choice, a
   expect(chosenModel(action({ tool: "/model", arguments: { connection: "a" } }), "Ada")).toBeNull();
   expect(chosenModel(action({ tool: "/model", arguments: { provider: "a", model: "b" } }), "Ada")).toBeNull();
   expect(chosenModel(action({ tool: "/model" }), "Ada")).toBeNull();
+  // An older chat's log has no provider; one that isn't text is none.
+  const older = { connection: "work", model: "gpt-5.5" };
+  expect(modelMessage(older, "Ada")["parts"]).toEqual([{ type: "action", tool: "/model", arguments: older }]);
+  for (const provider of [undefined, null, 7]) {
+    expect(chosenModel(action({ tool: "/model", arguments: { ...older, provider } }), "Ada")).toEqual(older);
+  }
   // A name with a space or a newline goes through whole.
   const odd = { connection: "local", model: "my model\nv2" };
   expect(chosenModel(modelMessage(odd, "Ada"), "Ada")).toEqual(odd);

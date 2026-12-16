@@ -1761,14 +1761,22 @@ describe("ConnectionStore", () => {
         await sweep(store);
         expect(all.filter((path) => !fs.existsSync(path))).toEqual([ended]);
 
-        // An hour after anything touched them, those that can't be told go too, and no running one.
+        // An hour from when anything touched them, those that can't be told go too, and no running one. A folder
+        // dated ahead goes as well: its key would stay until that time came.
         for (const path of [...unknown, ...running]) fs.utimesSync(path, minutesAgo(61), minutesAgo(61));
-        const recent = unknown[0]!;
+        const [recent, soon, ahead] = unknown as [string, string, string];
         fs.utimesSync(recent, minutesAgo(59), minutesAgo(59));
+        fs.utimesSync(soon, minutesAgo(-59), minutesAgo(-59));
+        for (const path of [ahead, own.path]) fs.utimesSync(path, minutesAgo(-61), minutesAgo(-61));
         await sweep(store);
-        expect(all.filter((path) => fs.existsSync(path))).toEqual([recent, ...running]);
+        expect(all.filter((path) => fs.existsSync(path))).toEqual([recent, soon, ...running]);
         // A sweep here reads this process's own lock, and doesn't let go of it.
-        expect(seenElsewhere()).toEqual({ [recent]: "unknown", [own.path]: "running", [other.path]: "running" });
+        expect(seenElsewhere()).toEqual({
+          [recent]: "unknown",
+          [soon]: "unknown",
+          [own.path]: "running",
+          [other.path]: "running",
+        });
       } finally {
         own.remove();
         await other.kill("SIGKILL");
@@ -1865,8 +1873,8 @@ describe("ConnectionStore", () => {
   interface Disk {
     /** `process.platform`. */
     readonly platform?: string;
-    /** What Linux's `statfs` calls the store's disk. */
-    readonly type?: number;
+    /** What Linux's table of mounts calls the store's disk: `""` where it has no such mount, `null` where it can't be read. */
+    readonly mount?: string | null;
     /** The device the store's folder is on. */
     readonly dev?: number;
     /** What Linux calls this boot; `null` where that can't be read. */
@@ -1877,7 +1885,11 @@ describe("ConnectionStore", () => {
 
   /** Run `act` as on a machine that has the store's folder on `disk`. */
   function onDisk<T>(disk: Disk, act: () => T): T {
-    const { platform = "linux", type = 0, dev = 7, boot = BOOT, devices = {} } = disk;
+    const { platform = "linux", mount = "", dev = 7, boot = BOOT, devices = {} } = disk;
+    // The store's mount is 99. Its line gives another device than its folders have, as a Btrfs volume's does.
+    const others = ["9 1 8:1 / / rw - ext4 /dev/sda1 rw", "990 9 0:7 / /mnt rw - ext4 /dev/sda2 rw"];
+    const ours = mount === "" ? [] : [`99 9 0:6 / /mnt/a rw,relatime shared:1 master:2 - ${mount} a rw,access=client`];
+    const table = [...others, ...ours, ""].join("\n");
     const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
     const missing = () => Object.assign(new Error("ENOENT"), { code: "ENOENT" });
     type Any = (...args: unknown[]) => unknown;
@@ -1887,7 +1899,8 @@ describe("ConnectionStore", () => {
       return spyOn(fs, name as "statSync").mockImplementation(as as never);
     };
     const spies = [
-      spyOn(fs, "statfsSync").mockImplementation((() => ({ type })) as never),
+      // Always ext4's number: for a 9p share, which is another machine's disk, Linux gives what that machine sent.
+      spyOn(fs, "statfsSync").mockImplementation((() => ({ type: 0xef53 })) as never),
       faked("statSync", (path) => {
         if (path === join(tmp, "auth")) return { dev };
         if (!path.startsWith("/dev/")) return undefined;
@@ -1895,9 +1908,13 @@ describe("ConnectionStore", () => {
         return { rdev, isBlockDevice: () => block };
       }),
       faked("readFileSync", (path) => {
-        if (path !== "/proc/sys/kernel/random/boot_id") return undefined;
-        if (boot === null) throw missing();
-        return `${boot}\n`;
+        if (path.startsWith("/proc/self/fdinfo/")) return "pos:\t0\nflags:\t0100000\nmnt_id:\t99\n";
+        const texts: Record<string, string | null> = {
+          "/proc/self/mountinfo": mount === null ? null : table,
+          "/proc/sys/kernel/random/boot_id": boot === null ? null : `${boot}\n`,
+        };
+        if (texts[path] === null) throw missing();
+        return texts[path];
       }),
       faked("readdirSync", (path) => {
         if (path !== "/dev") return undefined;
@@ -1917,25 +1934,22 @@ describe("ConnectionStore", () => {
   const MAC = { platform: "darwin", dev: 16_777_234 };
   const DISKS = { null: [50_331_650, false], disk3: [16_777_230, true], disk3s5: [16_777_234, true], rdisk3s5: [16_777_299, false] } as const;
   test.each([
-    ["ext4", { type: 0xef53 }, "disk"],
-    ["XFS", { type: 0x58465342 }, "disk"],
-    ["Btrfs", { type: 0x9123683e }, "disk"],
-    ["F2FS", { type: 0xf2f52010 }, "disk"],
-    ["ZFS", { type: 0x2fc12fc1 }, "disk"],
-    ["NFS", { type: 0x6969 }, `${BOOT}-7`],
-    ["GPFS", { type: 0x47504653 }, `${BOOT}-7`],
-    ["FUSE", { type: 0x65735546 }, `${BOOT}-7`],
-    ["9p, as a virtual machine's shared folder", { type: 0x01021997 }, `${BOOT}-7`],
-    // Over another folder, whose own file isn't the one a lock here is on.
-    ["overlayfs", { type: 0x794c7630 }, `${BOOT}-7`],
-    ["NFS, where the boot can't be read", { type: 0x6969, boot: null }, "unknown"],
-    ["NFS, where the boot is no UUID", { type: 0x6969, boot: "../../x" }, "unknown"],
+    ...["ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "zfs"].map((mount) => [mount, { mount }, "disk"]),
+    ...["nfs4", "gpfs", "fuse.sshfs", "fuseblk", "virtiofs", "9p", "overlay", "ecryptfs"].map((mount) => [
+      mount,
+      { mount },
+      `${BOOT}-7`,
+    ]),
+    ["a disk that the table of mounts leaves out", {}, `${BOOT}-7`],
+    ["ext4, where the table of mounts can't be read", { mount: null }, "unknown"],
+    ["NFS, where the boot can't be read", { mount: "nfs4", boot: null }, "unknown"],
+    ["NFS, where the boot is no UUID", { mount: "nfs4", boot: "../../x" }, "unknown"],
     ["a Mac's disk", { ...MAC, devices: DISKS }, "disk"],
     ["a Mac's network disk", { ...MAC, dev: 788_529_154, devices: DISKS }, "unknown"],
     ["a Mac whose /dev can't be read", { ...MAC, devices: null }, "unknown"],
     ["a Mac where only a device of characters has the number", { ...MAC, devices: { disk3s5: [16_777_234, false] } }, "unknown"],
     ["a Mac where a device that is no disk has the number", { ...MAC, devices: { other: [16_777_234, true] } }, "unknown"],
-    ["another system", { platform: "freebsd", type: 0xef53 }, "unknown"],
+    ["another system", { platform: "freebsd", mount: "ext4" }, "unknown"],
   ] as [string, Disk, string][])("on %s, the lock's name says who sees it, and a free one shows only them that its sign-in ended", (_, disk, reach) => {
     const store = new ConnectionStore(file);
     const name = onDisk(disk, () => {
@@ -1953,7 +1967,7 @@ describe("ConnectionStore", () => {
     const ended = reach === "disk" ? [true, true, true] : [reach !== "unknown", false, false];
     expect(seen).toEqual(ended.map((yes) => [yes ? "ended" : "unknown"]));
     // A machine that serves this disk to others, or one it is served to, sees another kind of disk.
-    expect(as(reach === "disk" ? { platform: "linux", type: 0x6969 } : { platform: "linux", type: 0xef53 })).toEqual(["unknown"]);
+    expect(as({ platform: "linux", mount: reach === "disk" ? "nfs4" : "ext4" })).toEqual(["unknown"]);
     expect(fs.existsSync(path)).toBe(true);
   });
 
@@ -2037,6 +2051,18 @@ describe("ConnectionStore", () => {
     second.remove();
     expect(removeEndedLoginFolders(store)).toBe(1);
     expect(states()).toEqual({});
+  });
+
+  test("remove takes a link at its folder's path, and nothing that the link names", () => {
+    const made = makeLoginFolder(new ConnectionStore(file));
+    const [aside, mine] = [join(tmp, "aside"), join(tmp, "mine")];
+    fs.renameSync(made.path, aside);
+    const lock = join(aside, fs.readdirSync(aside)[0]!);
+    fs.mkdirSync(mine);
+    fs.writeFileSync(join(mine, "keep"), "mine");
+    fs.symlinkSync(mine, made.path);
+    made.remove();
+    expect([fs.readdirSync(join(tmp, "auth")), fs.readdirSync(mine), isLocked(lock)]).toEqual([[], ["keep"], false]);
   });
 
   test("a lock that can't be taken fails the sign-in, and leaves no folder", () => {

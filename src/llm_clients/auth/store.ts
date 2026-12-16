@@ -441,16 +441,27 @@ function spacedJson(value: unknown): string {
   return `{${entries.map(([key, item]) => `${spacedJson(key)}: ${spacedJson(item)}`).join(", ")}}`;
 }
 
-/** What Linux's `statfs` calls the disks that one machine mounts at a time: ext2 to ext4, XFS, Btrfs, F2FS and ZFS. */
-const OWN_DISKS: readonly number[] = [0xef53, 0x58465342, 0x9123683e, 0xf2f52010, 0x2fc12fc1];
+/** The disks, as Linux names them, that one machine mounts at a time. */
+const OWN_DISKS: readonly string[] = ["ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "zfs"];
 
 /**
- * Return a name for the processes that see each other's locks on the files in `folder`: where two get the same
- * name, a lock that one finds free isn't held by the other. It is `disk` on a disk that one machine mounts at a
- * time, since whatever held a lock there before ended with its boot. On any other disk of Linux, whose locks may
- * not reach the other machines that mount it, it is this boot and the disk's device. `null` where neither shows.
+ * Return what Linux's table of mounts calls the disk of the folder open as `fd`, or `undefined` if the table leaves
+ * it out. `statfs` won't do: of a 9p share, it gives the kind of disk that the machine which shares it has.
  */
-function lockReach(folder: string): string | null {
+function mountKind(fd: number): string | undefined {
+  const mount = /^mnt_id:\s*(\d+)$/m.exec(fs.readFileSync(`/proc/self/fdinfo/${fd}`, "utf8"))?.[1];
+  const table = fs.readFileSync("/proc/self/mountinfo", "utf8").split("\n");
+  // "ID PARENT DEVICE ROOT POINT OPTIONS [TAG ...] - KIND SOURCE OPTIONS". A Btrfs folder's device isn't in it.
+  return table.find((line) => line.startsWith(`${mount} `))?.split(" - ")[1]?.split(" ")[0];
+}
+
+/**
+ * Return a name for the processes that see each other's locks on the files in `folder`, open as `fd`: where two get
+ * the same name, a lock that one finds free isn't held by the other. It is `disk` on a disk that one machine mounts
+ * at a time, since whatever held a lock there before ended with its boot. On any other disk of Linux, whose locks
+ * may not reach the other machines that mount it, it is this boot and the disk's device. `null` where neither shows.
+ */
+function lockReach(folder: string, fd: number): string | null {
   try {
     const { dev } = fs.statSync(folder);
     if (process.platform === "darwin") {
@@ -459,7 +470,7 @@ function lockReach(folder: string): string | null {
       return infos.some((info) => info.isBlockDevice() && info.rdev === dev) ? "disk" : null;
     }
     if (process.platform !== "linux") return null;
-    if (OWN_DISKS.includes(fs.statfsSync(folder).type)) return "disk";
+    if (OWN_DISKS.includes(mountKind(fd) ?? "")) return "disk";
     const boot = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
     return /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(boot) ? `${boot}-${dev}` : null;
   } catch {
@@ -770,11 +781,11 @@ class PrivateFile {
     }
   }
 
-  /** Make the private folder of a sign-in to this store, holding only its lock, which this process holds. */
-  loginFolder(): LoginFolder {
+  /** Make the private folder of a sign-in to this store in `directory`, holding only its lock, which this process holds. */
+  loginFolder(directory: Directory): LoginFolder {
     const parent = dirname(this.path);
     const path = access(() => fs.mkdtempSync(join(parent, this.#login)));
-    const name = loginLock(lockReach(parent));
+    const name = loginLock(lockReach(parent, directory.fd));
     let lock: FileLock | undefined;
     try {
       lock = lockFile(join(path, "new.lock"), { private: true });
@@ -803,8 +814,9 @@ class PrivateFile {
     const remove = () => {
       clearInterval(touched);
       try {
-        // The login goes first, while the folder still reads as a running sign-in's.
-        for (const entry of fs.existsSync(path) ? fs.readdirSync(path) : []) {
+        // The login goes first, while the folder still reads as a running sign-in's. What a link there names stays.
+        const folder = fs.lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+        for (const entry of folder ? fs.readdirSync(path) : []) {
           if (entry !== name) fs.rmSync(join(path, entry), { recursive: true, force: true });
         }
       } finally {
@@ -827,7 +839,7 @@ class PrivateFile {
     // The whole name `mkdtemp` gives, so no folder of a user's own counts.
     const ours = (name: string) => name.startsWith(this.#login) && /^[A-Za-z0-9]{6}$/.test(name.slice(this.#login.length));
     const names = access(() => fs.readdirSync(parent)).filter(ours).sort(compareCodeUnits);
-    const here = names.length > 0 ? lockReach(parent) : null;
+    const here = names.length > 0 ? lockReach(parent, directory.fd) : null;
     return names.flatMap((name): LoginFolderInfo[] => {
       const path = join(parent, name);
       try {
@@ -852,8 +864,10 @@ class PrivateFile {
     } catch {
       // A lock that can't be read shows nothing.
     }
-    // One being made, an older yian's, or another machine's, whose lock may not reach this one.
-    return this.scheduler.now() - touched >= LOGIN_LEFT_MS ? "ended" : "unknown";
+    // One being made, an older yian's, or another machine's, whose lock may not reach this one. A time ahead of now
+    // counts as one behind it does, or its key would stay until then. So where two machines share a disk and their
+    // clocks are over an hour apart, either way, one can end the other's running sign-in.
+    return Math.abs(this.scheduler.now() - touched) >= LOGIN_LEFT_MS ? "ended" : "unknown";
   }
 
   /**
@@ -1243,7 +1257,7 @@ export function makeLoginFolder(store: ConnectionStore): LoginFolder {
   const directory = file.openDirectory(true)!;
   try {
     file.sweepLogins(directory);
-    return file.loginFolder();
+    return file.loginFolder(directory);
   } finally {
     closeFd(directory.fd);
   }
@@ -1714,8 +1728,8 @@ export class ConnectionStore {
   }
 
   /**
-   * Delete the whole store, the temporaries that crashed writes left, and any login a sign-in holds
-   * beside it until it is checked, without reading them: the way out of a version 1 or damaged file.
+   * Delete the whole store, the temporaries that crashed writes left, and any login a sign-in, running
+   * or not, holds beside it, without reading them: the way out of a version 1 or damaged file.
    * Every lock file stays, so a waiter and a newcomer never lock different files. Creates nothing
    * when there is no store.
    *

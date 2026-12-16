@@ -279,15 +279,17 @@ const removed = removeEndedLoginFolders(connections); // how many went
 
 Neither shows what a folder holds. A folder's `state` is:
 
-- `running` while its lock is held. Only `yian connection remove --all` removes it then.
-- `ended` once its lock is free. On a disk that only one machine mounts, that shows at once, after a
-  restart too.
-- `unknown` where a free lock shows nothing, until nothing has touched the folder for an hour; then it
-  reads `ended`. A running sign-in touches its folder every ten minutes.
-  - A network disk's locks may not reach other machines, so there a free lock counts only on the machine
-    that made the folder, and only until it restarts. After a restart, a killed sign-in's folder on a
-    network disk still waits for the hour, as another machine's does.
-  - So does a folder an older yian made, which has no lock.
+- `running` while its lock is held. Only `connections.delete()`, as `yian connection remove --all` calls,
+  removes it then.
+- `ended` once its lock is free, where that shows that the sign-in ended:
+  - On a Mac's own disk, and on ext2 to ext4, XFS, Btrfs, F2FS and ZFS on Linux: always.
+  - On any other disk on Linux: on the machine that made the folder, until it restarts.
+- `unknown` anywhere else, until nothing has touched the folder for an hour; then it reads `ended`. A
+  running sign-in touches its folder every ten minutes.
+
+So after a restart, a killed sign-in's folder still waits for the hour on a network disk, in a container's
+own root, and in a home folder that eCryptfs or gocryptfs encrypts. A folder that an older yian made has no
+lock, and always waits for it.
 
 All three throw `AuthError` if the folder of `store` isn't private.
 

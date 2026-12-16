@@ -812,9 +812,9 @@ a [key or a header value yian has](/models/#connections), is refused, as run log
 - The model is checked before anything is saved: the endpoint lists it, or it answers one short
   prompt. Until then the login is in a private folder beside the saved file, which is removed even
   when the check fails or is stopped. If the process is killed, the next sign-in or change to the saved
-  logins removes it. On a network disk, such as a shared home folder, it must be the same machine's:
-  after that machine restarts, or from another one, it goes an hour later. `yian connection remove
-  --all` removes it at once.
+  logins removes it. On some disks, such as a network one or a container's own root, that works only until
+  the machine restarts, and only from that machine: otherwise [it goes an hour
+  later](/embedding/#pass-your-own-connections). `yian connection remove --all` removes it at once.
 - A connection keeps the endpoint it is saved with: runs call that one whatever the provider's
   variable says later, so a key goes only where it was checked.
 - An endpoint sent a key must use `https`; plain `http` works only for `localhost`, `127.0.0.1` and

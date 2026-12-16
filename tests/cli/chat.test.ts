@@ -2133,17 +2133,17 @@ describe("a connection /provider adds during a chat, its calls over HTTP", () =>
   afterEach(() => Promise.all([a.close(), b.close()]));
 
   /**
-   * `yian chat --connection a` on the real model access: `a` is anthropic's, on the stub `a`, and a new
-   * connection's endpoint comes from `variable`, set to `url`.
+   * `yian chat --connection <on>` on the real model access, its environment `vars`, which say a new connection's
+   * endpoint: `a` is anthropic's, on the stub `a`.
    */
-  async function chatOnA(variable: string, url: string) {
-    const environment = (name: string) => (name === variable ? url : homeOnly(name));
+  async function chatOn(on: string, vars: Readonly<Record<string, string>>) {
+    const environment = (name: string) => vars[name] ?? homeOnly(name);
     const store = new ConnectionStore(null, { env: environment });
     const credentials = new ApiKeyCredentials("key-of-a");
     await store.add("a", { provider: "anthropic", credentials, model: "claude-opus-5-5", endpoint: a.url });
     const { io, stdin, stdout, screen } = chatIo({ tty: true, environment });
     const chatting = runChat(io, new AnsweringModel(() => textReply("")), undefined, {
-      options: { connection: "a" },
+      options: { connection: on },
       deps: { models: undefined },
     });
     let seen = 0;
@@ -2156,32 +2156,48 @@ describe("a connection /provider adds during a chat, its calls over HTTP", () =>
     return { chatting, store, type, stdout };
   }
 
-  test(
-    "one of a provider that had no login when the chat started serves the next reply",
-    async () => {
+  const KEY = { OPENAI_API_KEY: "key-of-env" };
+  test.each<[string, string, Readonly<Record<string, string>>, boolean]>([
+    ["had no login, before the first line", "a", {}, false],
+    ["had no login, after a reply", "a", {}, true],
+    ["had only a key in the environment, before the first line", "a", KEY, false],
+    ["had only a key in the environment, after a reply", "a", KEY, true],
+    ["had only a key in the environment, which answered", "env:OPENAI_API_KEY", { ...KEY, YIAN_DEFAULT_MODEL: "gpt-5" }, true],
+  ])(
+    "one of a provider that %s, serves every later reply",
+    async (_, on, vars, replied) => {
       a = await stubProvider(["claude-opus-5-5"], () => anthropicStream("end_turn", textBlock("from a")));
-      b = await stubProvider(["gpt-5"], () => responsesText("from b").join(""));
-      const { chatting, store, type, stdout } = await chatOnA("OPENAI_BASE_URL", `${b.url}/v1`);
-      await type("You:", `hello${ENTER}`);
-      await until(() => stdout().includes("from a"));
+      b = await stubProvider(["gpt-5"], ({ auth }) => responsesText(auth === "Bearer key-of-b" ? "from b" : "from the key").join(""));
+      const { chatting, store, type, stdout } = await chatOn(on, { ...vars, OPENAI_BASE_URL: `${b.url}/v1` });
+      if (replied) {
+        await type("You:", `hello${ENTER}`);
+        await until(() => stdout().includes(on === "a" ? "from a" : "from the key"));
+        // The call that names the chat too.
+        await until(() => (on === "a" ? a : b).calls.length === 2);
+      }
       await type("You:", `/provider${ENTER}`);
       await type("Number (Enter for none):", `1${ENTER}`);
+      // The key's connection, then the choice to add one.
+      if (vars["OPENAI_API_KEY"] !== undefined) await type("Number (Enter for none):", `2${ENTER}`);
       await type("OpenAI authentication method:", DOWN + ENTER);
       await type("openai API key:", `key-of-b${ENTER}`);
       await type("Number (Enter for none):", `1${ENTER}`);
-      const before = a.calls.length;
-      await type("You:", `again${ENTER}`);
-      await until(() => stdout().includes("from b"));
+      const before = [a.calls.length, b.calls.length];
+      expect(b.calls.at(-1)).toEqual({ path: "/v1/models", auth: "Bearer key-of-b", body: null });
+      for (const times of [1, 2]) {
+        await type("You:", `again${ENTER}`);
+        await until(() => stdout().split("from b").length > times);
+      }
       await type("You:", `/exit${ENTER}`);
       const { code, log } = await chatting;
       expect(code).toBe(0);
       expect(store.get("openai")).toMatchObject({ provider: "openai", endpoint: `${b.url}/v1`, model: "gpt-5" });
-      expect(a.calls.slice(before)).toEqual([]);
-      expect(b.calls.map(({ path, auth, body }) => [path, auth, body?.["model"]])).toEqual([
-        ["/v1/models", "Bearer key-of-b", undefined],
-        ["/v1/responses", "Bearer key-of-b", "gpt-5"],
-      ]);
-      expect(readFileSync(log, "utf8")).not.toContain("key-of-b");
+      expect(a.calls.slice(before[0])).toEqual([]);
+      const later = b.calls.slice(before[1]).map(({ path, auth, body }) => `${path} ${auth} ${body?.["model"]}`);
+      expect(later.length).toBeGreaterThanOrEqual(2);
+      expect(new Set(later)).toEqual(new Set(["/v1/responses Bearer key-of-b gpt-5"]));
+      const text = readFileSync(log, "utf8");
+      expect([text.includes("key-of-b"), text.includes("key-of-env")]).toEqual([false, false]);
     },
     TIMEOUT,
   );
@@ -2200,7 +2216,7 @@ describe("a connection /provider adds during a chat, its calls over HTTP", () =>
       b = await stubProvider(["claude-opus-5-5", "claude-sonnet-5-5"], ({ body }) =>
         (body["tools"] === undefined ? undefined : script.shift()) ?? anthropicStream("end_turn", textBlock("from b")),
       );
-      const { chatting, store, type, stdout } = await chatOnA("ANTHROPIC_BASE_URL", b.url);
+      const { chatting, store, type, stdout } = await chatOn("a", { ANTHROPIC_BASE_URL: b.url });
       await type("You:", `/provider${ENTER}`);
       await type("Number (Enter for none):", `${SUPPORTED_LLM_PROVIDERS.indexOf("anthropic") + 1}${ENTER}`);
       // `a`, then the choice to add one.

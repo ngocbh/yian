@@ -35,7 +35,7 @@ import {
   skillsCheck,
 } from "../../src/cli/run.ts";
 import { defaultRunsDir, parseKv } from "../../src/cli/startup.ts";
-import { childCommand, main } from "../../src/cli/index.ts";
+import { childCommand, childStdio, main } from "../../src/cli/index.ts";
 import { LICENSES } from "../../src/cli/licenses.ts";
 import { userMcpConfig } from "../../src/cli/mcp_config.ts";
 import { defaultSkillRoots } from "../../src/compose/skills.ts";
@@ -2732,6 +2732,35 @@ describe("childCommand", () => {
   test("outside a binary, compiled is false", () => {
     expect(compiled).toBe(false);
   });
+});
+
+test.skipIf(process.platform === "win32")("the --json child gets a descriptor that FLOW or --inputs names, and no other", () => {
+  const fd = openSync(file("in.json", "{}"), "r");
+  const path = `/dev/fd/${fd}`;
+  const gets = (...args: string[]) => (childStdio(["run", "--json", ...args]) as unknown[])[fd] === fd;
+  try {
+    for (const args of [[path], ["-q", path], ["--", path], ["f.yaml", "--inputs", path], ["f.yaml", `--inputs=${path}`]]) {
+      expect(gets(...args), args.join(" ")).toBe(true);
+    }
+    for (const args of [
+      ["--input", `q=${path}`],
+      [`--input=q=${path}`],
+      ["-i", `q=${path}`],
+      ["-i", path],
+      ["--log", path],
+      [`--log=${path}`],
+      ["--model", path],
+      ["--fill", `a=${path}`],
+      ["--memory", `notes=${path}`],
+      ["--inputs", `./x${path}`],
+      ["--inputs", `${path}/x`],
+    ]) {
+      expect(gets("f.yaml", ...args), args.join(" ")).toBe(false);
+    }
+  } finally {
+    closeSync(fd);
+  }
+  expect(gets(path), "once it is closed").toBe(false);
 });
 
 describe("the entry's run --json", () => {

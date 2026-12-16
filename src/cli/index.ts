@@ -979,14 +979,18 @@ function isRunJson(args: readonly string[]): boolean {
 }
 
 /**
- * The `run --json` child's descriptors: its fd 3 and fd 4 are pipes, and each pipe the shell made for one
- * of `args`, as `--inputs <(command)`, keeps its number. Bun passes a child no descriptor it isn't told of.
+ * Exported for tests. The `run --json` child's descriptors: its fd 3 and fd 4 are pipes, and one that FLOW or
+ * `--inputs` names in `args`, as the shell does for `<(command)`, keeps its number. Bun passes a child no
+ * descriptor it isn't told of.
  */
-function childStdio(args: readonly string[]): StdioOptions {
+export function childStdio(args: readonly string[]): StdioOptions {
   const stdio: (IOType | number)[] = ["inherit", 2, "inherit", "pipe", "pipe"];
-  for (const arg of args) {
-    const fd = Number(/(?:^|=)\/dev\/fd\/(\d+)$/.exec(arg)?.[1] ?? 0);
+  const valued = COMMANDS["run"]!.spec.options.filter((option) => option.type !== "boolean" && option.name !== "inputs");
+  for (const [i, arg] of args.entries()) {
+    const fd = Number(/^(?:--inputs=)?\/dev\/fd\/(\d+)$/.exec(arg)?.[1] ?? 0);
     if (fd <= LIFELINE_FD || !existsSync(`/dev/fd/${fd}`)) continue;
+    // The value of another option, such as `--log`.
+    if (valued.some(({ name, short }) => [`--${name}`, `-${short}`].includes(args[i - 1]!))) continue;
     while (stdio.length <= fd) stdio.push("ignore");
     stdio[fd] = fd;
   }

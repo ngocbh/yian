@@ -146,6 +146,19 @@ test.each<[string, unknown, ErrorConstructor, RegExp]>([
   expect(() => new ContractOrigins({ entries: entries as never })).toThrow(message);
 });
 
+test("contract origins read a path as often however many paths follow it", () => {
+  const readsOfFirst = (following: number) => {
+    let reads = 0;
+    const first = new Proxy(["a"], { get: (path, key, receiver) => (reads++, Reflect.get(path, key, receiver)) });
+    const rest = Array.from({ length: following }, (_, index) => ["b", index]);
+    new ContractOrigins({ entries: [first, ...rest].map((path) => [path, origin("site")] as const) });
+    return reads;
+  };
+
+  // `!object` entries that each hold the one before twice double the paths at each entry.
+  expect(readsOfFirst(500)).toBe(readsOfFirst(5));
+});
+
 test("contract origins require well-typed structure", () => {
   expect(() => new ContractOrigins({ default: "root" as never })).toThrow(TypeError);
   expect(() => new ContractOrigins({ default: "root" as never })).toThrow(/OriginRef/);

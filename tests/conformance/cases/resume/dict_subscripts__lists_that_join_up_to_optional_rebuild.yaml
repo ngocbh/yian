@@ -1,0 +1,102 @@
+# A child's input, its output and a case's `when:` join lists that differ only in what may be null. Their
+# items still read as one record type: an Optional field left out is null, and len takes a dict field. The
+# run is cut after the child ends, so the resume builds the child's input and output again from the log.
+kind: resume
+flow: |
+  id: p
+  name: p
+  typedefs:
+    Note: {id: str, text: Optional(str), by: "dict(str, int)"}
+    Page: {last: Optional(Note)}
+  input:
+    pages: !list(Page)
+    old: !list(Optional(Note))
+    named: !dict(str;Note)
+  defs:
+    texts:
+      input:
+        seen: !list(Optional(str))
+        pages: !list(Page)
+        named: !dict(str;Note)
+      nodes:
+        keep:
+          kind: code
+          input:
+            seen: ${input.seen}
+          code: return inputs.seen
+      output:
+        seen: ${keep.output}
+        sizes: ${[len(n.by) for notes in [[p.last for p in input.pages], [input.named["a b"]]] for n in notes if n != null]}
+  nodes:
+    read:
+      kind: call
+      call: texts
+      input:
+        seen: ${[n.text for n in ([p.last for p in input.pages] if input.pages else input.old) if n != null]}
+        pages: ${input.pages}
+        named: ${input.named}
+    after:
+      kind: code
+      input:
+        sizes: ${read.output.sizes}
+      code: return inputs.sizes
+    route:
+      kind: case
+      runs_after: [after]
+      cases:
+      - when: len([n for n in ([p.last for p in input.pages] :- input.old) if n != null and n.text == null]) == 1
+        then: one
+      else: other
+    one: {kind: code, code: return 'one'}
+    other: {kind: code, code: return 'other'}
+  output:
+    seen: ${read.output.seen}
+    sizes: ${after.output}
+    route: ${one.output | other.output}
+inputs:
+  pages:
+  - {last: {id: n1, by: {Ada: 3}}}
+  - {}
+  old: []
+  named: {"a b": {id: n2, by: {}}}
+run: {run_id: r1, num_workers: 0}
+host:
+  crash_after_record: 20
+expect:
+  output:
+    status: succeeded
+    output: {seen: [null], sizes: [1, 0], route: one}
+  trace:
+    - [run_started, null, {num_workers: 0}]
+    - [pool_commit, __start__, {key: system.now}]
+    - [pool_commit, __start__, {key: system.run_id, value: r1}]
+    - [pool_commit, __start__, {key: system.today}]
+    - [pool_commit, __start__, {value: {named: {a b: {by: {}, id: n2}}, old: [], pages: [{last: {by: {Ada: 3}, id: n1}}, {}]}}]
+    - [node_started, __start__]
+    - [pool_commit, __start__, {value: {named: {a b: {by: {}, id: n2}}, old: [], pages: [{last: {by: {Ada: 3}, id: n1}}, {}]}}]
+    - [node_succeeded, __start__, {commit: 6}]
+    - [node_started, read]
+    - [pool_commit, read, {from: {__start__: 6}, key: read/__start__}]
+    - [node_expanded, read, {prune_ids: []}]
+    - [node_started, read/__start__]
+    - [node_succeeded, read/__start__, {commit: 9}]
+    - [node_started, read/keep]
+    - [pool_commit, read/keep, {value: [null]}]
+    - [node_succeeded, read/keep, {commit: 14}]
+    - [node_started, read/__end__]
+    - [pool_commit, read/__end__, {from: {read/__start__: 9, read/keep: 14}, key: read}]
+    - [node_succeeded, read/__end__, {commit: 17}]
+    - [node_started, after]
+    - [pool_commit, after, {value: [1, 0]}]
+    - [run_resumed, null, {num_workers: 0, retry_node_ids: [after]}]
+    - [node_started, after]
+    - [pool_commit, after, {value: [1, 0]}]
+    - [node_succeeded, after, {commit: 23}]
+    - [node_started, route]
+    - [node_routed, route, {handle: one}]
+    - [node_started, one]
+    - [pool_commit, one, {value: one}]
+    - [node_succeeded, one, {commit: 28}]
+    - [node_started, __end__]
+    - [pool_commit, __end__, {value: {route: one, seen: [null], sizes: [1, 0]}}]
+    - [node_succeeded, __end__, {commit: 31}]

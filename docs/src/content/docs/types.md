@@ -89,10 +89,11 @@ the dict doesn't hold the key. `"key" in d` tests whether it does, and `len(d)` 
 A key must be text: `d[1]` and `1 in d` are load errors, and so is a slice. A key that is null
 when the run reads it fails the run, while `null in d` is false. These work on a dict you read
 by name (an input, a node's output, `item`, or a comprehension variable) whose type is declared a
-dict where it is bound. A dict field of a union's member is one in a node that a `case` routes to
-that member, unless another member declares the field as another type. Narrowing doesn't make one:
-on an `Any` input that `isinstance(x, M)` narrows to a dict, `x["k"]` and `len(x)` are load errors;
-declare the input `!M` instead. Any other value, such as a call's result, follows a record's
+dict where it is bound. A field that a union's member declares a dict is one wherever the member
+may be read, as in a node that a `case` routes to it or `[len(u.d) for u in us if u.kind == "a"]`,
+unless another member declares it as a different type (`Any` doesn't count). Narrowing doesn't make
+one: on an `Any` input that `isinstance(x, M)` narrows to a dict, `x["k"]` and `len(x)` are load
+errors; declare the input `!M` instead. Any other value, such as a call's result, follows a record's
 rules, so `d["a"]["b"]` is refused; write `d.a["b"]`.
 
 ## Records and typedefs

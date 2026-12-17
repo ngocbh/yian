@@ -42,6 +42,7 @@ import {
   isRecord,
   joinedType,
   listKindForElement,
+  typeEquals,
   valueRepr,
 } from "../typesys/values.ts";
 import {
@@ -176,28 +177,34 @@ function declares(members: readonly Type[], name: string): boolean {
 
 /**
  * The members after reading `name`: the declared members of the field in each member that declares
- * it, a dict's value type for a dict.
+ * it, a dict's value type for a dict. One that several members share is given once, so that unions
+ * nested through shared typedefs don't double them at each step.
  */
 function projectDeclared(members: readonly Type[], name: string): readonly Type[] {
-  return members.flatMap((member) =>
+  const read = members.flatMap((member) =>
     declaredOf(isDictType(member) ? member.element : (member.fields?.get(name) ?? null)),
   );
+  return [...new Set(read)];
 }
 
 /**
  * Return `typ` projected through `names` by declared fields: a step strips `Optional`; a dict's key
  * projects to its value type; a union projects through the members that declare the name, joined;
  * from `Any`, plain `object`, an opaque field or a file onward, everything is untyped (`null`).
+ *
+ * The value may have another type where a union's other members leave the name out or untyped.
+ * Load and run time both read by this type alone, so they take the same operands for dicts.
  */
 export function declaredAt(typ: Type | null, names: readonly string[]): Type | null {
   let members = declaredOf(typ);
   for (const name of names) members = projectDeclared(members, name);
   if (members.length === 0) return null;
   if (members.length === 1) return members[0]!;
-  if (members.every((member) => member.fields !== undefined)) {
-    return new Type({ kind: ValueKind.OBJECT, members: members });
-  }
-  return joinedType(members);
+  const joined = joinedType(members);
+  if (joined !== null || members.some((member) => member.fields === undefined)) return joined;
+  // Each record once, as in a declared union, which the type then equals where the two have one order.
+  const distinct = members.filter((record, i) => members.findIndex((other) => typeEquals(other, record)) === i);
+  return new Type({ kind: ValueKind.OBJECT, members: distinct });
 }
 
 /**
@@ -210,9 +217,9 @@ export function surelyDeclaredAt(typ: Type | null, names: readonly string[], pro
   if (declared === null || (proven !== null && joinedType([declared, proven]) !== null)) return declared;
   let members = declaredOf(typ);
   for (const name of names) {
-    const reads = members.filter((member) => declares([member], name)).map((member) => projectDeclared([member], name));
-    if (reads.some((types) => types.length === 0)) return null;
-    members = reads.flat();
+    const declaring = members.filter((member) => declares([member], name));
+    if (declaring.some((member) => projectDeclared([member], name).length === 0)) return null;
+    members = projectDeclared(declaring, name);
   }
   return declared;
 }
@@ -1205,8 +1212,8 @@ class EvalExpr {
   }
 
   /**
-   * The declared type of `node`, inferred from the declared types of the references, `item`,
-   * constructors and the comprehension variables in scope, without narrowing; `null` when untyped.
+   * The declared type of `node` (`declaredExprType`), from the declared types of the references,
+   * `item`, constructors and the comprehension variables in scope; `null` when untyped.
    */
   declaredType(node: ExprNode): Type | null {
     const untyped = this.#declared === null && this.#itemType === null && this.#types === null;
@@ -1218,7 +1225,7 @@ class EvalExpr {
     };
     const typeFn = (name: string): Type | null => this.#types?.get(name) ?? null;
     const vars = new Map([...this.#vars].map(([name, binding]): [string, Type | null] => [name, binding.type]));
-    return inferExprType(node, refType, typeFn, vars);
+    return declaredExprType(node, refType, typeFn, vars);
   }
 
   /** Whether `node` is a dict-typed operand (`isDictOperand`) by its declared type. */
@@ -1627,6 +1634,32 @@ const BOOLEAN_NODES: ReadonlySet<string> = new Set([
   "or_expr",
 ]);
 
+/** How `inferExprType` types the two parts that a value's proven type and its declared type differ in. */
+interface TypeRules {
+  /** The type that the `.` and `?.` steps read from a value of type `typ`. */
+  read(typ: Type | null, steps: readonly RefStep[]): Type | null;
+  /** The one type of a conditional's branches, a fallback's operands or a list's items; `null` when they differ. */
+  join(types: readonly Type[]): Type | null;
+}
+
+/** Gives only a type that the value surely has, and whether it may be null. */
+const PROVEN: TypeRules = { read: stepsType, join: joinedType };
+
+/**
+ * Gives the type that load and run time decide by what is a dict, and run time which absent field
+ * reads null. Neither depends on whether a value may be null, so the types of a join may differ in
+ * `Optional` at any depth of their lists and dicts.
+ */
+const DECLARED: TypeRules = {
+  read: (typ, steps) => declaredAt(typ, steps.map((step) => step.name)),
+  join: (types) => joinedType(types.map(withoutOptional)),
+};
+
+/** `typ` without `Optional`, as are the items of its lists and the values of its dicts, at any depth. */
+function withoutOptional(typ: Type): Type {
+  return typ.replace({ nullable: false, ...(typ.element && { element: withoutOptional(typ.element) }) });
+}
+
 /**
  * Return the statically proven type of one parsed expression, if any.
  *
@@ -1665,6 +1698,8 @@ const BOOLEAN_NODES: ReadonlySet<string> = new Set([
  *   constructor; `null` leaves every constructor unknown.
  * @param vars The comprehension variables in scope, by name, to their element types (`null`
  *   when untyped).
+ * @param rules How to type a field read and a join; the default, `PROVEN`, gives only a type that
+ *   the value surely has.
  * @returns The proven expression type, or `null` when inference is inconclusive.
  */
 export function inferExprType(
@@ -1672,8 +1707,9 @@ export function inferExprType(
   refTypeFn: (path: string) => Type | null,
   typeFn: ((name: string) => Type | null) | null = null,
   vars: ReadonlyMap<string, Type | null> = new Map(),
+  rules: TypeRules = PROVEN,
 ): Type | null {
-  const infer = (node: ExprNode, scope = vars): Type | null => inferExprType(node, refTypeFn, typeFn, scope);
+  const infer = (node: ExprNode, scope = vars): Type | null => inferExprType(node, refTypeFn, typeFn, scope, rules);
   if (tree instanceof Token) {
     switch (tree.type) {
       case "NUMBER":
@@ -1697,9 +1733,9 @@ export function inferExprType(
       if (name === ISINSTANCE) return Type.scalar(ValueKind.BOOLEAN);
       if (TEMPLATE_FNS.has(name)) {
         const args = () => argumentTypes(name, callSuffix, (node) => infer(node));
-        return stepsType(builtinResultType(name, args), steps);
+        return rules.read(builtinResultType(name, args), steps);
       }
-      return stepsType(typeFn === null ? null : typeFn(name), steps);
+      return rules.read(typeFn === null ? null : typeFn(name), steps);
     }
     const typ = refTypeFn(referencePath(tree));
     return typ !== null && steps.some((step) => step.optional) ? typ.replace({ nullable: true }) : typ;
@@ -1707,7 +1743,7 @@ export function inferExprType(
   switch (tree.data) {
     case "comp_var": {
       const { head, steps } = splitReference(tree);
-      return stepsType(vars.get(head) ?? null, steps);
+      return rules.read(vars.get(head) ?? null, steps);
     }
     case "coalesce":
     case "default_expr": {
@@ -1719,12 +1755,12 @@ export function inferExprType(
         if (typ === null) return null;
         types.push(i === last ? typ : typ.replace({ nullable: false }));
       }
-      return joinedType(types);
+      return rules.join(types);
     }
     case "required_expr":
       return infer(tree.children[0]!)?.replace({ nullable: false }) ?? null;
     case "field_read":
-      return stepsType(infer(tree.children[0]!), splitReference(tree).steps);
+      return rules.read(infer(tree.children[0]!), splitReference(tree).steps);
     case "if_expr": {
       // A `null` branch makes the other's type Optional; an empty `[]` adds nothing.
       const types: Type[] = [];
@@ -1736,7 +1772,7 @@ export function inferExprType(
         if (typ.kind === ValueKind.NONE && typ.members === undefined) nullable = true;
         else types.push(typ);
       }
-      const joined = joinedType(types);
+      const joined = rules.join(types);
       return joined !== null && nullable ? joined.replace({ nullable: true }) : joined;
     }
     case "subscript": {
@@ -1766,10 +1802,23 @@ export function inferExprType(
     }
     case "list_lit": {
       const items = tree.children.map((item) => infer(item));
-      return items.some((typ) => typ === null) ? null : listOf(joinedType(items as Type[]));
+      return items.some((typ) => typ === null) ? null : listOf(rules.join(items as Type[]));
     }
   }
   return BOOLEAN_NODES.has(tree.data) ? Type.scalar(ValueKind.BOOLEAN) : null;
+}
+
+/**
+ * Return the declared type of a parsed expression (`DECLARED`): `inferExprType`'s, with each field
+ * step typed as a reference's is (`declaredAt`). `refTypeFn` gives a reference's declared type.
+ */
+export function declaredExprType(
+  tree: ExprNode,
+  refTypeFn: (path: string) => Type | null,
+  typeFn: ((name: string) => Type | null) | null,
+  vars: ReadonlyMap<string, Type | null>,
+): Type | null {
+  return inferExprType(tree, refTypeFn, typeFn, vars, DECLARED);
 }
 
 /**

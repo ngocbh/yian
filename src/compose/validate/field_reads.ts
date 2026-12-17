@@ -25,6 +25,8 @@ import {
 import { END_ID, type FlowOutput } from "../../compile/model.ts";
 import { reprText, type SourceRange } from "../../diagnostics.ts";
 import {
+  declaredAt,
+  declaredExprType,
   elementType,
   ExpressionError,
   inferExprType,
@@ -136,6 +138,11 @@ export interface ReadRoots {
    * holds only at load.
    */
   untyped(root: string, fields: readonly string[]): boolean;
+  /**
+   * Whether the value `fields` below a comprehension variable is declared with a field `name`, though
+   * it may be `untyped`, so that run time reads an absent one as null.
+   */
+  declares?(root: string, fields: readonly string[], name: string): boolean;
   /** The facts the CASE branch routing this site proves; `null` for none. */
   routing(): Env | null;
   /**
@@ -365,7 +372,9 @@ function walk(
       const label = narrowedTypeLabel(typ.replace({ nullable: false }), registry);
       return { message: narrowedReadMessage(ref, step.name, label, prefix, new Set(names)), code: "compose.load" };
     }
-    if (field.nullable && !step.optional && roots.untyped(read.root, fields)) {
+    // Run time raises on an absent field of an untyped value, but not on one that the value's type declares.
+    const untyped = field.nullable && !step.optional && roots.untyped(read.root, fields);
+    if (untyped && !roots.declares?.(read.root, fields, step.name)) {
       const label = narrowedTypeLabel(typ, registry);
       return nullableError(
         narrowedUntypedMessage(prefix, step.name, label, fields.length === 0, {
@@ -508,14 +517,15 @@ function isVariableKey(name: string): boolean {
 /**
  * Return each comprehension variable of `tree` by key, with the element type of its iterable
  * (`elementType`), or `null` when untyped. `refType` types a reference path; a variable in scope
- * types an iterable that reads it, as narrowed by the comprehension's `if`s before it.
+ * types an iterable that reads it, as narrowed by the comprehension's `if`s before it. `infer` types
+ * an iterable: as proven (the default), or as declared (`declaredExprType`).
  */
 function variableTypes(
   tree: ExprNode,
   refType: (path: string) => Type | null,
   typeFn: TypeFn | null,
   registry: TypeRegistry,
-  iterables: Map<string, ExprNode> | null = null,
+  { iterables, infer = inferExprType }: { iterables?: Map<string, ExprNode>; infer?: typeof declaredExprType } = {},
 ): Map<string, Type | null> {
   const types = new Map<string, Type | null>();
   const visit = (node: ExprNode, scope: ReadonlyMap<string, Type | null>, keys: ReadonlyMap<string, string>): void => {
@@ -534,7 +544,7 @@ function variableTypes(
       }
       const [target, iterable] = clause.children as [Token, ExprNode];
       visit(iterable, local, localKeys);
-      const typ = elementType(inferExprType(iterable, refType, typeFn, local));
+      const typ = elementType(infer(iterable, refType, typeFn, local));
       types.set(bindingKey(target), typ);
       iterables?.set(bindingKey(target), iterable);
       local.set(target.value, typ);
@@ -601,11 +611,12 @@ function siteRefType(
 /**
  * Return `roots` with the comprehension variables of `tree` added as one-name roots, by key: each
  * one's contract is its element type under the site's (narrowed) contracts, and it is untyped when
- * the element type under the un-narrowed ones is.
+ * the element type under the un-narrowed ones is. It may have a declared type even so, by which run
+ * time reads (`declares`), as where only some members of a union have the field it comes from.
  */
 function withVariables(tree: ExprNode, roots: ReadRoots, typeFn: TypeFn | null, registry: TypeRegistry): ReadRoots {
   const iterables = new Map<string, ExprNode>();
-  const narrowed = variableTypes(tree, siteRefType(roots, (root) => roots.contracts(root)), typeFn, registry, iterables);
+  const narrowed = variableTypes(tree, siteRefType(roots, (root) => roots.contracts(root)), typeFn, registry, { iterables });
   if (narrowed.size === 0) return roots;
   const base = variableTypes(
     tree,
@@ -616,6 +627,12 @@ function withVariables(tree: ExprNode, roots: ReadRoots, typeFn: TypeFn | null, 
     typeFn,
     registry,
   );
+  const declaredRef = (path: string): Type | null => {
+    const names = path.split(".");
+    const used = roots.rootLength(names);
+    return declaredAt(contractType(roots.baseContract(names.slice(0, used).join(".")) ?? null), names.slice(used));
+  };
+  const declared = variableTypes(tree, declaredRef, typeFn, registry, { infer: declaredExprType });
   const contractOf = (typ: Type | null | undefined) => (typ ? new ValueContract(typ) : null);
   return {
     contracts: (root) => (narrowed.has(root) ? [contractOf(narrowed.get(root))] : roots.contracts(root)),
@@ -625,6 +642,10 @@ function withVariables(tree: ExprNode, roots: ReadRoots, typeFn: TypeFn | null, 
     why: (root) => (narrowed.has(root) ? "it is Optional" : roots.why(root)),
     untyped: (root, fields) =>
       base.has(root) ? untypedAt(contractOf(base.get(root)), fields) : roots.untyped(root, fields),
+    declares: (root, fields, name) => {
+      const typ = declaredAt(declared.get(root) ?? null, fields);
+      return typ !== null && fieldRead(typ, name) !== null;
+    },
     routing: () => roots.routing(),
     iterable: (root) => {
       const node = iterables.get(root);

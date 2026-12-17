@@ -40,6 +40,7 @@ import { compareCodeUnits, reprText, type SourceRange } from "../../diagnostics.
 import { callSuffixOf, type ExprNode, iterSubtreesTopdown, slashedNameHint, Tree } from "../../expr/grammar.ts";
 import {
   checkTemplateCalls,
+  declaredAt,
   ExpressionError,
   exprRefsOf,
   optionalInsideRoot,
@@ -47,7 +48,6 @@ import {
   referencePath,
   referenceText,
   scanTemplate,
-  surelyDeclaredAt,
 } from "../../expr/index.ts";
 import { Span, templateRefs } from "../../expr/template.ts";
 import { memoryKey, type Node, NodeKind } from "../../nodes/base.ts";
@@ -526,7 +526,7 @@ export function validateReferences(
       const used = poolRootLength(names);
       const root = names.slice(0, used).join(".");
       const contract = root === "item" ? declaredItem : referenceContract(root, producers, inputContracts);
-      return surelyDeclaredAt(contractType(contract), names.slice(used), refType(path));
+      return declaredAt(contractType(contract), names.slice(used));
     };
     addBuiltinFieldErrors(trees, where, rng, refType);
     for (const tree of trees) {

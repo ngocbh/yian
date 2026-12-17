@@ -41,6 +41,7 @@ import {
 import {
   argumentTypes,
   constructorShapeError,
+  declaredExprType,
   elementType,
   inferExprType,
   isDictOperand,
@@ -62,6 +63,7 @@ import {
   isInboxType,
   isListKind,
   isMemoryType,
+  joinedType,
   Type,
   ValueKind,
 } from "../../typesys/values.ts";
@@ -245,8 +247,11 @@ export function subscriptErrors(
         errors.push(`a dict's keys are text; got ${found.label}`);
       }
     };
-    if ((node.data === "compare_in" || node.data === "compare_notin") && typing.dictOf(node.children[2]!, scope)) {
-      keyError(node.children[0]!);
+    if (node.data === "compare_in" || node.data === "compare_notin") {
+      const dict = typing.dictOf(node.children[2]!, scope);
+      // The test runs on any record, so it is refused only on a dict that needs no check to be one.
+      const certain = dict && typing.certainOf(node.children[2]!, scope);
+      if (certain && joinedType([dict, certain]) !== null) keyError(node.children[0]!);
     }
     if (node.data !== "subscript") return;
     const [base, part] = node.children as [ExprNode, Tree];
@@ -273,7 +278,8 @@ export function subscriptErrors(
       errors.push(`${index ? "indexing" : "slicing"} takes a list or text, got ${label}${hint}`);
       if (isDictType(baseType)) return;
     }
-    const mayBeDict = index && isDictOperand(base, (operand) => typing.declaredOf(operand, scope));
+    const declaredDict = isDictOperand(base, (operand) => typing.declaredOf(operand, scope));
+    const mayBeDict = index && baseKinds === null && declaredDict;
     const takes = mayBeDict ? ["int", "bool", "str"] : ["int", "bool"];
     for (const bound of part.children) {
       const found = kindsOf(bound);
@@ -293,6 +299,8 @@ interface Scope {
   readonly vars: ReadonlyMap<string, Type | null>;
   /** The same, from the declared types, as run time types it. */
   readonly declared: ReadonlyMap<string, Type | null>;
+  /** The same, where the declared types alone prove it (`Typing.certainOf`). */
+  readonly certain: ReadonlyMap<string, Type | null>;
   readonly iterables: ReadonlyMap<string, ExprNode>;
   /** Whether each one's list is surely there (`Typing.isSure`). */
   readonly sure: ReadonlyMap<string, boolean>;
@@ -301,16 +309,25 @@ interface Scope {
 const NULL = Type.scalar(ValueKind.NONE);
 const ANY_LIST = new Type({ kind: ValueKind.LIST_ANY, element: Type.scalar(ValueKind.ANY) });
 
-const NO_VARS: Scope = { vars: new Map(), declared: new Map(), iterables: new Map(), sure: new Map() };
+const NO_VARS: Scope = {
+  vars: new Map(),
+  declared: new Map(),
+  certain: new Map(),
+  iterables: new Map(),
+  sure: new Map(),
+};
 
 /** How a site types an expression's parts in a scope: as narrowed there, and as declared. */
 interface Typing {
   typeOf(node: ExprNode, scope: Scope): Type | null;
+  /** The type by which run time decides too what is a dict (`declaredExprType`), which the value may not have. */
   declaredOf(node: ExprNode, scope: Scope): Type | null;
+  /** The declared type, but `null` for a variable's field that some member of its union leaves out or untyped. */
+  certainOf(node: ExprNode, scope: Scope): Type | null;
   /**
-   * The declared dict type of a dict-typed operand (`isDictOperand`) that surely has it, else `null`:
-   * a field of one union member's record may be missing in another's. Run time knows only the
-   * declared types, so narrowing never makes a value a dict, nor a dict a record.
+   * The non-null type of a dict-typed operand (`isDictOperand`) proven to be a dict or a record,
+   * which run time surely reads as a dict; else `null`. Run time knows only the declared types, so
+   * narrowing never makes a value a dict, nor a dict a record.
    */
   dictOf(node: ExprNode, scope: Scope): Type | null;
   /**
@@ -328,13 +345,14 @@ interface Typing {
 function siteTyping(refType: RefType, declared: RefType, typeFn: TypeFn | null, given: RefType | null): Typing {
   const fn = typeFn ?? (() => null);
   const typeOf = (node: ExprNode, scope: Scope) => argumentType(node, refType, fn, scope.vars);
-  const declaredOf = (node: ExprNode, scope: Scope) => inferExprType(node, declared, fn, scope.declared);
+  const declaredOf = (node: ExprNode, scope: Scope) => declaredExprType(node, declared, fn, scope.declared);
   return {
     typeOf,
     declaredOf,
+    certainOf: (node, scope) => inferExprType(node, declared, fn, scope.certain),
     dictOf: (node, scope) => {
-      const typ = isNamedOperand(node) ? declaredOf(node, scope) : null;
-      return isDictType(typ) && typeOf(node, scope) !== null ? typ : null;
+      const typ = isDictOperand(node, (operand) => declaredOf(operand, scope)) ? typeOf(node, scope) : null;
+      return typ !== null && valueKinds(typ)?.has("record") ? typ.replace({ nullable: false }) : null;
     },
     isSure: (node, scope) => {
       if (given === null) return true;
@@ -375,6 +393,7 @@ function visitScoped(
     scope = {
       vars: new Map(scope.vars).set(name, elementType(typing.typeOf(iterable, scope))),
       declared: new Map(scope.declared).set(name, elementType(typing.declaredOf(iterable, scope))),
+      certain: new Map(scope.certain).set(name, elementType(typing.certainOf(iterable, scope))),
       iterables: new Map(scope.iterables).set(name, iterable),
       sure: new Map(scope.sure).set(name, typing.isSure(iterable, scope)),
     };

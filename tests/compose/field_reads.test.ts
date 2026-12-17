@@ -957,6 +957,7 @@ function variableFlow(binding: string): string {
     "  Msg: {role: str, text: str, opt: Optional(Inner)}\n" +
     "  Inner: {x: str}\n" +
     "  T: {f: Optional(str)}\n" +
+    "  Wide: {x: str, f: Optional(str)}\n" +
     "  A: {kind: Literal(a), items: list(Inner)}\n" +
     "  B: {kind: Literal(b), n: int}\n" +
     "  AB: Union(A, B)\n" +
@@ -967,6 +968,7 @@ function variableFlow(binding: string): string {
     "  one: !Optional(Inner)\n" +
     "  hist: !list(Message)\n" +
     "  om: !Optional(list(Msg))\n" +
+    "  doc: !file\n" +
     "nodes:\n" +
     "  mk:\n" +
     "    kind: code\n" +
@@ -991,6 +993,7 @@ test.each([
   ["${[m.text for m in (input.om :- [])]}"],
   [`'\${[p.x for a in input.abl if a.kind == "a" for p in a.items]}'`],
   ["${[p.x for a in mk.output if isinstance(a, A) for p in a.items]}"],
+  ["${[f.mime for f in [input.doc]]}"],
 ])("a read through a comprehension variable loads: %s", (binding) => {
   expect(() => load(variableFlow(binding))).not.toThrow();
 });
@@ -1003,6 +1006,8 @@ test.each([
   ["${[p.text for m in input.hist for p in m.parts]}", "compose.load", "reference ${p.text} reads field 'text'"],
   ["${[m.k for m in (input.om :- [])]}", "compose.load", "reference ${m.k} reads unknown field 'k' on record"],
   ["${[p.f for p in mk.output if isinstance(p, T)]}", NULLABLE_FIELD_READ, "only narrowed to T; write p?.f"],
+  // Every Inner is a Wide, but run time reads `p` as the Inner it is declared, which has no `f`.
+  [`'\${[p.f for ps in [a.items for a in input.abl if a.kind == "a"] for p in ps if isinstance(p, Wide)]}'`, NULLABLE_FIELD_READ, "only narrowed to Wide; write p?.f"],
   // An earlier `if` narrows the variable a later iterable reads.
   [`'\${[p.zz for a in input.abl if a.kind == "a" for p in a.items]}'`, "compose.load", "reference ${p.zz} reads unknown field 'zz' on record"],
   ["${[p.zz for a in mk.output if isinstance(a, A) for p in a.items]}", "compose.load", "reference ${p.zz} reads unknown field 'zz' on record"],

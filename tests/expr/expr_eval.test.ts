@@ -29,6 +29,7 @@ import {
   ResolveMode,
   type RootResolver,
   rewriteExprRefs,
+  surelyDeclaredAt,
 } from "../../src/expr/expressions.ts";
 import { type ExprNode, parseExpr, Token, Tree } from "../../src/expr/grammar.ts";
 import { evalBinding, scanTemplate } from "../../src/expr/template.ts";
@@ -1204,6 +1205,10 @@ test("declaredAt projects a type through declared fields", () => {
   expect(declaredAt(Type.scalar(ValueKind.ANY), ["k"])).toBeNull();
   expect(declaredAt(Type.scalar(ValueKind.OBJECT), ["k"])).toBeNull();
   expect(typeEquals(declaredAt(U, ["x"])!, str)).toBe(true); // only A declares x
+  // Two members that declare the same record declare one record, and not a union of it with itself.
+  const holder = (tag: string) => new Type({ kind: ValueKind.OBJECT, fields: new Map([["r", Rec], [tag, str]]) });
+  const holders = new Type({ kind: ValueKind.OBJECT, members: [holder("a"), holder("b")] });
+  expect(typeEquals(declaredAt(holders, ["r"])!, Rec)).toBe(true);
   expect(typeEquals(declaredAt(U, [])!, U)).toBe(true);
   expect(typeEquals(declaredAt(Rec.replace({ nullable: true }), [])!, Rec)).toBe(true);
   expect(declaredAt(null, [])).toBeNull();
@@ -1420,6 +1425,139 @@ test("a nested comprehension variable is declared through the outer variable", (
   const declared = (names: readonly string[]) => (names[0] === "os" ? declaredAt(list, names.slice(1)) : null);
   const os = { os: [{ items: [{ k: "a" }] }] };
   expect(evalExpr(parseExpr("[i.opt for o in os for i in o.items]"), rec(os), { declared })).toEqual([null]);
+});
+
+const record = (fields: Record<string, Type>, required = Object.keys(fields)) =>
+  new Type({ kind: ValueKind.OBJECT, fields: new Map(Object.entries(fields)), required: new Set(required) });
+const listOf = (element: Type) => new Type({ kind: listKindForElement(element), element });
+const tag = (name: string) => new Type({ kind: ValueKind.STRING, tags: new Set([name]) });
+const dict = dictType(Type.scalar(ValueKind.INTEGER));
+
+describe("a field that some of a union's members declare reads alike through a name and a variable", () => {
+  const body = { m: dict, r: Rec, rs: listOf(Rec), ds: listOf(dict) };
+  const Full = record({ kind: tag("a"), ...body });
+  const Bare = record({ kind: tag("b") });
+  const Same = record({ kind: tag("c"), ...body });
+  const any = Type.scalar(ValueKind.ANY);
+  const Loose = record({ kind: tag("d"), m: any, r: any, rs: any, ds: any });
+  const full = { kind: "a", m: { k: 3n }, r: { k: "x" }, rs: [{ k: "x" }], ds: [{ k: 4n }] };
+  const bare = { kind: "b" };
+
+  describe.each([
+    ["absent in the other", [Full, Bare], bare],
+    ["untyped in the other", [Full, Loose], { ...bare, kind: "d", m: 1n, r: 1n, rs: 1n, ds: 1n }],
+    ["the same in the other", [Full, Same], { ...full, kind: "c" }],
+  ])("%s", (_name, members, other) => {
+    const union = new Type({ kind: ValueKind.OBJECT, members });
+    const types = new Map<string, Type | null>([["p", union], ["ps", listOf(union)], ["r", Rec]]);
+    const evaluate = (text: string) =>
+      evalExpr(parseExpr(text), rec({ p: full, ps: [full, other], r: { k: "y" } }), { declared: localDeclared(types) });
+
+    test.each<[string, Value]>([
+      ["len(X.m)", 1n],
+      ["X.m['k']", 3n],
+      ["X.m['absent']", null],
+      ["[d['k'] for d in X.ds]", [4n]],
+      ["[len(d) for d in X.ds]", [1n]],
+      ["[x.opt for x in X.rs]", [null]],
+      ["[x.opt for x in [X.r]]", [null]],
+      ["[x.opt for x in [X.r, r]]", [null, null]],
+    ])("%s", (text, value) => {
+      expect(evaluate(text.replace("X", "p"))).toEqual(value);
+      expect(evaluate(`[${text.replace("X", "x0")} for x0 in ps if x0.kind == 'a']`)).toEqual([value]);
+      if (text.startsWith("[")) expect(evaluate(text.replace("X", "ps[0]"))).toEqual(value);
+    });
+  });
+});
+
+describe("lists that differ only in what may be null have one declared type where they join", () => {
+  const Item = record({ k: str, opt: str, m: dict }, ["k", "m"]);
+  const maybe = Item.replace({ nullable: true });
+  const Full = record({ kind: tag("a"), sure: Item, last: maybe, items: listOf(maybe), by: dictType(listOf(maybe)) });
+  const Union = new Type({ kind: ValueKind.OBJECT, members: [Full, record({ kind: tag("b") })] });
+  const item = { k: "x", m: { n: 3n } };
+  const p = { kind: "a", sure: item, last: item, items: [item], by: { k: [item] } };
+  const values = { p, ps: [p], sures: [item], maybes: [item], d: { k: item }, lists: { k: [item] } };
+
+  describe.each([["a record", Full], ["a union", Union]])("the fields of %s", (_name, Holder) => {
+    const types = new Map<string, Type | null>([
+      ["p", Holder],
+      ["ps", listOf(Holder)],
+      ["sures", listOf(Item)],
+      ["maybes", listOf(maybe)],
+      ["d", dictType(Item)],
+      ["lists", dictType(listOf(Item))],
+    ]);
+
+    test.each<[string, number]>([
+      ["([q.last for q in ps] if c else maybes)", 1],
+      ["([q.sure for q in ps] if c else maybes)", 1],
+      ["([p.last] if c else [q.last for q in ps])", 1],
+      ["([p.last] if c else sures)", 1],
+      ["([p?.last] if c else [q?.sure for q in ps])", 1],
+      ["(sures if c else maybes)", 1],
+      ["([q.last for q in ps] :- maybes)", 1],
+      ["([q?.sure for q in ps] | [d['k']])", 1],
+      ["(values(d) :- [q.last for q in ps])", 1],
+      ["([d.k] :- [d['k']])", 1],
+      ["([x for q in ps for x in q.items] if c else [d['k']])", 1],
+      ["(p.by['k'] if c else lists['k'])", 1],
+      ["[x for xs in [[q.last for q in ps], [d['k']], sures, p.items] for x in xs]", 4],
+      ["[x for xs in ([[q.last] for q in ps] if c else [maybes]) for x in xs]", 1],
+    ])("%s", (list, length) => {
+      for (const c of [true, false]) {
+        const read = (text: string) =>
+          evalExpr(parseExpr(`[${text} for x in ${list} if x != null]`), rec({ ...values, c }), { declared: localDeclared(types) });
+        const each = (value: Value) => Array<Value>(length).fill(value);
+        expect(read("x.opt")).toEqual(each(null));
+        expect(read("x.m['n']")).toEqual(each(3n));
+        expect(read("len(x.m)")).toEqual(each(1n));
+      }
+    });
+  });
+
+  test("but lists of other items still have none", () => {
+    const types = new Map([["sures", listOf(Item)], ["others", listOf(record({ opt: str }, []))]]);
+    const read = parseExpr("[x.opt for x in (sures :- others)]");
+    expect(() => evalExpr(read, rec({ ...values, others: [] }), { declared: localDeclared(types) })).toThrow("x has no field 'opt'");
+  });
+});
+
+test("a field below unions that share the level below is typed by reading each member once a level", () => {
+  let reads = 0;
+  class Counted extends Map<string, Type> {
+    override get(name: string): Type | undefined {
+      reads += 1;
+      return super.get(name);
+    }
+  }
+  const counted = (fields: Record<string, Type>) =>
+    new Type({ kind: ValueKind.OBJECT, fields: new Counted(Object.entries(fields)), required: new Set(Object.keys(fields)) });
+  // Each level's two members hold the level below in `x`; reading it once for each path would read `m` 2^12 times.
+  const LEVELS = 12;
+  let typ = counted({ m: dict });
+  let value: ValueRecord = { m: { k: 3n } };
+  for (let level = 0; level < LEVELS; level++) {
+    const x = typ;
+    typ = new Type({ kind: ValueKind.OBJECT, members: ["a", "b"].map((name) => counted({ kind: tag(name), x })) });
+    value = { kind: "a", x: value };
+  }
+  const path = [...Array<string>(LEVELS).fill("x"), "m"];
+  const types = new Map([["u", typ], ["us", listOf(typ)]]);
+  const counts = (read: () => unknown) => {
+    reads = 0;
+    read();
+    return reads;
+  };
+  const evaluated = (text: string) =>
+    counts(() => expect(evalExpr(parseExpr(text), rec({ u: value, us: [value] }), { declared: localDeclared(types) })).toEqual([1n]));
+
+  const once = 2 * LEVELS + 1;
+  expect(counts(() => declaredAt(typ, path))).toBe(once);
+  expect(evaluated(`[len(u.${path.join(".")})]`)).toBe(once);
+  expect(evaluated(`[len(v.${path.join(".")}) for v in us]`)).toBe(once);
+  // It reads each member once more, to ask whether it leaves the field untyped.
+  expect(counts(() => surelyDeclaredAt(typ, path))).toBe(3 * once);
 });
 
 test("item is declared by the MAP's item type", () => {

@@ -849,6 +849,15 @@ output: \${c.output}
     expect(await ok(routed("${'a' in input.w.m}", types), a({ a: 1n }))).toBe(true);
   });
 
+  test.each<[string, string, unknown]>([
+    ["list(R)", "[r.t for r in input.w.m]", [{ a: 1n }]],
+    ["Optional(R)", "[r.t for r in [input.w.m] if r != null]", { a: 1n }],
+    ["dict(str, R)", "[r.t for r in values(input.w.m)]", { k: { a: 1n } }],
+  ])("and a record in the member's %s reads an absent Optional field as null through a variable: %s", async (type, read, m) => {
+    const text = routed(`\${${read}}`, { ...A, A: type }).replace("  R: {a: int}\n", "  R: {a: int, t: Optional(str)}\n");
+    expect(await ok(text, a(m))).toStrictEqual([null]);
+  });
+
   const from = "flow has expressions that can never succeed:\n  node 'c' input 'x' from: ";
   const only = (type: string) =>
     `${from}input.w.m is only narrowed to ${type}, and only a value declared a dict takes a key or len as one; ` +
@@ -863,16 +872,153 @@ output: \${c.output}
     expect(loadError(() => loadedNodes(routed(binding, types))).message).toBe(message);
   });
 
-  test("an untyped field in another member leaves the dict one only where it is routed to", async () => {
+  test("where another member leaves the field untyped, it takes a key and an index, as the value may be either", async () => {
     const types = { ...A, B: "Any" };
-    expect(await ok(routed("${input.w.m['a']}", types), a({ a: 1n }))).toBe(1n);
+    for (const to of [["a"], ["a", "b"], ["b"]]) {
+      const key = routed("${input.w.m['a']}", types, to);
+      if (to.includes("a")) expect(await ok(key, a({ a: 1n }))).toBe(1n);
+      else expect(await ok(key, { w: { kind: "b", m: { a: 1n } } })).toBe(1n);
+    }
     for (const to of [["b"], ["a", "b"]]) {
-      expect(loadError(() => loadedNodes(routed("${input.w.m['a']}", types, to))).message).toBe(
-        `${from}an index takes int, got Literal(a)${DECLARE}`,
-      );
       expect(await ok(routed("${input.w.m[0]}", types, to), { w: { kind: "b", m: [5n] } })).toBe(5n);
+      expect(loadError(() => loadedNodes(routed("${input.w.m[[0]]}", types, to))).message).toBe(
+        `${from}an index takes int, got list(int)`,
+      );
+    }
+    const guarded = "${input.w.m['a'] if input.w.kind == 'a' else 0}";
+    expect(await ok(routed(guarded, types, ["a", "b"]), a({ a: 1n }))).toBe(1n);
+  });
+
+  /** A flow whose node `c` reads `\${<read>}` of the member that leaves `m` untyped, where `isinstance` narrows it to `N`. */
+  const checked = (read: string, N: string) =>
+    routed("", { ...A, B: "Any" }, ["b"], '{kind: case, cases: [{when: "isinstance(input.w.m, N)", then: d}], else: e}')
+      .replace("typedefs:\n", `typedefs:\n  N: "${N}"\n`)
+      .replace("  e: {", `  d: {kind: code, input: {x: "\${${read}}"}, code: return inputs.x}\n  e: {`)
+      .replace("c.output", "d.output");
+
+  test.each(["dict(str, int)", "dict(str, Any)", "R"])("and so it does under a check for %s", async (N) => {
+    const value = { w: { kind: "b", m: { a: 1n } } };
+    expect(await ok(checked("input.w.m['a']", N), value)).toBe(1n);
+    expect(await ok(checked("len(input.w.m)", N), value)).toBe(1n);
+    const refusal = (read: string) => loadError(() => loadedNodes(checked(read, N))).message;
+    expect(refusal("input.w.m[0]")).toContain("a dict's keys are text; got ");
+    expect(refusal("input.w.m[0:1]")).toContain("slicing takes a list or text, got ");
+  });
+
+  test("a check for another kind still refuses a key, and one for another dict still lets a test of any value run", async () => {
+    for (const N of ["int", "list(int)"]) {
+      expect(loadError(() => loadedNodes(checked("input.w.m['a']", N))).message).toEndWith("an index takes int, got Literal(a)");
+    }
+    expect(await ok(checked("0 in input.w.m", "dict(str, Any)"), { w: { kind: "b", m: { a: 1n } } })).toBe(false);
+  });
+
+  test.each([
+    "[0 in p.m for p in [input.w]]",
+    "[0 in d for p in [input.w] for d in [p.m]]",
+    "[0 in d for d in [p.m for p in [input.w]]]",
+  ])("a test of a key that isn't text runs, and is false, where a variable's dict is one by its member: %s", async (read) => {
+    for (const B of [{}, { B: "Any" }]) {
+      expect(await ok(routed(`\${${read}}`, { ...A, ...B }), a({ a: 1n }))).toStrictEqual([false]);
     }
   });
+});
+
+describe("a comprehension reads a union member's fields as a reference does", () => {
+  const D = "dict(str, int)";
+  /** A flow that outputs `binding` over a list `us` of a union: its member `A`, and the typedef `others` of `B`. */
+  const over = (binding: string, others: string) => `id: p
+name: p
+typedefs:
+  R: {k: "Optional(int)"}
+  A: {kind: Literal(a), m: "${D}", ds: "list(${D})", rs: list(R)}
+  ${others}
+  U: Union(A, B)
+input:
+  us: !list(U)
+output:
+  x: ${JSON.stringify(binding)}
+nodes: {}
+`;
+  const ABSENT = "B: {kind: Literal(b)}";
+  const UNTYPED = "B: {kind: Literal(b), m: Any, ds: Any, rs: Any}";
+  const us = [{ kind: "a", m: { k: 1n }, ds: [{ k: 2n }], rs: [{}] }, { kind: "b", m: 0n, ds: 0n, rs: 0n }];
+  const value = (others: string) => ({ us: others === ABSENT ? [us[0], { kind: "b" }] : us });
+
+  for (const others of [ABSENT, UNTYPED]) {
+    test.each<[string, unknown]>([
+      ["[p.m['k'] for p in input.us if p.kind == 'a']", [1n]],
+      ["[p.m['absent'] for p in input.us if p.kind == 'a']", [null]],
+      ["[len(p.m) for p in input.us if p.kind == 'a']", [1n]],
+      ["['k' in p.m for p in input.us if p.kind == 'a']", [true]],
+      ["[d['k'] for p in input.us if p.kind == 'a' for d in p.ds]", [2n]],
+      ["[[d['k'] for d in p.ds] for p in input.us if p.kind == 'a']", [[2n]]],
+      ["[r.k for p in input.us if p.kind == 'a' for r in p.rs]", [null]],
+      ["[d['k'] for d in input.us[0].ds]", [2n]],
+      ["[d['k'] for d in [p.m for p in input.us if p.kind == 'a']]", [1n]],
+    ])(`%s, with ${others}`, async (expression, result) => {
+      expect(await ok(over(`\${${expression}}`, others), value(others))).toStrictEqual({ x: result });
+    });
+  }
+
+  test("a field that another member declares as another type is still no dict", () => {
+    for (const other of ["B: {kind: Literal(b), m: \"dict(str, str)\"}", "B: {kind: Literal(b), m: R}"]) {
+      const text = over("${[p.m['k'] for p in input.us if p.kind == 'a']}", other);
+      expect(loadError(() => loadedNodes(text)).message).toEndWith(`an index takes int, got Literal(k)${DECLARE}`);
+    }
+  });
+
+  test("the run says that a key isn't text, as load can't type the variable's field", async () => {
+    const { failure } = await run(over("${[p.m[0] for p in input.us if p.kind == 'a']}", ABSENT), value(ABSENT));
+    expect(failure?.message).toContain("a dict's keys are text; got int");
+  });
+});
+
+describe("lists that differ only in what may be null read as one list where they join", () => {
+  /** Read each item of `list`: an Optional field it leaves out, a key of its dict, and the dict's size. */
+  const read = (list: string) => `[[r.note, r.scores['k'], len(r.scores)] for r in ${list} if r != null]`;
+  const SITES: Record<string, (expression: string) => string> = {
+    "a binding": (x) => `nodes:\n  n: {kind: code, input: {x: "\${${x}}"}, code: return inputs.x}\noutput: \${n.output}\n`,
+    "an assert": (x) =>
+      `nodes:\n  n: {kind: code, input: {as: "\${input.as}", old: "\${input.old}", by: "\${input.by}"}, ` +
+      `asserts: ["${x.replaceAll("input.", "")} == [[null, 3, 1]]"], code: "return [[null, 3, 1]]"}\noutput: \${n.output}\n`,
+    "a when:": (x) =>
+      `nodes:\n  c: {kind: case, cases: [{when: "${x} == [[null, 3, 1]]", then: n}], else: e}\n` +
+      `  n: {kind: code, code: "return [[null, 3, 1]]"}\n  e: {kind: code, code: return 'else'}\noutput: \${n.output | e.output}\n`,
+    "a child flow's input": (x) =>
+      `defs:\n  f: {input: {x: !Any }, nodes: {n: {kind: code, input: {x: "\${input.x}"}, code: return inputs.x}}, output: "\${n.output}"}\n` +
+      `nodes:\n  n: {kind: call, call: f, input: {x: "\${${x}}"}}\noutput: \${n.output}\n`,
+    "a child flow's output": (x) =>
+      `defs:\n  f:\n    input: {as: !list(U) , old: !list(Optional(R)) , by: !dict(str;R) }\n` +
+      `    nodes: {k: {kind: code, code: return 1}}\n    output: {x: "\${${x}}", k: "\${k.output}"}\n` +
+      `nodes:\n  n: {kind: call, call: f, input: {as: "\${input.as}", old: "\${input.old}", by: "\${input.by}"}}\noutput: \${n.output.x}\n`,
+  };
+  const flowOf = (site: string, U: string, list: string) => `id: p
+name: p
+typedefs:
+  R: {id: str, note: Optional(str), scores: "dict(str, int)"}
+  A: {kind: Literal(a), sure: R, last: Optional(R)}
+  B: {kind: Literal(b)}
+  U: ${U}
+input:
+  as: !list(U)
+  old: !list(Optional(R))
+  by: !dict(str;R)
+${SITES[site]!(read(list))}`;
+  const item = { id: "r", scores: { k: 3n } };
+  const inputs = { as: [{ kind: "a", sure: item, last: item }], old: [item], by: { k: item } };
+
+  for (const U of ["A", "Union(A, B)"]) {
+    for (const site of Object.keys(SITES)) {
+      test.each([
+        "([a.last for a in input.as if a.kind == 'a'] if input.as else input.old)",
+        "([a.last for a in input.as if a.kind == 'a'] :- input.old)",
+        "([a?.sure for a in input.as if a.kind == 'a'] if input.as else [input.by['k']])",
+        "(input.old if input.as else values(input.by))",
+      ])(`${site}, with items of ${U}: %s`, async (list) => {
+        expect(await ok(flowOf(site, U, list), inputs)).toEqual([[null, 3n, 1n]]);
+      });
+    }
+  }
 });
 
 describe("a builtin argument of a kind the builtin never takes is a load error", () => {

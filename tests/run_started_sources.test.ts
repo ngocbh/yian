@@ -800,7 +800,7 @@ test("a run started under codeRoot resumes under it, with or without codeRoot pa
 
   for (const codeRoot of [undefined, root, `${root}-link`]) {
     const log = await cutRun(flow, 9);
-    expect((await loadRecordedFlow(log, { env: hostEnv(logs), codeRoot }))!.compiled.flowId).toBe("root");
+    expect((await loadRecordedFlow(log, { codeRoot }))!.compiled.flowId).toBe("root");
     const resumed = await advance({ log, env: hostEnv(logs), codeRoot });
     expect(resumed.status, resumed.failure?.message).toBe("succeeded");
     expect(resumed.output).toBe("up:x");
@@ -833,7 +833,7 @@ test.each(MOVED_OUT)(
       const error = await loadErrorAsync(advance({ log, env: hostEnv(logs), codeRoot }));
       expect(error.message).toEndWith(" is outside the code root");
       expect(readFileSync(log).equals(before)).toBe(true);
-      const loadError = await loadErrorAsync(loadRecordedFlow(log, { env: hostEnv(logs), codeRoot }));
+      const loadError = await loadErrorAsync(loadRecordedFlow(log, { codeRoot }));
       expect(loadError.message).toEndWith(" is outside the code root");
     }
   },
@@ -883,11 +883,10 @@ test("a codeRoot other than the recorded one is refused before anything is appen
     const before = readFileSync(log);
     const given = realpathSync(codeRoot);
     const message = `run log ${log}: codeRoot '${given}' isn't the run's code root ${recorded}; leave out codeRoot`;
-    const options = { env: hostEnv(logs), codeRoot };
     for (const call of [
-      () => advance({ log, ...options }),
-      () => loadRecordedFlow(log, options),
-      () => foldRunLog(log, options),
+      () => advance({ log, env: hostEnv(logs), codeRoot }),
+      () => loadRecordedFlow(log, { codeRoot }),
+      () => foldRunLog(log, { codeRoot }),
     ]) {
       const error = await rejected(call());
       expect(error).toBeInstanceOf(RangeError);
@@ -910,7 +909,7 @@ test("foldRunLog folds a run started under codeRoot whose CODE files stay inside
   const { flow } = await writeCodeFlow(root, root);
   const log = await runInto(flow);
 
-  const folded = await foldRunLog(log, { env: hostEnv(logs) });
+  const folded = await foldRunLog(log);
 
   expect(folded.flow.compiled.flowId).toBe("root");
   expect(folded.records).toHaveLength(readRunLog(log).length);
@@ -927,7 +926,7 @@ test.each(MOVED_OUT)(
     change(flows, out);
     const before = readFileSync(log);
 
-    const error = await loadErrorAsync(foldRunLog(log, { env: hostEnv(logs) }));
+    const error = await loadErrorAsync(foldRunLog(log));
     expect(error.message).toEndWith(" is outside the code root");
     expect(readFileSync(log).equals(before)).toBe(true);
   },
@@ -942,7 +941,7 @@ test("foldRunLog ignores codeRoot for a flow built in code", async () => {
   expect(started(log).flow).toBeNull();
   linkCodeFileOut(flows, out);
 
-  const folded = await foldRunLog(log, { env: hostEnv(logs), flow: built, codeRoot: root });
+  const folded = await foldRunLog(log, { flow: built, codeRoot: root });
 
   expect(foldedOutput(folded)).toBe("up:x");
 });

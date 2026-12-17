@@ -1903,6 +1903,21 @@ test(
   TIMEOUT,
 );
 
+test(
+  "an earlier chat goes on in a new one whatever the YIAN_* values are now",
+  async () => {
+    const before = chatIo();
+    before.stdin.write("remember 9\n/exit\n");
+    expect((await homeChat(before.io, new AnsweringModel(() => textReply("ok")))).code).toBe(0);
+    const { io, stdin, stderr } = chatIo({ environment: (name) => (name === "YIAN_AGENT_RETRIES" ? "4" : env(name)) });
+    stdin.write("and?\n/exit\n");
+    const model = new AnsweringModel(() => textReply("9"));
+    expect((await homeChat(io, model, { continue: true })).code, stderr()).toBe(0);
+    expect(shown(model.requests[0]!)).toContain("remember 9");
+  },
+  TIMEOUT,
+);
+
 const IMAGE = new TextEncoder().encode("not really a png");
 const IMAGE_FILE = `media/${createHash("sha256").update(IMAGE).digest("hex")}.png`;
 

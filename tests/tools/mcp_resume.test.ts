@@ -341,7 +341,7 @@ for (const [what, grants] of [
       expect(stepsOf(log, "tools_offered")).toHaveLength(1);
       expect(offer["groups"]).toEqual(listed.map((step) => ({ group: step["group"]!, place: null, source: "mcp", digest: step["digest"]! })));
       expect(model.requests[0]!.tools.map((spec) => spec.name)).toContain("one_echo");
-      expect((await agentCall(log, agentCalls(log)[0]!, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+      expect((await agentCall(log, agentCalls(log)[0]!)).digestMismatch).toBe(false);
       for (const server of [...Object.values(first), ...again.map(([server]) => server)]) await expectClosed(server);
     },
     SLOW,
@@ -377,7 +377,7 @@ test(
     expect(tools.some((name) => name.startsWith("one_"))).toBe(true);
     expect(tools.some((name) => name.startsWith("gone_"))).toBe(false);
     expect(model.requests[0]!.messages[0]!.text()).toContain("The tools of MCP server 'gone' aren't offered: it didn't start.");
-    expect((await agentCall(log, agentCalls(log)[0]!, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+    expect((await agentCall(log, agentCalls(log)[0]!)).digestMismatch).toBe(false);
     for (const server of [one, gone, oneAgain, goneAgain]) await expectClosed(server);
   },
   SLOW,
@@ -422,7 +422,7 @@ test(
     ]);
     expect(pids(file)).toEqual([]);
     expect([stepsOf(log, "tools_listed").length, stepsOf(log, "tools_offered").length]).toEqual([1, 1]);
-    for (const call of agentCalls(log)) expect((await agentCall(log, call, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+    for (const call of agentCalls(log)) expect((await agentCall(log, call)).digestMismatch).toBe(false);
     await expectClosed(one);
   },
   SLOW,
@@ -492,7 +492,7 @@ function nodesOf(log: string, kind: string): string[] {
 /** Check that every model call of the log at `log` rebuilds to the request it recorded. */
 async function expectRebuilt(log: string): Promise<void> {
   for (const call of agentCalls(log)) {
-    const view = await agentCall(log, call, { env: hostEnv(dir) });
+    const view = await agentCall(log, call);
     expect([view.request === null, view.digestMismatch], `${call.nodeId} ${call.n}`).toEqual([false, false]);
   }
 }
@@ -1673,7 +1673,7 @@ test("a request rebuilt from an offer that names a key twice, offered from one s
   const edited = text.replace(left("null", "name_clash"), left('"it stopped"', "didnt_start"));
   expect(edited === text).toBe(false);
   writeFileSync(log, edited);
-  const view = await agentCall(log, agentCalls(log)[0]!, { env: hostEnv(dir) });
+  const view = await agentCall(log, agentCalls(log)[0]!);
   expect(view.request!.tools.map((spec) => spec.name)).toEqual(["fake_echo"]);
 }, SLOW);
 

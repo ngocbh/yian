@@ -689,9 +689,9 @@ test.each([
   const said = (result.output as { said: { parts: { text: string }[] }[] }).said;
   expect(said.map((message) => message.parts.map((part) => part.text))).toEqual([["be brief, by nobody"], ["done"]]);
   // What a host reads back has the same types.
-  const view = await nodeView(log, "chat", 1, { env: NO_ENV });
+  const view = await nodeView(log, "chat", 1);
   expect(view.inputs!.map(({ name, type }) => [name, type])).toEqual([["event", "dict(str,int)"]]);
-  const call = await agentCall(log, agentCalls(log)[0]!, { env: NO_ENV });
+  const call = await agentCall(log, agentCalls(log)[0]!);
   expect(call.digestMismatch).toBe(false);
   expect(call.request!.messages.map(({ parts }) => parts.map((part) => (part as TextPart).text))).toEqual([
     ["Say 1."],

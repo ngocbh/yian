@@ -340,7 +340,7 @@ test("stepTools takes the hook's call as the grant, wherever the agent is, and r
     ["plain/c", "deep", [["plain/c/deep/d", MERGE]]],
   ]);
 
-  const recorded = (await loadRecordedFlow(log, { env: NO_ENV }))!;
+  const recorded = (await loadRecordedFlow(log))!;
   expect(stepTools(recorded)).toEqual(stepTools(read));
   expect(stepTools(recorded, { grant: { node: "a", tool: "kid" } })).toEqual(stepTools(read, { grant: { node: "a", tool: "kid" } }));
 });

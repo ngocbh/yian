@@ -3826,7 +3826,7 @@ async function checkInvariants(
     crashedAttempts: Object.fromEntries(inspection.crashedAttempts),
     failure: inspection.failure === null ? null : failureForm(inspection.failure, flow),
   });
-  const exact = form(inspectRun(log, { flow, env: options.env }));
+  const exact = form(inspectRun(log, { flow }));
   // The replay's background calls are the reducer's own; the check is that a scan of the records agrees.
   const withCalls = { ...expected, background: exact.background };
   compare(`inspectRun with the flow${at}`, exact, withCalls);
@@ -4408,7 +4408,7 @@ export async function crashSweep(
       const before = readFileSync(log);
       for (const [how, inspection] of [
         ["without the flow", () => inspectRun(log)],
-        ["with the flow", () => inspectRun(log, { flow, env })],
+        ["with the flow", () => inspectRun(log, { flow })],
       ] as const) {
         const status = inspection().status;
         if (status !== "unstarted") throw new CaseFailure(`inspectRun ${how} read ${status}, not unstarted${at}`);

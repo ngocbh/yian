@@ -246,7 +246,7 @@ test(
     expect({ ...left, error: null } as JsonObject).toEqual({ group: "bad", place: null, source: "mcp", reason: "didnt_start", error: null });
     expect(left["error"]).toStartWith("MCP server 'bad' didn't start");
     // The agent-call view rebuilds the same request from the log.
-    const view = await agentCall(log, agentCalls(log)[0]!, { env: hostEnv(dir) });
+    const view = await agentCall(log, agentCalls(log)[0]!);
     expect(view.digestMismatch).toBe(false);
     expect(view.request!.system).toContain(NOTE);
     expect(view.request!.tools.map((spec) => spec.name)).toEqual(first.tools);
@@ -591,7 +591,7 @@ test(
     expect(refused).toEqual([["named", [{ tool: "a\ufffd", error: "its name has half a character (a lone surrogate)" }]], ["told", undefined]]);
     expect(model.requests[0]!.tools.map((spec) => [spec.name, spec.description])).toEqual([["told_ask", "Cut \ufffd"]]);
     expect(toolResults(model, 1)).toEqual([["MCP server 'told' tool 'ask': no \ufffd (code -32603)", true]]);
-    for (const call of agentCalls(log)) expect((await agentCall(log, call, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+    for (const call of agentCalls(log)) expect((await agentCall(log, call)).digestMismatch).toBe(false);
     for (const server of Object.values(servers)) await expectClosed(server);
   },
   SLOW,
@@ -760,7 +760,7 @@ output: \${a.output}
     expect(stepsOf(log, "tools_listed")).toHaveLength(1);
     expect(stepsOf(log, "tools_offered")).toHaveLength(3);
     expect(pids(file)).toHaveLength(1);
-    for (const call of agentCalls(log)) expect((await agentCall(log, call, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+    for (const call of agentCalls(log)) expect((await agentCall(log, call)).digestMismatch).toBe(false);
     await expectClosed(server, file);
   },
   SLOW,
@@ -878,7 +878,7 @@ test(
     const resumed = await advance({ log, env: hostEnv(dir), tools: { fake: second }, models: serving(new ScriptedModel([answer()])) });
     expect(resumed.status).toBe("succeeded");
     expect(existsSync(file)).toBe(false);
-    expect((await agentCall(log, agentCalls(log)[0]!, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+    expect((await agentCall(log, agentCalls(log)[0]!)).digestMismatch).toBe(false);
     await expectClosed(second);
   },
   SLOW,
@@ -931,7 +931,7 @@ output: \${four.output + five.output}
     expect(stepsOf(log, "tools_listed").map(([node, { tools, refused }]) => [node, (tools as JsonObject[]).map(({ name }) => name), refused])).toEqual([
       ["one", ["ok"], MIXED_REFUSED],
     ]);
-    for (const call of agentCalls(log)) expect((await agentCall(log, call, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+    for (const call of agentCalls(log)) expect((await agentCall(log, call)).digestMismatch).toBe(false);
     await expectClosed(server);
   },
   SLOW,
@@ -966,7 +966,7 @@ output: \${two.output}
     expect(resumed.failure).toBeNull();
     for (const index of [0, 1]) expect(sent(again, index).system).toContain("MCP server 'fake' are offered: 3 can't be used here.");
     expect(stepsOf(log, "tools_listed")).toHaveLength(1);
-    for (const call of agentCalls(log)) expect((await agentCall(log, call, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+    for (const call of agentCalls(log)) expect((await agentCall(log, call)).digestMismatch).toBe(false);
     for (const server of [first, second]) await expectClosed(server);
   },
   SLOW,
@@ -1037,7 +1037,7 @@ output: \${four.output}
       ["three", []],
     ]);
     expect(stepsOf(log, "tools_listed").map(([node, { group }]) => [node, group])).toEqual([["one", "many"], ["one", "few"]]);
-    for (const call of agentCalls(log)) expect((await agentCall(log, call, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+    for (const call of agentCalls(log)) expect((await agentCall(log, call)).digestMismatch).toBe(false);
     for (const server of Object.values(servers)) await expectClosed(server);
   },
   SLOW,
@@ -1447,7 +1447,7 @@ test(
     const digests = stepsOf(log, "tools_listed").map(([, step]) => step["digest"]);
     const offered = stepsOf(log, "tools_offered").map(([, offer]) => (offer["groups"] as JsonObject[])[0]!["digest"]);
     expect(offered).toEqual([0, 0, 0, 0, 0, 0, 1, 1, 1, 1].map((index) => digests[index === 0 ? 0 : 2]));
-    for (const call of agentCalls(log)) expect((await agentCall(log, call, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+    for (const call of agentCalls(log)) expect((await agentCall(log, call)).digestMismatch).toBe(false);
   },
   SLOW,
 );
@@ -1668,7 +1668,7 @@ output: \${step.output}
       expect(places(log)).toEqual([["whole", ["mcp/fake"]], ["part", ["mcp/fake"]]]);
       expect(stepsOf(log, "tools_offered").map(([, offer]) => offer["sets"])).toEqual([{}, {}]);
       expect(stepsOf(log, "tools_listed")).toHaveLength(1);
-      for (const call of agentCalls(log)) expect((await agentCall(log, call, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+      for (const call of agentCalls(log)) expect((await agentCall(log, call)).digestMismatch).toBe(false);
       expect(readFileSync(log, "utf8")).not.toContain("SECRET-LABEL");
       expect(files.map((file) => pids(file).length)).toEqual([1, 0]);
       for (const [index, server] of Object.values(members).entries()) await expectClosed(server, files[1 - index]);
@@ -2046,7 +2046,7 @@ output: \${worker.output}
       // Each server listed once, and started once for the run.
       expect(stepsOf(log, "tools_listed").map(([node, step]) => [node, step["group"]])).toEqual([["whole", "fake"], ["whole", "other"]]);
       expect([pids(files[0]!).length, readFileSync(log, "utf8").includes("SECRET-LABEL")]).toEqual([1, false]);
-      for (const call of agentCalls(log)) expect((await agentCall(log, call, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+      for (const call of agentCalls(log)) expect((await agentCall(log, call)).digestMismatch).toBe(false);
       for (const server of Object.values(set)) await expectClosed(server);
     },
     SLOW,
@@ -2310,7 +2310,7 @@ output: \${worker.output}
       ["The tools of MCP server 'bad' aren't offered: it didn't start."],
     ]);
     const [call] = agentCalls(log);
-    expect((await agentCall(log, call!, { env: hostEnv(dir) })).digestMismatch).toBe(false);
+    expect((await agentCall(log, call!)).digestMismatch).toBe(false);
   }, SLOW);
 
   test("each member left out under a key the agent isn't offered gets a note of its own", async () => {

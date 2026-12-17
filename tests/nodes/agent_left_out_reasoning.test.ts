@@ -128,7 +128,7 @@ function steps(log: string, node = "second"): [failed: boolean, leftOut: unknown
 async function shown({ log, env, models }: Awaited<ReturnType<typeof run>>) {
   const views = [];
   for (const entry of agentCalls(log).filter(({ nodeId }) => nodeId === "second")) {
-    const { request, digestMismatch } = await agentCall(log, entry, { env, models });
+    const { request, digestMismatch } = await agentCall(log, entry, { models });
     expect(digestMismatch).toBe(false);
     const holding = request!.messages.flatMap(({ parts }, i) => (parts.some(({ type }) => type === "reasoning") ? [i] : []));
     views.push([request!.reasoningLeftOut, holding]);
@@ -212,7 +212,7 @@ test("a call shows what its last attempt went without", async () => {
   const result = await runFlow(await loadFlow(handOver("openai", "model-1")), {}, { log, env, models, tools: TOOLS() });
   expect(result.status, result.failure?.message).toBe("succeeded");
   const entry = agentCalls(log).find(({ nodeId, attempts }) => nodeId === "second" && attempts === 2)!;
-  const view = await agentCall(log, entry, { env, models });
+  const view = await agentCall(log, entry, { models });
   expect(view.request!.reasoningLeftOut).toEqual([{ reason: "unknown_field", messages: [1] }]);
 });
 

@@ -172,7 +172,7 @@ test("a log whose 403 failed its node as node.execute, as older yian wrote, keep
   expect(text.split('"code":"node.execute"')).toHaveLength(2);
   writeFileSync(log, text);
   // Read from the records alone, then replayed with the flow.
-  for (const options of [{}, { flow: await loadFlow(FLOW), env: envOf() }]) {
+  for (const options of [{}, { flow: await loadFlow(FLOW) }]) {
     const { status, failure } = inspectRun(log, options);
     expect([status, failure?.code]).toEqual(["failed", "node.execute"]);
   }

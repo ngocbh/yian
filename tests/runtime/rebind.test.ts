@@ -156,7 +156,7 @@ test("a run whose connection was added again goes on once its name is rebound to
   expect(degraded).toEqual(["other_account"]);
   const calls = agentCalls(rig.log);
   expect(calls).toHaveLength(2);
-  for (const call of calls) expect((await agentCall(rig.log, call, { env: rig.env })).digestMismatch).toBe(false);
+  for (const call of calls) expect((await agentCall(rig.log, call)).digestMismatch).toBe(false);
   // A replay gives the same table.
   const replayed = replayRunLog(flow, MemoryRunLog.fromRecords(readRunLog(rig.log)));
   expect([...replayed.connections]).toMatchObject([["work", { name: "work", id: second }]]);
@@ -812,7 +812,7 @@ describe("a chat whose connection is another by its next turn", () => {
     expect(rig.bound()).toEqual([["office", "office", first], ["office", "office", second], ["office", "office", second]]);
     expect(rig.rebound()).toHaveLength(1);
     // Each call still says the connection it used, and its request is rebuilt as it was sent.
-    const views = await Promise.all(agentCalls(rig.log).map((call) => agentCall(rig.log, call, { env: rig.env })));
+    const views = await Promise.all(agentCalls(rig.log).map((call) => agentCall(rig.log, call)));
     expect(views.map(({ connection, digestMismatch }) => [connection?.method, digestMismatch])).toEqual([["api_key", false], ["subscription", false], ["subscription", false]]);
     const replayed = replayRunLog(flow, MemoryRunLog.fromRecords(readRunLog(rig.log)));
     expect([...replayed.connections]).toMatchObject([["office", { id: second, method: "subscription" }]]);
@@ -830,7 +830,7 @@ describe("a chat whose connection is another by its next turn", () => {
     expect(models.requests[1]!.body["model"]).toBe("claude-test");
     expect(JSON.stringify(models.requests[2]!.body)).toContain("from claude");
     expect(rig.bound().map(([, , id]) => id).slice(1)).toEqual([second, second]);
-    const views = await Promise.all(agentCalls(rig.log).map((call) => agentCall(rig.log, call, { env: rig.env })));
+    const views = await Promise.all(agentCalls(rig.log).map((call) => agentCall(rig.log, call)));
     expect(views.map(({ connection, digestMismatch }) => [connection?.provider, digestMismatch])).toEqual([["openai", false], ["anthropic", false], ["anthropic", false]]);
   });
 
@@ -954,7 +954,7 @@ describe("an agent whose provider a value gives, or its flow writes beside the c
     expect(result.status, result.failure?.message).toBe("waiting");
     expect(sentTo(models).at(-1)).toEqual(["api.openai.com", "sk-d"]);
     expect(sentTo(models).filter(([host]) => host === "api.anthropic.com")).toEqual([]);
-    const views = await Promise.all(agentCalls(rig.log).map((call) => agentCall(rig.log, call, { env: rig.env })));
+    const views = await Promise.all(agentCalls(rig.log).map((call) => agentCall(rig.log, call)));
     expect(views.map(({ digestMismatch }) => digestMismatch)).toEqual(views.map(() => false));
     const replayed = replayRunLog(flow, MemoryRunLog.fromRecords(readRunLog(rig.log)));
     expect([...replayed.connections]).toMatchObject([["office", { name: "spare", provider: "openai" }]]);
@@ -1092,7 +1092,7 @@ describe("an agent still at work on the connection", () => {
     expect(models.requests).toHaveLength(1);
     expect(rig.bound()).toEqual([["office", "office", first]]);
     const [call] = agentCalls(rig.log);
-    const view = await agentCall(rig.log, call!, { env: rig.env });
+    const view = await agentCall(rig.log, call!);
     expect([view.connection?.provider, view.connection?.method, view.interrupted, view.digestMismatch]).toEqual(["openai", "api_key", true, false]);
     // The next turn binds the new one.
     expect((await say("two")).status).toBe("waiting");

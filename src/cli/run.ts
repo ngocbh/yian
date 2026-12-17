@@ -91,7 +91,7 @@ import {
   staticNodes,
   updateRunIndex,
 } from "../run.ts";
-import { iterRunRecords, type NodeStepRecord, type RunResumedRecord, type RunStartedRecord } from "../runtime/log.ts";
+import { checkRunSettings, iterRunRecords, type NodeStepRecord, type RunResumedRecord, type RunStartedRecord } from "../runtime/log.ts";
 import { folderMismatch } from "../runtime/run_index.ts";
 import { wakeAt } from "../runtime/waits.ts";
 import { ASK_USER, BUILTIN_TOOL_IDS } from "../tools/context.ts";
@@ -1252,7 +1252,8 @@ async function startRun(
     let refusal: string | null;
     try {
       // `advance` compiles it again: it refuses a flow for a run with recorded files.
-      recorded = await loadRecordedFlow(options.resume, { env: io.env });
+      checkRunSettings(options.resume, io.env);
+      recorded = await loadRecordedFlow(options.resume);
       refusal = programRunRefusal(options.resume);
     } catch (error) {
       if (error instanceof LoadError) {

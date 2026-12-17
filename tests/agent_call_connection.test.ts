@@ -49,7 +49,7 @@ const fullView = (name: string, id: string, endpoint: string): AgentCallConnecti
 /** Each call's connection, as `agentCalls` lists it and as `agentCall` shows it. */
 async function connections(rig: ConnectionRig): Promise<[(AgentCallConnection | null)[], (AgentCallConnection | null)[]]> {
   const listed = agentCalls(rig.log);
-  const views = await Promise.all(listed.map((call) => agentCall(rig.log, call, { env: rig.env })));
+  const views = await Promise.all(listed.map((call) => agentCall(rig.log, call)));
   return [listed.map(({ connection }) => connection), views.map(({ connection }) => connection)];
 }
 
@@ -63,7 +63,7 @@ test("a call on a saved connection shows it as the log recorded it, with no key 
   await saveFull(rig, "work", "https://b.example/v1");
   const shown = fullView("work", id, "https://a.example/v1");
   expect(await connections(rig)).toEqual([[shown], [shown]]);
-  const views = [agentCalls(rig.log), await agentCall(rig.log, agentCalls(rig.log)[0]!, { env: rig.env })];
+  const views = [agentCalls(rig.log), await agentCall(rig.log, agentCalls(rig.log)[0]!)];
   const text = JSON.stringify(views, (_, value) => (typeof value === "bigint" ? String(value) : value));
   for (const secret of ["sk-work-5a1f", "gw-work-77b2"]) expect(text).not.toContain(secret);
 });
@@ -81,7 +81,7 @@ test.each([
   const [call] = agentCalls(rig.log);
   expect(call!.purpose).not.toBe("chat");
   const text = async () => {
-    const view = await agentCall(rig.log, call!, { env: rig.env });
+    const view = await agentCall(rig.log, call!);
     expect([view.unrebuilt, view.digestMismatch]).toEqual([null, false]);
     return JSON.stringify(view, (_key, value) => (typeof value === "bigint" ? String(value) : value));
   };
@@ -161,7 +161,7 @@ test.each([
   const [entry] = agentCalls(rig.log);
   expect(entry!.connection).toBeNull();
   expect(JSON.stringify(entry)).not.toContain("sk-planted-0e4b");
-  const refused = await agentCall(rig.log, entry!, { env: rig.env }).catch((error) => error);
+  const refused = await agentCall(rig.log, entry!).catch((error) => error);
   expect(refused).toBeInstanceOf(RangeError);
   expect(refused.message).toMatch(/Invalid recorded connection \w+$/);
   expect(refused.message).not.toContain("sk-planted-0e4b");
@@ -193,7 +193,7 @@ test("each attempt of a call says its own connection: one that failed, then one 
   const result = await advance({ log: rig.log, env: rig.env, models: recording(rig.env, answers("done")), rebind: { work: "spare" } });
   expect(result.status, result.failure?.message).toBe("succeeded");
   const [entry] = agentCalls(rig.log);
-  const view = await agentCall(rig.log, entry!, { env: rig.env });
+  const view = await agentCall(rig.log, entry!);
   const [before, after] = [fullView("work", first, "https://a.example/v1"), fullView("spare", spare, "https://b.example/v1")];
   expect([entry!.attempts, entry!.connection, view.connection]).toEqual([2, after, after]);
   expect(view.attempts.map(({ error, connection }) => [error === null, connection])).toEqual([[false, before], [true, after]]);

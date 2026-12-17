@@ -918,7 +918,7 @@ const resultsOf = (log: string, node = "worker") =>
 
 /** Expect every request the log's agents sent to rebuild. */
 async function expectRequestsRebuild(log: string, env: Env | null = null): Promise<void> {
-  for (const call of agentCalls(log)) expect((await agentCall(log, call, { env })).digestMismatch).toBe(false);
+  for (const call of agentCalls(log)) expect((await agentCall(log, call)).digestMismatch).toBe(false);
 }
 
 const toolNames = (model: ScriptedModel, index: number) => model.requests[index]!.tools.map(({ name }) => name);

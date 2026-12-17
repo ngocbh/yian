@@ -499,7 +499,7 @@ test("foldRunLog yields each accepted commit's value, rebuilt for a derived comm
     .map((line) => (parseJson(line, "codec") as Record<string, any>)["payload"] as Record<string, any>);
   const log = freshLog();
   await runFlow(await load(CHAT), {}, chatOptions(log));
-  const folded = await foldRunLog(log, { env: NO_ENV });
+  const folded = await foldRunLog(log);
   let derived = 0;
   let messages = 0;
   let index = 0;
@@ -529,7 +529,7 @@ test("foldRunLog yields each accepted commit's value, rebuilt for a derived comm
 test("foldRunLog reads an inner LOOP __end__ value from a finished log", async () => {
   const log = freshLog();
   await runFlow(await load(CHAT), {}, chatOptions(log));
-  const folded = await foldRunLog(log, { env: NO_ENV });
+  const folded = await foldRunLog(log);
   const end = folded.records.find(
     ({ entry }) => entry.envelope.record instanceof PoolCommitRecord && entry.envelope.record.key === "chat#1/__end__",
   )!;
@@ -551,7 +551,7 @@ test("foldRunLog yields null for a commit no success accepts", async () => {
   const at = commitSeqOf(whole, "chat#1/__end__");
   const log = freshLog();
   await crashAfter(at + 1, () => runFlow(CHAT_FLOW!, {}, chatOptions(log)));
-  const folded = await foldRunLog(log, { env: NO_ENV });
+  const folded = await foldRunLog(log);
   const pending = folded.records[at]!;
   expect(pending.entry.envelope.record).toBeInstanceOf(PoolCommitRecord);
   expect(pending.value).toBeNull();

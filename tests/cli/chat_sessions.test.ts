@@ -22,6 +22,7 @@ import {
   timeAgo,
 } from "../../src/cli/chat_sessions.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
+import { withEnv } from "../../src/defaults.ts";
 import type { Request } from "../../src/llm/messages.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { ConnectionFault } from "../../src/llm_clients/auth/index.ts";
@@ -214,11 +215,14 @@ test(
       // The user's two lines and the two replies.
       ["named", "Fixing the parser", "fix my parser", 4],
     ]);
-    const seed = await sessionSeed(sessions[3]!, runsDir, NO_ENV);
+    const seed = await sessionSeed(sessions[3]!, runsDir);
     expect(seed.title).toBe("Fixing the parser");
     expect(seed.messages).toBe(4);
+    // The same whatever this process's YIAN_* values are.
+    const raised = (name: string) => (name === "YIAN_AGENT_RETRIES" ? "4" : undefined);
+    expect(await withEnv(raised, () => sessionSeed(sessions[3]!, runsDir))).toEqual(seed);
     // A chat that tried keeps its empty name, so the one going on from it isn't named either.
-    expect((await sessionSeed(sessions[2]!, runsDir, NO_ENV)).title).toBe("");
+    expect((await sessionSeed(sessions[2]!, runsDir)).title).toBe("");
   },
   TIMEOUT,
 );
@@ -306,7 +310,7 @@ test(
     await chatRun("done", root, ["remember 7", modelMessage({ connection: "env:OPENAI_API_KEY", model: "gpt-5" }, "the user")]);
     await chatRun("left", root, ["remember 9"], { end: false });
     const [left, done] = chatSessions(runsDir, root);
-    const finished = await sessionSeed(done!, runsDir, NO_ENV);
+    const finished = await sessionSeed(done!, runsDir);
     expect(finished.model).toEqual({ connection: "env:OPENAI_API_KEY", model: "gpt-5" });
     expect(finished.transcript.summary).toBe("");
     // Turn by turn: an action no reply read joins the last turn, as a turn of its own would use
@@ -319,7 +323,7 @@ test(
         }),
       );
     expect(texts(finished)).toEqual([["remember 7", "re: 1", "/model"]]);
-    const waiting = await sessionSeed(left!, runsDir, NO_ENV);
+    const waiting = await sessionSeed(left!, runsDir);
     expect(texts(waiting)).toEqual([["remember 9", "re: 1"]]);
     // It ran on the defaults, which a chat going on from it uses too.
     expect(waiting.model).toBeNull();
@@ -370,7 +374,7 @@ test(
     await close(log, "owner_messages");
     expect((await advance({ env: NO_ENV, log })).status).toBe("succeeded");
     const session = { runId: "old", log, startedAt: "", firstLine: "hi", title: null, messages: 1, model: null, chosen: null };
-    const seed = await sessionSeed(session, runsDir, NO_ENV);
+    const seed = await sessionSeed(session, runsDir);
     expect(seed.transcript).toEqual({ summary: "", history: [["hi"]] });
   },
   TIMEOUT,
@@ -429,7 +433,7 @@ test(
     const session = {
       runId: "moved", log, startedAt: "", firstLine: "go on", title: null, messages: 4, model: null, chosen: null,
     };
-    const seed = await sessionSeed(session, runsDir, NO_ENV);
+    const seed = await sessionSeed(session, runsDir);
     expect(seed.transcript.summary).toBe("S1");
     const model = new ScriptedModel(["S3", "ok"].map(textReply), llmConfig);
     const next = runLogPath(runsDir, "next");
@@ -462,7 +466,7 @@ test(
     await chatRun("other-r4", tmp, ["x"], { end: false });
     await chatRun("chat-1-r5", tmp, ["x"], { end: false });
     const [session] = chatSessions(runsDir, root);
-    const seed = await sessionSeed(session!, runsDir, NO_ENV);
+    const seed = await sessionSeed(session!, runsDir);
     expect(seed.waiting.sort((a, b) => a.run.localeCompare(b.run))).toEqual([
       { run: "chat-r1", kind: "inbox", log: waiting },
       { run: "chat-r2-r3", kind: "inbox", log: nested },
@@ -504,7 +508,7 @@ async function losingChat(
       return true;
     }
   };
-  const seed = () => sessionSeed({ runId: "losing", log, title: null, chosen: null }, runsDir, NO_ENV);
+  const seed = () => sessionSeed({ runId: "losing", log, title: null, chosen: null }, runsDir);
   return { log, move, seed };
 }
 

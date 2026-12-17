@@ -883,7 +883,7 @@ const honors = (path: string) => steps(path).flatMap((step) => (step["kind"] ===
 
 /** `writer.new_messages` of the run at `path`, as `[role, text or part types]` per message. */
 async function newMessages(path: string): Promise<[string, string][]> {
-  const folded = await foldRunLog(path, { env: retriesEnv(0) });
+  const folded = await foldRunLog(path);
   const value = folded.records.findLast(
     ({ entry }) => entry.envelope.record instanceof PoolCommitRecord && entry.envelope.record.key === "writer.new_messages",
   )!.value!.toObject() as { role: string; parts: { type: string; text?: string }[] }[];

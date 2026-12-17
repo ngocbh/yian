@@ -55,6 +55,9 @@ YIAN_AGENT_RETRIES is 4 here, but this run started with the default 2; unset YIA
 A log that recorded a variable this version doesn't know, or a value outside its range, can't be
 resumed.
 
+Reading a run needs no such match: it is read under the values it recorded. So you can look at a run, or
+go on from an earlier chat in a new one, after you change a value.
+
 ### All defaults and limits
 
 An entry whose valid values say "can only be lowered" has its default as its maximum.

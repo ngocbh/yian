@@ -128,7 +128,7 @@ test("YAML: the inbox handle crosses a call into the child's take", async () => 
   const log = freshLog();
   expect((await runFlow(await loadFlow(CALLED), {}, { log, env })).status).toBe("waiting");
   // The expansion's derived commit of the child's START rebuilds to the handle.
-  const folded = await foldRunLog(log, { env });
+  const folded = await foldRunLog(log);
   const childStart = folded.records.find(
     (folded) => folded.entry.envelope.record instanceof PoolCommitRecord && folded.entry.envelope.record.key === `child/${START_ID}`,
   );

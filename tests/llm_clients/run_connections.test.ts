@@ -756,7 +756,7 @@ test("replaying a log reads no saved connection", async () => {
   expect((await runFlow(flow, {}, { ...options, models: recording(rig.env, answers("ok")) })).status).toBe("succeeded");
   rig.spoil();
   expect(replayRunLog(flow, MemoryRunLog.fromRecords(readRunLog(rig.log))).result).not.toBeNull();
-  const call = await agentCall(rig.log, { nodeId: "a0", n: 2 }, { env: rig.env });
+  const call = await agentCall(rig.log, { nodeId: "a0", n: 2 });
   expect([call.digestMismatch, call.request?.model]).toEqual([false, "gpt-x"]);
 });
 

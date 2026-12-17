@@ -606,7 +606,7 @@ test("the agent-call view rebuilds the request of an agent granting module tools
   // The view reads the recorded specs, never the module.
   writeFileSync(join(dir, "crm.ts"), tools(["create", "lookup"]).replace('"lookup."', '"Find."'));
 
-  const view = (call: { nodeId: string; n: number }) => agentCall(log, call, { env: hostEnv(dir) });
+  const view = (call: { nodeId: string; n: number }) => agentCall(log, call);
   const views = await Promise.all(agentCalls(log).map(view));
 
   const specs = (tools: readonly { name: string; description: string }[] | undefined) =>
@@ -762,7 +762,7 @@ test("the agent-call view rebuilds a background agent's request with yian's wait
   const { log } = await movedModuleCall(flag);
   writeFileSync(flag, "");
 
-  const views = await Promise.all(agentCalls(log).map((call) => agentCall(log, call, { env: hostEnv(dir) })));
+  const views = await Promise.all(agentCalls(log).map((call) => agentCall(log, call)));
 
   expect(views.map((view) => view.digestMismatch)).toEqual([false, false]);
   expect(views[0]!.request!.tools[0]!.parameters).toMatchObject({ properties: { wait: { type: "number" } } });

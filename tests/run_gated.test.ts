@@ -227,7 +227,7 @@ output: \${reply.output}
   expect((await runFlow(flow, {}, options)).status).toBe("waiting");
   await release(log, pendingCalls(log)[0]!.callId, { env: NO_ENV, note: "approved" });
   expect((await advance(options)).status).toBe("succeeded");
-  const views = await Promise.all(agentCalls(log).map((entry) => agentCall(log, entry, { env: NO_ENV })));
+  const views = await Promise.all(agentCalls(log).map((entry) => agentCall(log, entry)));
   const seen = views.flatMap((view) => view.toolResults.map(({ output, closed, note, held, releaseNote }) => [output, closed, note, held, releaseNote]));
   expect(seen).toEqual([
     ["not now", "refused", null, false, null],

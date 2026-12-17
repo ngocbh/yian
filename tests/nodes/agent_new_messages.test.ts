@@ -149,7 +149,7 @@ test("a CALL child's END reading it writes from: {'<call>/reply.new_messages': <
 test("replay rebuilds the reader's value from the messages commit", async () => {
   const { log, flow, result } = await run(toolTurn(), CHILD);
   const end = commits(log).find(({ record }) => record.nodeId === "c/__end__")!;
-  const folded = await foldRunLog(log, { env: (name) => (name === "YIAN_MODEL_RETRIES" ? "0" : NO_ENV(name)) });
+  const folded = await foldRunLog(log);
   expect(folded.records[end.seq]!.value!.toObject()).toEqual(result.output as MessageValue[]);
   const state = replayRunLog(flow, MemoryRunLog.fromRecords(readRunLog(log)));
   expect(logJson(state.pool.store.get("c")!.toWire())).toBe(logJson(folded.records[end.seq]!.value!.toWire()));

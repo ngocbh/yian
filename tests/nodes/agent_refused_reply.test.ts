@@ -137,7 +137,7 @@ async function newMessages(log: string): Promise<string[]> {
   let messages: unknown = null;
   await nodeViews(log, ({ nodeId, outputs }) => {
     if (nodeId === "count") messages = outputs.find(({ name }) => name === "new_messages")?.value;
-  }, env);
+  });
   return shown(messages as never);
 }
 
@@ -228,7 +228,7 @@ test("an older yian's log keeps the message: its history is the same on every re
   expect(sent(model)).toEqual(["assistant: null", MARKER, ASKED]);
   // The finished log, as its views read it: `next`'s request is the one it recorded.
   expect(await newMessages(older)).toEqual(["assistant: null", MARKER]);
-  const models = { ...options, models: serving(scripted([])) };
+  const models = { models: serving(scripted([])) };
   const call = agentCalls(older).find(({ nodeId }) => nodeId === "next")!;
   const { request, digestMismatch } = await agentCall(older, call, models);
   expect(shown(request!.messages as never)).toEqual(["assistant: null", MARKER, ASKED]);

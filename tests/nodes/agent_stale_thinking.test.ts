@@ -108,7 +108,7 @@ describe("examples/chat.yaml", () => {
     expect(api.refused).toEqual([]);
     // What is left out is a matter of the body: the recorded requests rebuild.
     for (const entry of agentCalls(log)) {
-      expect((await agentCall(log, entry, { env: NO_ENV, models })).digestMismatch).toBe(false);
+      expect((await agentCall(log, entry, { models })).digestMismatch).toBe(false);
     }
   });
 

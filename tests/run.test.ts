@@ -28,7 +28,7 @@ import { flowFingerprint } from "../src/compile/manifest.ts";
 import { END_ID, START_ID } from "../src/compile/model.ts";
 import { ComposedFlow } from "../src/compose/build/pipeline.ts";
 import { loadFlow } from "../src/compose/loader.ts";
-import { current, DefaultsError, DefaultsMismatchError, type Env } from "../src/defaults.ts";
+import { current, DefaultsError, type Env, withEnv } from "../src/defaults.ts";
 import { NodeSucceeded, type RunEvent, RunStarted } from "../src/events.ts";
 import { ExpressionError } from "../src/expr/index.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
@@ -253,12 +253,12 @@ test("the readers built on iterRunRecords pass maxLineBytes on, and a longer lin
   const env = hostEnv(dir);
   const readers: [string, () => unknown][] = [
     ["inspectRun", () => inspectRun(log, { maxLineBytes: limit })],
-    ["inspectRun with flow", () => inspectRun(log, { flow, env, maxLineBytes: limit })],
+    ["inspectRun with flow", () => inspectRun(log, { flow, maxLineBytes: limit })],
     ["pendingCalls", () => pendingCalls(log, { maxLineBytes: limit })],
     ["agentCalls", () => agentCalls(log, { maxLineBytes: limit })],
-    ["loadRecordedFlow", () => loadRecordedFlow(log, { env, maxLineBytes: limit })],
-    ["foldRunLog", () => foldRunLog(log, { env, maxLineBytes: limit })],
-    ["agentCall", () => agentCall(log, { nodeId: "plan", n: 1 }, { env, maxLineBytes: limit })],
+    ["loadRecordedFlow", () => loadRecordedFlow(log, { maxLineBytes: limit })],
+    ["foldRunLog", () => foldRunLog(log, { maxLineBytes: limit })],
+    ["agentCall", () => agentCall(log, { nodeId: "plan", n: 1 }, { maxLineBytes: limit })],
   ];
   for (const [name, read] of readers) {
     let caught: unknown;
@@ -1102,7 +1102,7 @@ function inspectBoth(path: string, flow: ComposedFlow) {
 /** `inspectRun` of `path` without and with `flow` (read in `hostEnv(dir)`), which must agree. */
 function inspectWithAndWithout(path: string, flow: ComposedFlow): RunInspection {
   const without = inspectRun(path);
-  expect(inspectRun(path, { flow, env: hostEnv(dir) })).toEqual(without);
+  expect(inspectRun(path, { flow })).toEqual(without);
   return without;
 }
 
@@ -1243,7 +1243,7 @@ test("inspectRun: END succeeded with another node ready but unstarted is succeed
   }
 
   expect(progressOf(inspectRun(path))).toEqual({ status: "succeeded", inFlight: [], crashedAttempts: new Map() });
-  expect(progressOf(inspectRun(path, { flow, env: hostEnv(dir) }))).toEqual({
+  expect(progressOf(inspectRun(path, { flow }))).toEqual({
     status: "crashed",
     inFlight: [],
     crashedAttempts: new Map(),
@@ -1315,20 +1315,15 @@ test("inspectRun reads a route that proved END unreachable as failed, with and w
   expect(inspectBoth(path, flow)).toEqual({ status: "failed", inFlight: [], crashedAttempts: new Map() });
 });
 
-test("inspectRun replays with the run's env", async () => {
+test("inspectRun replays under the values the run recorded, not the reader's", async () => {
   const path = join(dir, "env.jsonl");
   const flow = await load(WORK_FLOW);
   const env = hostEnv(dir, { YIAN_MAX_TOTAL_NODES: "5000" });
   await crashAfter(9, () => run(flow, {}, { log: path, numWorkers: 0, env }));
 
-  expect(progressOf(inspectRun(path, { flow, env }))).toEqual({
-    status: "crashed",
-    inFlight: ["work"],
-    crashedAttempts: new Map([["work", 1]]),
-  });
-  expect(thrownBy(() => inspectRun(path, { flow, env: hostEnv(dir) }))).toBeInstanceOf(DefaultsMismatchError);
-  // Reading without the flow doesn't check the recorded values.
-  expect(inspectRun(path, { env: hostEnv(dir) }).status).toBe("crashed");
+  const expected = { status: "crashed" as const, inFlight: ["work"], crashedAttempts: new Map([["work", 1]]) };
+  expect(progressOf(inspectRun(path, { flow }))).toEqual(expected);
+  expect(progressOf(withEnv(hostEnv(dir, { YIAN_MAX_TOTAL_NODES: "1" }), () => inspectRun(path, { flow })))).toEqual(expected);
 });
 
 // A MAP over a def whose TOOL node asks adaptive questions: the composer agent's model is picked

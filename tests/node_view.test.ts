@@ -16,6 +16,7 @@ import { afterAll, expect, spyOn, test } from "bun:test";
 
 import { ComposedFlow } from "../src/compose/build/pipeline.ts";
 import { loadFlow } from "../src/compose/loader.ts";
+import { withEnv } from "../src/defaults.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
 import { FileMemory } from "../src/memory/file.ts";
 import {
@@ -71,7 +72,7 @@ function values(view: NodeView, side: "inputs" | "outputs") {
 }
 
 /** Every view `nodeViews` gives of the log at `log`, in its order; asserts each is what `nodeView` gives. */
-async function everyView(log: string, options: NodeViewOptions = { env }): Promise<NodeView[]> {
+async function everyView(log: string, options: NodeViewOptions = {}): Promise<NodeView[]> {
   const views: NodeView[] = [];
   await nodeViews(log, (view) => views.push(view), options);
   const starts = [...iterRunRecords(log)].filter(({ kind }) => kind === "node_started");
@@ -112,7 +113,7 @@ output:
 test("a CODE node: its kind, status and times, its inputs as bound and its output, ints as bigints", async () => {
   const { log, result } = await run(TOTALS, { price: 10, note: "tea" });
   expect(result.status, result.failure?.message).toBe("succeeded");
-  const view = await nodeView(log, "summary", 1, { env });
+  const view = await nodeView(log, "summary", 1);
   expect(view).toMatchObject({
     nodeId: "summary",
     attempt: 1,
@@ -129,7 +130,7 @@ test("a CODE node: its kind, status and times, its inputs as bound and its outpu
     ["note", "str", "tea"],
   ]);
   expect(values(view, "outputs")).toEqual([["output", '{"line":str,"total":int}', { line: "tea: 12", total: 12n }]]);
-  expect(values(await nodeView(log, "total", 1, { env }), "inputs")).toEqual([
+  expect(values(await nodeView(log, "total", 1), "inputs")).toEqual([
     ["price", "int", 10n],
     ["tax", "int", 2n],
   ]);
@@ -137,14 +138,14 @@ test("a CODE node: its kind, status and times, its inputs as bound and its outpu
 
 test("the run's START gives what the run received, and its END what it gathers and returns", async () => {
   const { log } = await run(TOTALS, { price: 10, note: "tea" });
-  const start = await nodeView(log, "__start__", 1, { env });
+  const start = await nodeView(log, "__start__", 1);
   expect([start.kind, start.status]).toEqual(["start", "succeeded"]);
   expect(values(start, "inputs")).toEqual([
     ["price", "int", 10n],
     ["note", "str", "tea"],
   ]);
   expect(values(start, "outputs")).toEqual([["output", '{"note":str,"price":int}', { note: "tea", price: 10n }]]);
-  const end = await nodeView(log, "__end__", 1, { env });
+  const end = await nodeView(log, "__end__", 1);
   expect([end.kind, end.status, end.endedAt]).toEqual(["end", "succeeded", at(log, "node_succeeded", "__end__")]);
   expect(values(end, "inputs")).toEqual([
     ["line", "str", "tea: 12"],
@@ -170,7 +171,7 @@ output: \${c.output}
 `;
   const { log } = await run(text);
   for (const [id, output] of [["__start__", ['{"output":int}', { output: 1n }]], ["c", ["str", "x"]]] as const) {
-    const view = await nodeView(log, id, 1, { env });
+    const view = await nodeView(log, id, 1);
     expect(values(view, "inputs")).toEqual([["output", "int", 1n]]);
     expect(values(view, "outputs")).toEqual([["output", ...output]]);
   }
@@ -197,10 +198,10 @@ output: \${gate.output}
 `,
     { note: "tea" },
   );
-  const view = await nodeView(log, "gate", 1, { env });
+  const view = await nodeView(log, "gate", 1);
   expect(view).toMatchObject({ kind: "case", status: "routed", route: "hot", failure: null, outputs: [] });
   expect(view.endedAt).toBe(at(log, "node_routed", "gate"));
-  const hot = await nodeView(log, "hot", 1, { env });
+  const hot = await nodeView(log, "hot", 1);
   expect(values(hot, "outputs")).toEqual([["output", "str", "hot"]]);
 });
 
@@ -230,22 +231,22 @@ output: \${count.output.n}
 test("a loop: the spawner expands, and each turn's START, body and END read by their grown ids", async () => {
   const { log, result } = await run(COUNTDOWN, { start: 2 });
   expect(result.output).toBe(0n);
-  const loop = await nodeView(log, "count", 1, { env });
+  const loop = await nodeView(log, "count", 1);
   expect(loop).toMatchObject({ kind: "loop", status: "expanded", outputs: [] });
   expect(loop.endedAt).toBe(at(log, "node_expanded", "count"));
   expect(values(loop, "inputs")).toEqual([["n", "int", 2n]]);
   // The turn's START and END commit derived values, rebuilt from the commits they read.
-  const start = await nodeView(log, "count#1/__start__", 1, { env });
+  const start = await nodeView(log, "count#1/__start__", 1);
   expect([start.kind, start.status]).toEqual(["start", "succeeded"]);
   expect(values(start, "outputs")).toEqual([["output", '{"n":int}', { n: 1n }]]);
-  const step = await nodeView(log, "count#1/step", 1, { env });
+  const step = await nodeView(log, "count#1/step", 1);
   expect(values(step, "inputs")).toEqual([["n", "int", 1n]]);
   expect(values(step, "outputs")).toEqual([["output", "int", 0n]]);
-  const end = await nodeView(log, "count#1/__end__", 1, { env });
+  const end = await nodeView(log, "count#1/__end__", 1);
   expect(values(end, "inputs")).toEqual([["n", "int", 0n]]);
   expect(values(end, "outputs")).toEqual([["output", '{"n":int}', { n: 0n }]]);
   // The last turn's driver writes the loop's output.
-  const driver = await nodeView(log, "count~2", 1, { env });
+  const driver = await nodeView(log, "count~2", 1);
   expect([driver.kind, driver.status]).toEqual(["loop", "succeeded"]);
   expect(values(driver, "outputs")).toEqual([["output", '{"n":int}', { n: 0n }]]);
 });
@@ -288,22 +289,22 @@ output:
 test("a call and a map expand; the called flow's START and END, and each item's, read as nodes", async () => {
   const { log, result } = await run(GREETINGS, { lead: "ada", team: ["bo", "cy"] });
   expect(result.status, result.failure?.message).toBe("succeeded");
-  const call = await nodeView(log, "first", 1, { env });
+  const call = await nodeView(log, "first", 1);
   expect([call.kind, call.status, call.outputs]).toEqual(["call", "expanded", []]);
   expect(values(call, "inputs")).toEqual([["name", "str", "ada"]]);
-  expect(values(await nodeView(log, "first/__start__", 1, { env }), "outputs")).toEqual([
+  expect(values(await nodeView(log, "first/__start__", 1), "outputs")).toEqual([
     ["output", '{"name":str}', { name: "ada" }],
   ]);
-  const end = await nodeView(log, "first/__end__", 1, { env });
+  const end = await nodeView(log, "first/__end__", 1);
   expect(values(end, "inputs")).toEqual([["result", "str", "hi ada"]]);
   expect(values(end, "outputs")).toEqual([["output", "str", "hi ada"]]);
-  const map = await nodeView(log, "all", 1, { env });
+  const map = await nodeView(log, "all", 1);
   expect([map.kind, map.status]).toEqual(["map", "expanded"]);
   expect(values(map, "inputs")).toEqual([["over", "list(str)", ["bo", "cy"]]]);
-  expect(values(await nodeView(log, "all#1/__start__", 1, { env }), "outputs")).toEqual([
+  expect(values(await nodeView(log, "all#1/__start__", 1), "outputs")).toEqual([
     ["output", '{"name":str}', { name: "cy" }],
   ]);
-  expect(values(await nodeView(log, "all#1/line", 1, { env }), "outputs")).toEqual([["output", "str", "hi cy"]]);
+  expect(values(await nodeView(log, "all#1/line", 1), "outputs")).toEqual([["output", "str", "hi cy"]]);
 });
 
 const ANSWER = `
@@ -338,7 +339,7 @@ test("an agent: a memory input is the value the run recorded, its store unread; 
   expect(result.status, result.failure?.message).toBe("succeeded");
   // The view never opens the memory: its folder can be gone.
   rmSync(memoryRoot, { recursive: true, force: true });
-  const view = await nodeView(log, "answer", 1, { env });
+  const view = await nodeView(log, "answer", 1);
   expect([view.kind, view.status]).toEqual(["agent", "succeeded"]);
   const [lessons, question] = view.inputs!;
   expect([lessons!.name, lessons!.type, lessons!.missing]).toEqual(["lessons", "FileMemory", null]);
@@ -388,11 +389,11 @@ output: \${helper.output}
     { models: serving(model, env) },
   );
   expect(result.status, result.failure?.message).toBe("succeeded");
-  const start = await nodeView(log, "helper/shout#0/__start__", 1, { env });
+  const start = await nodeView(log, "helper/shout#0/__start__", 1);
   expect([start.kind, start.status]).toEqual(["start", "succeeded"]);
   expect(values(start, "outputs")).toEqual([["output", '{"text":str}', { text: "hi" }]]);
-  expect(values(await nodeView(log, "helper/shout#0/loud", 1, { env }), "inputs")).toEqual([["text", "str", "hi"]]);
-  const end = await nodeView(log, "helper/shout#0/__end__", 1, { env });
+  expect(values(await nodeView(log, "helper/shout#0/loud", 1), "inputs")).toEqual([["text", "str", "hi"]]);
+  const end = await nodeView(log, "helper/shout#0/__end__", 1);
   expect(values(end, "inputs")).toEqual([["result", "str", "HI"]]);
   expect(values(end, "outputs")).toEqual([["output", "str", "HI"]]);
   // The call's flow grew from the agent, which went on.
@@ -494,7 +495,7 @@ nodes:
 output: \${place.output}
 `;
 
-test("a tool call's retries are one attempt; without the run's YIAN_* values, what the log holds reads", async () => {
+test("a tool call's retries are one attempt, read whatever the YIAN_* values are now", async () => {
   let calls = 0;
   const place = new FunctionTool({
     name: "place_order",
@@ -509,22 +510,14 @@ test("a tool call's retries are one attempt; without the run's YIAN_* values, wh
   const { log, result } = await run(PLACE, { qty: 2 }, { env: retrying, tools: { place_order: place } });
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(calls).toBe(2);
-  const view = await nodeView(log, "place", 1, { env: retrying });
+  const view = await nodeView(log, "place", 1);
   expect([view.kind, view.status]).toEqual(["tool", "succeeded"]);
   expect(values(view, "inputs")).toEqual([["qty", "int", 2n]]);
   expect(values(view, "outputs")).toEqual([["output", "str", "placed 2"]]);
-  await expect(nodeView(log, "place", 2, { env: retrying })).rejects.toThrow("has no attempt 2 of node 'place'");
+  await expect(nodeView(log, "place", 2)).rejects.toThrow("has no attempt 2 of node 'place'");
 
-  // Without the run's value the flow isn't compiled: the recorded output still reads, untyped.
-  const bare = await nodeView(log, "place", 1, { env });
-  expect(bare.missing).toContain("YIAN_TOOL_RETRY_DELAY_SECONDS");
-  expect([bare.kind, bare.inputs, bare.status, bare.endedAt]).toEqual([
-    null,
-    null,
-    "succeeded",
-    at(log, "node_succeeded", "place"),
-  ]);
-  expect(bare.outputs).toEqual([{ name: "output", type: null, value: "placed 2", missing: null }]);
+  const changed = hostEnv(root, { YIAN_TOOL_RETRY_DELAY_SECONDS: "9", YIAN_TOOL_RETRIES: "3", YIAN_AGENT_RETRIES: "5" });
+  expect(await withEnv(changed, () => nodeView(log, "place", 1))).toEqual(view);
 });
 
 const LISTEN = `
@@ -545,12 +538,12 @@ output: \${heard.output.events}
 test("a take waits until a send wakes it, and its events are rebuilt from the sends it took", async () => {
   const { log, result } = await run(LISTEN);
   expect(result.status).toBe("waiting");
-  const waiting = await nodeView(log, "heard", 1, { env });
+  const waiting = await nodeView(log, "heard", 1);
   expect([waiting.kind, waiting.status, waiting.endedAt, waiting.outputs]).toEqual(["tool", "waiting", null, []]);
   expect(waiting.inputs!.map(({ name }) => name)).toEqual(["from", "take"]);
   await send(log, "m", "hi", { env });
   expect((await advance({ log, env })).status).toBe("succeeded");
-  const view = await nodeView(log, "heard", 1, { env });
+  const view = await nodeView(log, "heard", 1);
   expect([view.status, view.endedAt]).toEqual(["succeeded", at(log, "node_succeeded", "heard")]);
   expect(view.outputs.map(({ name, value }) => [name, value])).toEqual([["output", { events: ["hi"], closed: false }]]);
   // Woken, and not yet ended.
@@ -562,7 +555,7 @@ test("a take waits until a send wakes it, and its events are rebuilt from the se
 test("a node the run's cancel ends has ended, at the cancel's time", async () => {
   const { log } = await run(LISTEN);
   await cancel(log, { env });
-  const view = await nodeView(log, "heard", 1, { env });
+  const view = await nodeView(log, "heard", 1);
   const cancelled = at(log, "run_cancelled", null);
   expect([view.status, view.endedAt, view.outputs, view.failure]).toEqual(["ended", cancelled, [], null]);
 });
@@ -587,13 +580,13 @@ nodes:
 output: \${gate.output}
 `, {}, { tools });
   expect(result.status, result.failure?.message).toBe("waiting");
-  const nap = await nodeView(log, "nap", 1, { env });
+  const nap = await nodeView(log, "nap", 1);
   expect([nap.kind, nap.status, nap.outputs.map(({ value }) => value)]).toEqual(["tool", "succeeded", [null]]);
-  expect((await nodeView(log, "gate", 1, { env })).status).toBe("waiting");
+  expect((await nodeView(log, "gate", 1)).status).toBe("waiting");
   const [call] = pendingCalls(log);
   await complete(log, call!.callId, { output: "yes" }, { env });
   expect((await advance({ log, env, tools })).status).toBe("succeeded");
-  const gate = await nodeView(log, "gate", 1, { env });
+  const gate = await nodeView(log, "gate", 1);
   expect(gate.status).toBe("succeeded");
   expect(gate.outputs.map(({ name, value }) => [name, value])).toEqual([["output", "yes"]]);
   expect(values(gate, "inputs")).toContainEqual(["prompt", "str", "approve?"]);
@@ -615,7 +608,7 @@ nodes:
 output: \${boom.output}
 `, { n: 3 });
   expect(result.status).toBe("failed");
-  const view = await nodeView(log, "boom", 1, { env });
+  const view = await nodeView(log, "boom", 1);
   const failed = at(log, "node_failed", "boom");
   expect([view.status, view.endedAt, view.outputs, view.route]).toEqual(["failed", failed, [], null]);
   expect([view.failure?.code, view.failure?.nodeId]).toEqual(["node.execute", "boom"]);
@@ -654,7 +647,7 @@ output: \${second.output}
   await crashAfter(started.seq + 1, () => runFlow(flow, { n: 1 }, { env, log }));
   expect((await advance({ log, env })).output).toBe(4n);
 
-  const crashed = await nodeView(log, "second", 1, { env });
+  const crashed = await nodeView(log, "second", 1);
   expect([crashed.status, crashed.startedAt, crashed.endedAt, crashed.outputs]).toEqual([
     "restarted",
     at(log, "node_started", "second", 1),
@@ -662,7 +655,7 @@ output: \${second.output}
     [],
   ]);
   expect(values(crashed, "inputs")).toEqual([["n", "int", 2n]]);
-  const retried = await nodeView(log, "second", 2, { env });
+  const retried = await nodeView(log, "second", 2);
   const restarted = at(log, "node_started", "second", 2);
   expect([retried.attempt, retried.status, retried.startedAt]).toEqual([2, "succeeded", restarted]);
   expect(values(retried, "inputs")).toEqual([["n", "int", 2n]]);
@@ -711,22 +704,22 @@ output: \${wrap.output}
   expect([result.status, result.output]).toEqual(["succeeded", 6n]);
   rmSync(codeRoot, { recursive: true, force: true });
 
-  const view = await nodeView(log, "twice", 1, { env });
+  const view = await nodeView(log, "twice", 1);
   expect(view.missing).toContain("double.ts");
   expect([view.kind, view.inputs, view.status]).toEqual([null, null, "succeeded"]);
   const times = [at(log, "node_started", "twice"), at(log, "node_succeeded", "twice")];
   expect([view.startedAt, view.endedAt]).toEqual(times);
   expect(view.outputs).toEqual([{ name: "output", type: null, value: 6n, missing: null }]);
   // A child START's commit holds no value, only the commits its binding read.
-  const start = await nodeView(log, "wrap/__start__", 1, { env });
+  const start = await nodeView(log, "wrap/__start__", 1);
   expect(start.outputs).toEqual([{ name: "output", type: null, value: null, missing: view.missing }]);
   expect((await everyView(log)).map(({ missing }) => missing)).toEqual(Array(7).fill(view.missing));
 });
 
 test("an attempt the log doesn't hold is refused", async () => {
   const { log } = await run(TOTALS, { price: 1, note: "x" });
-  await expect(nodeView(log, "nobody", 1, { env })).rejects.toThrow("has no attempt 1 of node 'nobody'");
-  await expect(nodeView(log, "total", 0, { env })).rejects.toThrow("attempt must be a positive integer");
+  await expect(nodeView(log, "nobody", 1)).rejects.toThrow("has no attempt 1 of node 'nobody'");
+  await expect(nodeView(log, "total", 0)).rejects.toThrow("attempt must be a positive integer");
 });
 
 test("a node whose binding failed: its failure says why, and its inputs are null with the reason", async () => {
@@ -748,7 +741,7 @@ output: \${read.output}
     { data: "owls" },
   );
   expect(result.failure?.code).toBe("binding.type");
-  const view = await nodeView(log, "read", 1, { env });
+  const view = await nodeView(log, "read", 1);
   expect([view.kind, view.status, view.inputs, view.failure?.code]).toEqual(["code", "failed", null, "binding.type"]);
   expect(view.missing).toContain(result.failure!.message);
 });
@@ -779,7 +772,7 @@ output: \${chat.output}
       { models: serving(model, env) },
     );
     expect(result.status, result.failure?.message).toBe("succeeded");
-    const view = await nodeView(log, "chat", 1, { env });
+    const view = await nodeView(log, "chat", 1);
     expect(values(view, "inputs")).toEqual([["question", "str", "why?"]]);
     expect(view.outputs.map(({ name, value }) => [name, value])[0]).toEqual(["output", "ok"]);
   }
@@ -812,7 +805,7 @@ output: \${answer.output}
     { models: serving(model, env) },
   );
   expect(result.failure?.code).toBe("contract.input");
-  const view = await nodeView(log, "answer", 1, { env });
+  const view = await nodeView(log, "answer", 1);
   expect([view.status, view.missing]).toEqual(["failed", null]);
   expect(values(view, "inputs")).toEqual([["question", "str", "why?"]]);
 });
@@ -832,16 +825,16 @@ nodes:
     code: return inputs.a ?? null
 output: \${echo.output}
 `;
-  const left = (await nodeView((await run(text)).log, "__start__", 1, { env })).inputs;
+  const left = (await nodeView((await run(text)).log, "__start__", 1)).inputs;
   expect(left).toEqual([{ name: "a", type: "Optional(str)", value: null, missing: "not given" }]);
-  const given = (await nodeView((await run(text, { a: null })).log, "__start__", 1, { env })).inputs;
+  const given = (await nodeView((await run(text, { a: null })).log, "__start__", 1)).inputs;
   expect(given).toEqual([{ name: "a", type: "Optional(str)", value: null, missing: null }]);
 });
 
 test("a recorded flow that compiles to another fingerprint reads from the records alone, saying so", async () => {
   const { log } = await run(TOTALS, { price: 10, note: "tea" });
   editRecordedFlow(log, (text) => text.replace("inputs.price + inputs.tax", "inputs.price + inputs.tax + 1"));
-  const view = await nodeView(log, "total", 1, { env });
+  const view = await nodeView(log, "total", 1);
   expect(view.missing).toContain("fingerprint");
   expect([view.kind, view.inputs, view.status]).toEqual([null, null, "succeeded"]);
   expect(view.outputs).toEqual([{ name: "output", type: null, value: 12n, missing: null }]);
@@ -852,11 +845,11 @@ test("a run whose flow was built in code reads with it as flow, and without it s
   const built = new ComposedFlow((await loadFlow(TOTALS)).compiled);
   const log = runLog();
   await runFlow(built, { price: 10, note: "tea" }, { env, log });
-  expect(values(await nodeView(log, "total", 1, { env, flow: built }), "outputs")).toEqual([["output", "int", 12n]]);
-  expect(await everyView(log, { env, flow: built })).toHaveLength(4);
+  expect(values(await nodeView(log, "total", 1, { flow: built }), "outputs")).toEqual([["output", "int", 12n]]);
+  expect(await everyView(log, { flow: built })).toHaveLength(4);
   const refusal = "this run's flow was built in code; pass it as flow";
-  await expect(nodeView(log, "total", 1, { env })).rejects.toThrow(refusal);
-  await expect(nodeViews(log, () => {}, { env })).rejects.toThrow(refusal);
+  await expect(nodeView(log, "total", 1)).rejects.toThrow(refusal);
+  await expect(nodeViews(log, () => {})).rejects.toThrow(refusal);
 });
 
 const CONFORMANCE = fileURLToPath(new URL("./conformance", import.meta.url));
@@ -866,8 +859,8 @@ const GOLDEN = readdirSync(join(CONFORMANCE, "cases"), { recursive: true, encodi
   .filter((name) => name.endsWith(".log.jsonl"))
   .sort();
 
-/** Write the golden log `name` to a fresh run folder, with values for those it masks (`masked` in the runner); return its path and the run's environment. */
-function goldenLog(name: string) {
+/** Write the golden log `name` to a fresh run folder, with values for those it masks (`masked` in the runner); return its path. */
+function goldenLog(name: string): string {
   const log = runLog();
   const time = "2026-01-02T03:04:05.678Z";
   const text = readFileSync(join(CONFORMANCE, "cases", name), "utf8")
@@ -875,14 +868,11 @@ function goldenLog(name: string) {
     .replaceAll('"dir":"<masked>"', `"dir":${JSON.stringify(CONFORMANCE)}`)
     .replaceAll("<masked>", time);
   writeFileSync(log, text);
-  const { defaults } = JSON.parse(text.slice(0, text.indexOf("\n"))).payload as { defaults: Record<string, number> };
-  const vars = Object.fromEntries(Object.entries(defaults).map(([key, value]) => [`YIAN_${key}`, String(value)]));
-  return { log, env: hostEnv(root, vars) };
+  return log;
 }
 
 test.each(GOLDEN)("nodeViews gives each attempt of a conformance log what nodeView gives: %s", async (name) => {
-  const { log, env } = goldenLog(name);
-  const views = await everyView(log, { env });
+  const views = await everyView(goldenLog(name));
   // Each is rebuilt through the flow, but for the cases whose tool module isn't in the fixtures: from the records alone.
   expect(views.filter(({ kind }) => kind === null)).toEqual(name.includes("/tool_modules__") ? views : []);
 });
@@ -892,7 +882,7 @@ test("nodeViews replays the log once, and gives each view at the record that end
   const replays = spyOn(MemoryRunLog, "fromRecords");
   try {
     const views: NodeView[] = [];
-    await nodeViews(log, (view) => views.push(view), { env });
+    await nodeViews(log, (view) => views.push(view));
     expect(replays).toHaveBeenCalledTimes(1);
     const ends = [...iterRunRecords(log)].filter(({ kind }) => kind === "node_succeeded" || kind === "node_expanded");
     expect(views.map(({ nodeId, endedAt }) => [nodeId, endedAt])).toEqual(ends.map(({ nodeId, at }) => [nodeId, at]));
@@ -905,10 +895,10 @@ test("nodeViews reads the attempts asked for, each once, and no further than the
   const { log } = await run(TOTALS, { price: 10, note: "tea" });
   const read = async (...attempts: [string, number][]) => {
     const views: NodeView[] = [];
-    await nodeViews(log, (view) => views.push(view), { env, attempts: attempts.map(([nodeId, attempt]) => ({ nodeId, attempt })) });
+    await nodeViews(log, (view) => views.push(view), { attempts: attempts.map(([nodeId, attempt]) => ({ nodeId, attempt })) });
     return views;
   };
-  const [total, summary] = [await nodeView(log, "total", 1, { env }), await nodeView(log, "summary", 1, { env })];
+  const [total, summary] = [await nodeView(log, "total", 1), await nodeView(log, "summary", 1)];
   // In the log's order.
   expect(await read(["summary", 1], ["total", 1], ["summary", 1])).toEqual([total, summary]);
   expect(await read()).toEqual([]);
@@ -922,21 +912,17 @@ test("nodeViews reads the attempts asked for, each once, and no further than the
   writeFileSync(log, lines.join("\n"));
   expect(await read(["total", 1])).toEqual([total]);
   const views: NodeView[] = [];
-  await expect(nodeViews(log, (view) => views.push(view), { env })).rejects.toThrow(RangeError);
+  await expect(nodeViews(log, (view) => views.push(view))).rejects.toThrow(RangeError);
   expect(views.map(({ nodeId }) => nodeId)).toEqual(["__start__", "total"]);
 });
 
 test("what nodeViews' callback throws ends the replay", async () => {
   const { log } = await run(TOTALS, { price: 10, note: "tea" });
   let views = 0;
-  const reading = nodeViews(
-    log,
-    () => {
-      views++;
-      throw new Error("seen enough");
-    },
-    { env },
-  );
+  const reading = nodeViews(log, () => {
+    views++;
+    throw new Error("seen enough");
+  });
   await expect(reading).rejects.toThrow("seen enough");
   expect(views).toBe(1);
 });
@@ -1000,7 +986,7 @@ test("a callback that changes a view's values in place changes no later view", a
       seen.push(structuredClone(view));
       for (const { value } of view[side]!) scramble(value);
     };
-    await nodeViews(log, change, { env });
+    await nodeViews(log, change);
     expect(seen).toEqual(views);
   }
 });

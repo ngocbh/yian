@@ -16,7 +16,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
@@ -167,6 +167,16 @@ function logAt(log: Buffer | null): string {
 }
 
 /**
+ * The bytes of the log at `path`, whose folder this deletes: left to `afterAll`, the folders of
+ * thousands of starts can take longer to delete than a hook gets.
+ */
+function takeLog(path: string): Buffer {
+  const log = readFileSync(path);
+  rmSync(dirname(path), { recursive: true });
+  return log;
+}
+
+/**
  * Run one start of the scenario at `world` in `mode`: the first `runFlow`, or an `advance`. With
  * `cutAt`, the append of record `cutAt` crashes it. Returns the new world, the run's result
  * (`null` when cut) and how many calls the start sent again.
@@ -223,7 +233,7 @@ async function runStart(
     state.interruptAt = world.interruptAt;
   }
   live = null;
-  const next = { log: readFileSync(path), invoked: state.invoked, interruptAt: state.interruptAt, starts: state.start };
+  const next = { log: takeLog(path), invoked: state.invoked, interruptAt: state.interruptAt, starts: state.start };
   return { world: next, result, resends: state.resends };
 }
 
@@ -245,7 +255,7 @@ async function finish(
     expect(wakes).toBeLessThan(4);
     const path = logAt(end.log);
     for (const call of pendingCalls(path)) await complete(path, call.callId, { output: "held" }, { flow, env: NO_ENV });
-    ({ world: end, result } = await runStart({ ...end, log: readFileSync(path) }, flow, first, { when: "never" }, null));
+    ({ world: end, result } = await runStart({ ...end, log: takeLog(path) }, flow, first, { when: "never" }, null));
   }
   return { end, result: result!, records, from, resends };
 }

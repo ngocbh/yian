@@ -161,7 +161,17 @@ test("limited", nap, 20);
 test("thrown", () => { throw new Error("at line " + new Error().stack?.match(/test\\.ts:(\\d+)/)?.[1]); });
 `;
     for (const name of ["a", "b", "c"]) fs.writeFileSync(join(work, `${name}.test.ts`), fixture);
-    const args = ["test", "--timeout", "100", "--preload", join(import.meta.dirname, "conftest.ts"), "."];
+    // The preload's own hook makes each test's dir, which a busy network disk can slow down.
+    const slow = `import fs from "node:fs";
+const { mkdtempSync } = fs;
+fs.mkdtempSync = (prefix) => {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+  return mkdtempSync(prefix);
+};
+`;
+    fs.writeFileSync(join(work, "slow.mjs"), slow);
+    const preloads = ["--preload", join(work, "slow.mjs"), "--preload", join(import.meta.dirname, "conftest.ts")];
+    const args = ["test", "--timeout", "100", ...preloads, "."];
     const result = spawnSync(process.execPath, args, { cwd: work, encoding: "utf8", timeout: 50_000 });
     const failed = [...result.stderr.matchAll(/^\(fail\) (.*) \[/gm)].map((match) => match[1]);
     expect(failed).toEqual(["limited", "thrown", "limited", "thrown", "limited", "thrown"]);

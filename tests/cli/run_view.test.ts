@@ -246,13 +246,17 @@ const jumping = () => {
   return () => (clock += 1_000);
 };
 
+/** What the view says to an Enter that came too soon to answer a question. */
+const TOO_SOON = "that was too soon: wait a second, then press enter again";
+
 /** Let a press's outcome land. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 /**
  * A view of run r1 (`pick.yaml`) with `status` (a function of it, read at each draw), the `inboxes`
  * given, of which only the host sends to `hostOnly`, and a fixed progress; each press is kept in
- * `presses` and answered by `answer`, or as sent; its open calls are `calls`, and its clock `clock`.
+ * `presses` and answered by `answer`, or as sent; its open calls are `calls`, and its clock `clock`,
+ * or its own for `null`.
  */
 function viewOf(
   status: ChildStatus | (() => ChildStatus),
@@ -261,7 +265,7 @@ function viewOf(
   out = COLOR,
   calls: readonly PendingCall[] = [],
   hostOnly: readonly string[] = [],
-  clock: () => number = jumping(),
+  clock: (() => number) | null = jumping(),
 ) {
   const now = typeof status === "function" ? status : () => status;
   const reply = answer ?? (() => ({ result: now(), recorded: true, reason: null }));
@@ -285,7 +289,7 @@ function viewOf(
       return reply(tool) as never;
     },
   };
-  const view = new RunView(host, out, NO_ENV, clock);
+  const view = new RunView(host, out, NO_ENV, ...(clock === null ? [] : [clock]));
   return {
     view,
     presses,
@@ -633,7 +637,7 @@ describe("a run's view", () => {
         clock += 30;
       }
       const said = `the question "Which colour?" is no longer open; press enter again for ${named}`;
-      expect(rows(24, false, 100).slice(-7, -5)).toEqual([said, "press enter again"]);
+      expect(rows(24, false, 100).slice(-7, -5)).toEqual([said, TOO_SOON]);
       expect(rows().at(-4)).toBe(boxRow("> blue"));
       expect(presses).toEqual([]);
       clock += 750;
@@ -671,7 +675,7 @@ describe("a run's view", () => {
     for (const wait of [0, 300, 300]) {
       clock += wait;
       view.key(ENTER);
-      expect(rows().slice(-6, -3)).toEqual(["press enter again", top("Is blue right?"), boxRow("> yes")]);
+      expect(rows().slice(-6, -3)).toEqual([TOO_SOON, top("Is blue right?"), boxRow("> yes")]);
       view.key(typed("!"));
       expect(rows().slice(-6, -3)).toEqual(["questions  [Is blue right?]", top("Is blue right?"), boxRow("> yes!")]);
       view.key(named("backspace"));
@@ -680,6 +684,41 @@ describe("a run's view", () => {
     clock += 300;
     view.key(ENTER);
     expect(presses).toEqual([["answer", { run: "r1", call: "chat-r1/sure", answer: "yes" }]]);
+  });
+
+  test("an Enter after another key answers a question, as it isn't held; a held one never does", () => {
+    let clock = 0;
+    const { view, presses, rows } = viewOf(asking, [], null, COLOR, [], [], () => clock);
+    rows();
+    view.key(typed("yes"));
+    const enter = (at: number) => {
+      clock = at;
+      view.key(ENTER);
+    };
+    // With the keys kept back once, for 0.3 seconds.
+    for (const at of [600, 633, 666, 700, 733, 1033, 1066, 1100]) enter(at);
+    expect(presses).toEqual([]);
+    view.key(named("backspace"));
+    view.key(typed("s"));
+    enter(1110);
+    expect(presses).toEqual([["answer", { run: "r1", call: "chat-r1/sure", answer: "yes" }]]);
+  });
+
+  test("a clock set back holds no Enter back", async () => {
+    const dateNow = Date.now;
+    let back = 0;
+    Date.now = () => dateNow() - back;
+    try {
+      const { view, presses, rows } = viewOf(asking, [], null, COLOR, [], [], null);
+      rows();
+      view.key(typed("yes"));
+      back = 3_600_000;
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      view.key(ENTER);
+      expect(presses).toEqual([["answer", { run: "r1", call: "chat-r1/sure", answer: "yes" }]]);
+    } finally {
+      Date.now = dateNow;
+    }
   });
 
   test("what an Enter that came too soon says goes with its question", () => {
@@ -691,7 +730,7 @@ describe("a run's view", () => {
     const { view, rows } = viewOf(() => now, [], null, COLOR, [], [], () => 0);
     rows();
     view.key(ENTER);
-    expect(rows().at(-6)).toBe("press enter again");
+    expect(rows().at(-6)).toBe(TOO_SOON);
     now = { ...status, asks: [asks[1]!] };
     expect(rows().at(-6)).toBe('the question "Which colour?" is no longer open');
   });
@@ -935,7 +974,7 @@ describe("a run's view: questions and held calls", () => {
     view.key(letter("b"));
     view.key(ENTER);
     expect(rows().slice(-6)[0]).toBe("? Which colour? b");
-    expect(rows().at(-2)).toBe("Press Enter again to answer");
+    expect(rows().at(-2)).toBe("That was too soon: wait a second, then press Enter again");
     clock += 750;
     for (const key of [ctrl("u"), ...letters("no"), ENTER]) view.key(key);
     expect(rows().slice(-3)).toEqual(["Nothing is selected: type a choice, or move to one with the ", "arrow keys", "esc closes the form"]);

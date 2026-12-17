@@ -3336,9 +3336,7 @@ const COUNT_RECORD = new Type({
 /** What a menu with nothing selected at first says, and what it says to an Enter that names no choice. */
 const MENU_HELP = "(Type a choice or use arrow keys)";
 const UNSELECTED = "Nothing is selected: type a choice, or move to one with the arrow keys";
-/** What a question says to an Enter that came too soon to count. */
-const ENTER_AGAIN = "Press Enter again to answer";
-/** What an approval says to an Enter that came too soon to count. */
+/** What a question or an approval says to an Enter that came too soon to count. */
 const TOO_SOON = "That was too soon: wait a second, then press Enter again";
 /** What an approval that opened over an input box in use says to the keys meant for the box. */
 const REFUSED = "Nothing is selected: move to a choice with the arrow keys";
@@ -4251,7 +4249,7 @@ async function anEnterAloneNeverAnswersALiteral(): Promise<void> {
   input.write("approve" + ENTER);
   answer = terminal.askUser(asked, approval);
   await tick();
-  assert.deepEqual(view().rows.slice(-4), ["? Approve? approve", " » approve", "   revise", ENTER_AGAIN]);
+  assert.deepEqual(view().rows.slice(-4), ["? Approve? approve", " » approve", "   revise", TOO_SOON]);
   clock += 1000;
   input.write(ENTER);
   assert.equal(await answer, "approve");
@@ -4779,6 +4777,9 @@ async function anOptionIsTypedOrMovedToAndAnEnterAlonePicksNone(): Promise<void>
   }
 }
 
+/** The times a key held down comes again, `count` times every `ms` from `from` on. */
+const held = (from: number, ms: number, count: number) => Array.from({ length: count }, (_, i) => from + i * ms);
+
 async function anEnterCountsOnceAQuestionHasBeenOnTheScreen(): Promise<void> {
   const options = [{ label: "red" }, { label: "blue" }];
   const questions = parseQuestions([{ question: "Which?", header: "x", options, multi_select: true }]);
@@ -4808,6 +4809,16 @@ async function anEnterCountsOnceAQuestionHasBeenOnTheScreen(): Promise<void> {
     // Tapped slowly, the second may be the first one held.
     [[500, 1100], false],
     [[500, 1100, 1700], true],
+    // Held, with the keys kept back once: for 0.3 seconds, and for as long as a first repeat takes.
+    [[300, ...held(800, 33, 30), ...held(2090, 33, 30)], false],
+    [[300, ...held(800, 33, 30), ...held(2357, 33, 30)], false],
+    // After it, only a pause says that the key was let go.
+    [[...held(660, 100, 5), 1809], false],
+    [[...held(660, 100, 5), 1810], true],
+    // Tapped twice, quickly, and again.
+    [[0, 150, 400], false],
+    [[300, 450, 900], true],
+    [[0, 150, 650, 800, 1300], true],
   ];
   for (const [asked, keys, shown, answer] of cases) {
     for (const [times, counts] of enters) {
@@ -4829,13 +4840,13 @@ async function anEnterCountsOnceAQuestionHasBeenOnTheScreen(): Promise<void> {
       assert.equal(answered, counts, `${keys} at ${times}`);
       if (!counts) {
         assert.ok(view().rows.includes(shown), view().rows.join("\n"));
-        assert.equal(view().rows.at(-1), ENTER_AGAIN);
+        assert.equal(view().rows.at(-1), TOO_SOON);
         assert.ok(!view().rows.some((row) => row.startsWith("Nothing is")), view().rows.join("\n"));
         clock += 750;
         input.write(ENTER);
       }
       assert.deepEqual(await asking, answer);
-      assert.ok(!view().rows.includes(ENTER_AGAIN));
+      assert.ok(!view().rows.includes(TOO_SOON));
     }
   }
   // With nothing selected or ticked an Enter can't answer, so it says what to do at once.
@@ -4856,9 +4867,13 @@ async function anEnterCountsOnceAQuestionHasBeenOnTheScreen(): Promise<void> {
     // A choice named after it needs its own Enter, pressed once the question was read.
     input.write(CTRL_U + "blue" + ENTER);
     await tick();
-    assert.equal(view().rows.at(-1), ENTER_AGAIN, keys);
+    assert.equal(view().rows.at(-1), TOO_SOON, keys);
     clock += 750;
-    input.write(ENTER + ENTER);
+    input.write(ENTER);
+    await tick();
+    // In a list that one ticks it, and the next submits.
+    clock += 750;
+    input.write(ENTER);
     assert.deepEqual(await asking, "questions" in asked ? { x: ["blue"] } : "blue");
   }
   // A key that isn't Enter doesn't make an Enter count sooner, and is never dropped.
@@ -4874,11 +4889,112 @@ async function anEnterCountsOnceAQuestionHasBeenOnTheScreen(): Promise<void> {
   assert.deepEqual(view().rows, ["? Name? Bob"]);
   input.write(ENTER);
   await tick();
-  assert.deepEqual(view().rows, ["? Name? Bob", ENTER_AGAIN]);
+  assert.deepEqual(view().rows, ["? Name? Bob", TOO_SOON]);
   clock += 750;
   // Then an Enter alone is an empty text.
   input.write(CTRL_U + ENTER);
   assert.equal(await asking, "");
+}
+
+async function anEnterAfterAnotherKeyIsPressed(): Promise<void> {
+  let clock = 0;
+  const { input, terminal, view } = setup({ now: () => clock });
+  const at = async (ms: number, keys: string): Promise<void> => {
+    clock = ms;
+    input.write(keys);
+    await tick();
+  };
+  // Held until another key is typed, so the next Enter needn't wait for a pause.
+  const name = terminal.askUser(request({ question: "Name?" }), toolContext());
+  await at(0, "Bo");
+  for (const ms of [600, 630, 660, 690, 720]) await at(ms, ENTER);
+  await at(740, "b");
+  await at(745, ENTER);
+  assert.deepEqual(view().rows, ["? Name? Bob", TOO_SOON]);
+  await at(748, "!");
+  await at(750, ENTER);
+  assert.equal(await name, "Bob!");
+  // An approval waits its whole time after each Enter that came too soon, whatever came since.
+  clock = 0;
+  const answer = terminal.approve(approval());
+  await tick();
+  await at(600, ENTER);
+  await at(800, DOWN);
+  await at(1349, ENTER);
+  assert.deepEqual(view().rows.slice(-2), [" » Reject", TOO_SOON]);
+  await at(2000, UP);
+  await at(2099, ENTER);
+  await at(2849, ENTER);
+  assert.equal(await answer, "Approve");
+}
+
+async function theEnterThatTicksAChoiceDoesntSubmitTheList(): Promise<void> {
+  const options = [{ label: "red" }, { label: "blue" }];
+  const questions = parseQuestions([{ question: "Which?", header: "x", options, multi_select: true }]);
+  for (const [times, ticked] of [
+    // Held: on a keyboard that waits for 0.5 seconds, on one that waits for 0.3, and for a press at once.
+    [held(500, 33, 60), true],
+    [held(300, 33, 60), true],
+    [[0], true],
+    [[749], true],
+    [[750], false],
+    // Pressed again after the hint.
+    [[300, 600], false],
+  ] as [number[], boolean][]) {
+    let clock = 0;
+    const { input, terminal, view } = setup({ now: () => clock });
+    const asking = terminal.askUser(request({ questions }), toolContext());
+    let answered = false;
+    void asking.then(() => (answered = true));
+    await tick();
+    clock = 5000;
+    input.write("blue" + ENTER);
+    await tick();
+    assert.equal(view().rows.at(-3), " » ● blue");
+    for (const ms of times) {
+      assert.equal(answered, false, `${times.slice(0, 3)} before ${ms}`);
+      clock = 5000 + ms;
+      input.write(ENTER);
+      await tick();
+    }
+    await tick();
+    assert.equal(answered, !ticked, `${times.slice(0, 3)}`);
+    if (ticked) {
+      assert.deepEqual([view().rows.at(-4), view().rows.at(-1)], [" » ● blue", TOO_SOON]);
+      clock += 750;
+      input.write(ENTER);
+    }
+    assert.deepEqual(await asking, { x: ["blue"] });
+  }
+  // The next choice needn't wait, nor does an Enter after another key.
+  let clock = 0;
+  const { input, terminal } = setup({ now: () => clock });
+  const asking = terminal.askUser(request({ questions }), toolContext());
+  await tick();
+  clock = 5000;
+  input.write("blue" + ENTER + "red" + ENTER + DOWN + ENTER);
+  assert.deepEqual(await asking, { x: ["red", "blue"] });
+}
+
+async function aClockSetBackHoldsNoEnterBack(): Promise<void> {
+  const dateNow = Date.now;
+  let back = 0;
+  Date.now = () => dateNow() - back;
+  try {
+    const input = new FakeInput();
+    const terminal = new Terminal({ input, output: new FakeOutput() });
+    const answer = terminal.askUser(request({ question: "Name?" }), toolContext());
+    await tick();
+    back = 3_600_000;
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    input.write("Ann" + ENTER);
+    await tick();
+    back = 0;
+    input.write("!" + ENTER);
+    assert.equal(await answer, "Ann");
+  } finally {
+    Date.now = dateNow;
+  }
 }
 
 async function eachQuestionOfASetNeedsItsOwnTimeOnTheScreen(): Promise<void> {
@@ -4895,7 +5011,7 @@ async function eachQuestionOfASetNeedsItsOwnTimeOnTheScreen(): Promise<void> {
   clock += 750;
   // The Enter that takes Other is no Enter on the text it asks for, nor is that one on the next question.
   const asks = async (question: string): Promise<void> => {
-    assert.equal(await last(), ENTER_AGAIN);
+    assert.equal(await last(), TOO_SOON);
     assert.equal(view().rows.at(-2), question);
   };
   input.write("other" + ENTER + "mine" + ENTER);
@@ -6011,6 +6127,9 @@ export const SCENARIOS: Readonly<Record<string, () => Promise<void>>> = {
   "options are one select with Other and no panel": optionsAreOneSelectWithOtherAndNoPanel,
   "an option is typed or moved to, and an Enter alone picks none": anOptionIsTypedOrMovedToAndAnEnterAlonePicksNone,
   "an Enter counts once a question has been on the screen": anEnterCountsOnceAQuestionHasBeenOnTheScreen,
+  "an Enter after another key is pressed, not held": anEnterAfterAnotherKeyIsPressed,
+  "the Enter that ticks a choice doesn't submit the list": theEnterThatTicksAChoiceDoesntSubmitTheList,
+  "a clock set back holds no Enter back": aClockSetBackHoldsNoEnterBack,
   "each question of a set needs its own time on the screen": eachQuestionOfASetNeedsItsOwnTimeOnTheScreen,
   "a plain ask is a text prompt": aPlainAskIsATextPrompt,
   "an ask shows control characters instead of sending them": anAskShowsControlCharactersInsteadOfSendingThem,

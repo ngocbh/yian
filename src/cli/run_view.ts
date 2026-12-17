@@ -61,7 +61,8 @@ import {
   answerLabel,
   type Draft,
   ENTER_WAIT_MS,
-  enterWait,
+  EnterWait,
+  isEnter,
   joinDrafts,
   jsonShape,
   type Key,
@@ -555,7 +556,7 @@ function heldCard(
  * box, which Escape closes, bringing the box's text back; on a held call, shows the call on a card in
  * place of the box, as the run's log holds it, and asks: `a` approves it, once the card is drawn
  * whole and has been up for a while, and `r` refuses it (`approve`), the box's text as the reason. An
- * Enter answers a question once it has been the one picked for a while (`enterWait`), and what was
+ * Enter answers a question once it has been the one picked for a while (`EnterWait`), and what was
  * typed for a target that left goes to the next one only with a second Enter. While the run works, a
  * question or held call picked stays picked, and Enter on it waits for the run to wait. `/close`
  * closes the inbox (`close_inbox`) and `/stop` stops the run (`stop`), each after a `y`, and Escape,
@@ -588,8 +589,8 @@ export class RunView {
   #under: string | Draft = "";
   /** The question or held call that left while the box had text for it, or its card was up; `null` once said. */
   #left: string | null = null;
-  /** Whether an Enter on the target picked counts (`enterWait`); `null` when any does. */
-  #counts: (() => boolean) | null = null;
+  /** Which Enters on the target picked count; `null` when any does. */
+  #enters: EnterWait | null = null;
   /** Whether the last key was an Enter that came too soon to count. */
   #early = false;
   /** The held call being decided, on its card in place of the box; `null` when none is. */
@@ -605,7 +606,7 @@ export class RunView {
   readonly #listeners = new Set<() => void>();
   readonly #now: () => number;
 
-  constructor(host: RunViewHost, out: Colored, env: Env, now: () => number = Date.now) {
+  constructor(host: RunViewHost, out: Colored, env: Env, now: () => number = () => performance.now()) {
     this.#host = host;
     this.#now = now;
     this.#colors = { out, env };
@@ -657,7 +658,7 @@ export class RunView {
         status.status === "running" && target?.kind === "inbox"
           ? style(`esc interrupts ${sanitize(target.inbox)} · ctrl-c goes back to the chat`, "dim")
           : style("esc to go back to the chat", "dim");
-      const again = this.#early ? [style("press enter again", "yellow")] : [];
+      const again = this.#early ? [style("that was too soon: wait a second, then press enter again", "yellow")] : [];
       foot = [...this.#strip(status, target, columns), ...this.#saidRows(columns), ...again, ...lower, waiting ? behind : back];
     }
     const screen = runScreen({ id, name, status }, this.#host.progress(), columns, rows, style, foot);
@@ -675,6 +676,7 @@ export class RunView {
   /** Take one key; return whether to close the view. */
   key(key: Key): boolean {
     this.#early = false;
+    if (!isEnter(key)) this.#enters?.letGo();
     if (this.#confirming !== null) {
       const press = this.#confirming;
       this.#confirming = null;
@@ -767,7 +769,7 @@ export class RunView {
   #goTo(target: Target | null): void {
     this.#picked = target;
     this.#early = false;
-    this.#counts = target?.kind === "question" && this.#asked(target) === null ? enterWait(this.#now) : null;
+    this.#enters = target?.kind === "question" && this.#asked(target) === null ? new EnterWait(this.#now) : null;
   }
 
   /** `target` in a sentence: an inbox's name, the question asked, or the tool whose call is held. */
@@ -936,10 +938,10 @@ export class RunView {
       const again = `${this.#left} is no longer open; press enter again for ${this.#named(target)}`;
       this.#left = null;
       // The same key, held, isn't that second Enter.
-      this.#counts = enterWait(this.#now);
+      this.#enters = new EnterWait(this.#now);
       return this.#say({ text: again, style: "yellow" });
     }
-    this.#early = this.#counts !== null && !this.#counts();
+    this.#early = this.#enters !== null && !this.#enters.counts();
     if (this.#early) return;
     const now = this.#shown?.status;
     if (target.kind !== "inbox" && (now === "running" || now === "stopped")) {

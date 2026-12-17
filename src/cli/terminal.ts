@@ -50,7 +50,10 @@ type Input = NodeJS.ReadableStream & {
 type Output = Pick<NodeJS.WritableStream, "write"> & { columns?: number; rows?: number };
 
 export interface TerminalOptions {
-  /** The clock the keys after a prompt gives way are timed on, in milliseconds; `Date.now`. */
+  /**
+   * The clock the keys after a prompt opens are timed on, in milliseconds, which never goes back;
+   * `performance.now`.
+   */
   now?: () => number;
   /** Where keys come from; defaults to process.stdin. Raw mode is set only when it is a TTY. */
   input?: Input;
@@ -313,7 +316,7 @@ function printable(key: Key): key is Key & { str: string } {
 }
 
 /** Whether `key` is Enter, as either name a terminal's bytes give it. */
-function isEnter(key: Key): boolean {
+export function isEnter(key: Key): boolean {
   return key.name === "return" || key.name === "enter";
 }
 
@@ -585,18 +588,22 @@ const LIST_MARGIN = 4;
 const YIELD_GRACE_MS = 400;
 
 /**
- * How long a question is on the screen, in milliseconds, before an Enter counts: longer than a held
- * key takes to repeat (0.5 to 0.66 s by default).
+ * How long a question is on the screen, in milliseconds, before an Enter counts, and the pause after
+ * which one is always a press: longer than most held keys take to come again (0.5 to 0.66 s).
  */
 export const ENTER_WAIT_MS = 750;
 
 /**
- * How long after an Enter that didn't count, in milliseconds, the next one may: longer than a held
- * key takes between two repeats (30 to 100 ms), and shorter than a person takes to press it again.
+ * How soon an Enter after another is a held key's, in milliseconds: longer than most take between two
+ * repeats (30 to 100 ms), and shorter than most people take to press it again.
  */
 const ENTER_GAP_MS = 250;
 
-/** The soonest a held key first comes again, in milliseconds (after 0.5 to 0.66 s by default). */
+/**
+ * From how long after a press an Enter may be its first repeat, in milliseconds: most keyboards wait
+ * for 0.5 to 0.66 s. One set to wait for 0.25 to 0.45 s isn't told from a second press, as that is how
+ * fast people press twice, so its first repeat counts.
+ */
 const ENTER_REPEAT_MS = 450;
 
 /**
@@ -1324,6 +1331,9 @@ const UNSELECTED = "Nothing is selected: type a choice, or move to one with the 
 /** What a menu that refuses text says to it, and to an Enter with nothing selected. */
 const REFUSED = "Nothing is selected: move to a choice with the arrow keys";
 
+/** What a question or an approval says to an Enter that came too soon to count, as one a second later does. */
+const TOO_SOON = "That was too soon: wait a second, then press Enter again";
+
 /** The index of the one of `labels` that `text` is, as it is or else the spaces around it aside; -1 for none or several. */
 function spelled(text: string, labels: readonly string[]): number {
   const exact = labels.indexOf(text);
@@ -1596,45 +1606,96 @@ interface Turn {
 type RunWidget = <T>(widget: Widget<T>) => Promise<T>;
 
 /**
- * Tells of each Enter on a question that shows from now (`now()`) whether it counts: once the question
- * has been on the screen for `ENTER_WAIT_MS`, and `wait` after the last one that didn't. One that may
- * be that last one held, coming again for the first time, doesn't count either.
+ * Tells which Enters answer a question that shows from now on the clock `now`: none that comes in its
+ * first `ENTER_WAIT_MS`, when nobody can have read it, and none that may be a key held down. A
+ * terminal says only that an Enter came, not whether the key was let go, so the time since the one
+ * before has to tell (`#held`). With `restarts`, each one that doesn't count starts the wait again.
  */
-export function enterWait(now: () => number, wait: number = ENTER_GAP_MS): () => boolean {
-  const from = now();
-  let dropped = -Infinity;
-  let repeated = false;
-  return () => {
-    const at = now();
-    const gap = at - dropped;
-    // A held key's next repeat comes fast, so a third Enter that doesn't is pressed.
-    repeated = !repeated && gap >= ENTER_REPEAT_MS && gap < ENTER_WAIT_MS;
-    if (at - from >= ENTER_WAIT_MS && gap >= wait && !repeated) return true;
-    dropped = at;
+export class EnterWait {
+  readonly #now: () => number;
+  readonly #restarts: boolean;
+  #from: number;
+  /** When the last Enter came, whether it counted or not; before all time once another key came. */
+  #last = -Infinity;
+  /** How many Enters in a row, up to the last, looked like a held key's. */
+  #signs = 0;
+
+  constructor(now: () => number, restarts = false) {
+    this.#now = now;
+    this.#restarts = restarts;
+    this.#from = now();
+  }
+
+  /** Whether an Enter that comes now counts. */
+  counts(): boolean {
+    const at = this.#now();
+    const held = this.#held(at - this.#last);
+    this.#last = at;
+    if (at - this.#from >= ENTER_WAIT_MS && !held) return true;
+    if (this.#restarts) this.#from = at;
     return false;
-  };
+  }
+
+  /** Another key came, so Enter isn't held any more: the next one is pressed. */
+  letGo(): void {
+    this.#last = -Infinity;
+  }
+
+  /** The Enter that just counted ticked a choice. The next one answers, so it is taken as held at first. */
+  ticked(): void {
+    this.#signs = 2;
+  }
+
+  /**
+   * Whether an Enter that comes `gap` after the last one may be that one, still held. A held key
+   * comes again once after a longer while, then over and over after a short one.
+   */
+  #held(gap: number): boolean {
+    const signs = this.#signs;
+    this.#signs = 0;
+    if (gap >= ENTER_WAIT_MS) return false;
+    if (gap < ENTER_GAP_MS) {
+      this.#signs = signs + 1;
+      return true;
+    }
+    // Two quick ones in a row are a held key's, where one may be a double tap's. So this is no press,
+    // but a repeat that a slow connection or a busy yian kept back.
+    if (signs >= 2) return true;
+    // The first repeat of a key pressed just before. Only one comes this late, so the next is pressed.
+    if (signs === 0 && gap >= ENTER_REPEAT_MS) {
+      this.#signs = 1;
+      return true;
+    }
+    return false;
+  }
 }
 
 /**
  * `widget`, a question that opens now (`now()`), without the Enters that come too soon to count
- * (`enterWait`): it asks for another under its rows, until the next key. One that can't answer anyway
- * (`idle`) says so at once. What is typed stays, for the person to read and change; a `plain` terminal,
- * whose tty can't change a line entered, asks for the line again. On an `approval`, each one that
- * comes too soon starts the whole wait again, since a wrong answer there costs more.
+ * (`EnterWait`): after one, `TOO_SOON` shows under its rows until the next key. When an Enter can't
+ * answer anyway (`idle`), `widget` gets it at once, to say why. One that ticks a choice starts the
+ * wait for the one that answers. What is typed stays, for the person to read and change; a `plain`
+ * terminal, whose tty can't change a line entered, asks for the line again. On an `approval`, each
+ * one that comes too soon starts the whole wait again, since a wrong answer there costs more.
  */
 function withoutEarlyEnter<T>(widget: Widget<T>, now: () => number, plain: boolean, approval = false): Widget<T> {
-  const counts = enterWait(now, approval ? ENTER_WAIT_MS : ENTER_GAP_MS);
-  const hint = approval ? "That was too soon: wait a second, then press Enter again" : "Press Enter again to answer";
+  const enters = new EnterWait(now, approval);
   /** Whether the last key was an Enter that came too soon. */
   let early = false;
   let refused: string | undefined;
   return {
     ...widget,
-    lines: () => (early ? [...widget.lines(), style("31", hint)] : widget.lines()),
+    lines: () => (early ? [...widget.lines(), style("31", TOO_SOON)] : widget.lines()),
     key(key) {
       const again = early;
-      early = isEnter(key) && !widget.idle?.() && !counts();
-      if (!early) return widget.key(key);
+      if (!isEnter(key)) enters.letGo();
+      const answers = isEnter(key) && !widget.idle?.();
+      early = answers && !enters.counts();
+      if (!early) {
+        const ended = widget.key(key);
+        if (answers && ended === undefined) enters.ticked();
+        return ended;
+      }
       if (plain) {
         widget.set?.("");
         // Once for an Enter that is held.
@@ -1769,7 +1830,7 @@ export class Terminal {
     this.#live = liveRows(this.#output);
     this.#onStop = options.onStop;
     this.#onActive = options.onActive;
-    this.#now = options.now ?? Date.now;
+    this.#now = options.now ?? (() => performance.now());
     this.#buffer = [...(options.typed ?? [])];
   }
 

@@ -786,13 +786,24 @@ export class ToolNode extends Node {
     // The run may have stopped while the call was checked.
     signal?.throwIfAborted();
     const attempt = caps.steps?.starts ?? 1;
-    const answer = await tools.invoke(call, { node: this.id, ...(callId === null ? {} : { callId }), attempt, signal });
+    const { answerType } = this;
+    const caller = { node: this.id, ...(callId === null ? {} : { callId }) };
+    const answer = await tools.invoke(call, { ...caller, attempt, signal, answerType });
     if (isPending(answer)) {
       // The handler's request as the ask tool builds it, so a host can show the question again.
       const request = askRequestData({ question: prompt ?? "", questions: parsed, answerSchema, title: this.title });
       return this.registerPending(caps, callId, ASK, inputs, deadline, request);
     }
     return new Output(hostOutput(answer));
+  }
+
+  /**
+   * The type a host's answer must fit, `null` for any: the declared output's, for an `ask` without
+   * null, which means nobody answered.
+   */
+  private get answerType(): Type | null {
+    const declared = outputContractType(this.outputContract);
+    return declared !== null && this.builtin === ASK ? declared.replace({ nullable: false }) : declared;
   }
 
   /**
@@ -808,9 +819,7 @@ export class ToolNode extends Node {
       const message = shownText(jsonSafeText(String((result as { error: unknown }).error)));
       return { kind: "tool_result", call_id: call.callId, error: { type: "CompletedError", message } };
     }
-    const declared = outputContractType(this.outputContract);
-    // The host's answer schema is the declared type without null: null means nobody answered.
-    const typ = declared !== null && this.builtin === ASK ? declared.replace({ nullable: false }) : declared;
+    const typ = this.answerType;
     const where = `complete(${reprText(call.callId)}) output`;
     const output = fromHost((result as { output: unknown }).output, where);
     // Here, not at the next advance, which would fail the node's output contract on it.

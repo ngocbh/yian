@@ -3,6 +3,8 @@
  * reserved handler ids and the pending marker.
  */
 
+import type { Type } from "../typesys/values.ts";
+
 /** The reserved id of a run's `ask_user` handler. */
 export const ASK_USER = "ask_user";
 
@@ -231,4 +233,21 @@ export class ToolContext<T = unknown> {
     this.backgroundCalls = fields.backgroundCalls ?? null;
     Object.freeze(this);
   }
+}
+
+/** The type each `answering` context's answer must fit. Kept off the context, which a host's handler gets. */
+const ANSWER_TYPES = new WeakMap<ToolContext, Type>();
+
+/** @internal Return `ctx`, the context of an `ask` whose answer must fit `type` (any, when null). */
+export function answering<T>(ctx: ToolContext<T>, type: Type | null): ToolContext<T> {
+  if (type !== null) ANSWER_TYPES.set(ctx, type);
+  return ctx;
+}
+
+/**
+ * @internal The type the answer to `ctx`'s call must fit, for a TOOL `ask`: null apart, since null
+ * means nobody answered in time. `null` for an `ask` of any answer and for every other call.
+ */
+export function answerTypeOf(ctx: ToolContext): Type | null {
+  return ANSWER_TYPES.get(ctx) ?? null;
 }

@@ -204,9 +204,9 @@ at the terminal. See [Inboxes and waiting](/inboxes/).
 
 ### Answering questions
 
-At a terminal, options are a menu with nothing selected. Type an option or move to it with the arrow
-keys, then press Enter. With `multi_select:`, Space ticks an option and Enter answers; tick `None of
-these` for none.
+At a terminal, options and a `Literal`'s tags are a menu with nothing selected. Type one or move to
+it with the arrow keys, then press Enter. For several answers, Space ticks an option and Enter
+answers; tick `None of these` for none.
 
 Enter answers once the question has been on the screen for 0.75 seconds. One pressed sooner only asks
 you to press it again, so a line typed ahead stays for you to read and change. A script that drives a
@@ -221,18 +221,26 @@ printf 'Rome\n2\n' | yian run plan_trip.yaml
 
 | Question | Its line |
 |---|---|
-| No options | The answer, as written |
+| No options | The answer: text, or JSON for a list or a record |
+| No options, for a `Literal` | A tag, or its number in the printed list |
 | Options | An option's text, or its number in the printed list. Anything else is your own answer |
-| Options with `multi_select:` | Any of those, separated by commas, or `None of these` |
+| Options, for several answers | Any of those, separated by commas, or `None of these` |
 
-An option's text goes before another option's number. When an option starts with a number, as
-`2 nights` or `$5` does, the list has no numbers and the line is only text.
+An option's text goes before another option's number. When an option or a tag starts with a number,
+as `2 nights` or `$5` does, the list has no numbers and the line is only text.
 
-For options, a blank line is refused, and so is one with a key that isn't text, such as an arrow key.
-At a terminal you are asked again; from a pipe the run reads no more lines, as if stdin had ended. A
-question left without an answer stops the run: it prints `run cancelled` and exits 1, and
-`yian run --resume LOG` asks again, a set of `questions:` from its first. A last line without a newline
-isn't read.
+A question takes several answers when its field in `output:` is a list. Where `output:` gives it no
+type, it does with `multi_select:`.
+
+A line that doesn't fit the answer's type is refused. For options and tags, so is a blank one, and one
+with a key that isn't text, such as an arrow key. At a terminal you are asked again; from a pipe the
+run reads no more lines, as if stdin had ended. A question left without an answer stops the run: it
+prints `run cancelled` and exits 1, and `yian run --resume LOG` asks again, a set of `questions:` from
+its first. A last line without a newline isn't read.
+
+When `output:` is a union of records, each answer to `questions:` narrows the records the next ones are
+for, so ask first for the field that tells them apart. The answers are also checked together, and asked
+for again from the first when no record takes them.
 
 ### When a connection is lost
 

@@ -6,21 +6,25 @@
 import { emitKeypressEvents, type Interface } from "node:readline";
 
 import { compareCodePoints, reprText } from "../diagnostics.ts";
+import { elementType } from "../expr/expressions.ts";
 import { coerceParam } from "../nodes/binding.ts";
-import type { Parameter } from "../nodes/contracts.ts";
+import { Parameter, ValueContract } from "../nodes/contracts.ts";
 import type { QuestionSpec } from "../nodes/tool/questions.ts";
-import type { ToolContext } from "../tools/context.ts";
+import { answerTypeOf, type ToolContext } from "../tools/context.ts";
 import type { AskUserRequest } from "../tools/registry.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import { type JsonValue, JSONDecodeError, parseJson } from "../typesys/json.ts";
+import { shownTypeLabel } from "../typesys/types.ts";
 import {
   buildValueAs,
-  canonicalTypeLabel,
+  isDictType,
   isInboxType,
   isListKind,
   rejectDeepNesting,
+  restrictUnion,
   type Type,
   TypeCheckError,
+  unionField,
   type Value,
   ValueKind,
   writeAsText,
@@ -2119,9 +2123,10 @@ export class Terminal {
    * The run's ask handler (an `AskUserHandler` from tools/registry.ts): asks `request` in one
    * turn and returns the answer. A question set (`questions`, an `ask` node's
    * `QuestionSpec`s) answers a record keyed by header; `options` a single choice; otherwise a
-   * free-text prompt. `answerSchema` isn't used. Where the input gives lines (`#lines`), each
-   * question takes one. An Enter answers only a question that could be read (`withoutEarlyEnter`),
-   * except from a pipe.
+   * free-text prompt. An `ask` node's answer fits its type (`answerTypeOf`): a `Literal` is a
+   * choice, and an answer that doesn't fit prints why and is asked for again. Where the input gives
+   * lines (`#lines`), each question takes one. An Enter answers only a question that could be read
+   * (`withoutEarlyEnter`), except from a pipe.
    *
    * @throws `ctx.signal.reason` when the signal aborts first, or when Ctrl-C or a closed terminal
    *   ends the call after the signal aborted (an `onStop` that aborts it, say).
@@ -2133,14 +2138,30 @@ export class Terminal {
     const signal = ctx.signal;
     const print = (rows: readonly string[]): void => this.#print(rows);
     const columns = (): number => columnsOf(this.#output);
+    const refuse = (why: string): void => this.#refuse(why);
     const ended = await this.#runTurn(signal, (turn) => {
       const run: RunWidget = (widget) => turn(this.#piped ? widget : withoutEarlyEnter(widget, this.#now, this.#plain));
-      return promptRequest({ run, print, columns, lines: this.#lines, initial: null }, request);
+      const asking = { run, print, refuse, columns, lines: this.#lines, initial: null };
+      return promptRequest(asking, request, answerTypeOf(ctx));
     });
     if ("value" in ended) return ended.value;
     if (ended.stop !== "eof" && signal.aborted) throw signal.reason;
     throw new TerminalStopped(ended.stop);
   };
+
+  /**
+   * Print why the answers of the turn's last prompts are refused, for them to be asked for again. From
+   * a pipe, whose next line is for the next question, this ends the terminal as the end of input does.
+   *
+   * @throws TerminalStopped `"eof"` from a pipe.
+   */
+  #refuse(why: string): void {
+    this.#print([style("31", why)]);
+    if (!this.#piped) return;
+    this.#turn!.ending ??= "eof";
+    this.#closed = true;
+    throw new TerminalStopped("eof");
+  }
 
   /**
    * Close the terminal: the active prompt ends, queued and later prompts are refused, listeners
@@ -2689,7 +2710,7 @@ const FORMAT_EXAMPLE: ReadonlyMap<ValueKind, string> = new Map([
 export function inputLabel(decl: Parameter): string {
   const parts = [decl.name];
   const type = decl.contract?.type;
-  if (type !== undefined) parts.push(`(${canonicalTypeLabel(type)})`);
+  if (type !== undefined) parts.push(`(${shownTypeLabel(type)})`);
   // Keyed off the kind, so `Optional(date)` gets the example too.
   const example = type === undefined ? undefined : FORMAT_EXAMPLE.get(type.kind);
   const hint = example === undefined ? [] : [`e.g. ${example}`];
@@ -2748,10 +2769,24 @@ export function parseStructuredInput(raw: string, type: Type, name: string): Jso
   return parsed;
 }
 
+/** Why `read` refuses a text, undefined when it doesn't: the message of the type error it throws. */
+function refusal(read: () => unknown): string | undefined {
+  try {
+    read();
+  } catch (error) {
+    if (error instanceof TypeCheckError || error instanceof StructuredInputError) return error.message;
+    throw error;
+  }
+  return undefined;
+}
+
 /** The prompt controls: leave the input absent, give it a present null, open its editor. */
 const OMIT_INPUT = Symbol("omit input");
 const NULL_INPUT = Symbol("set null");
 const ENTER_INPUT = Symbol("enter value");
+
+/** The choice that answers null. */
+const SET_NULL = "Set null";
 
 // Unicode whitespace: a text of only these characters is blank.
 const BLANK_TEXT = /^[\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/u;
@@ -2782,7 +2817,7 @@ function controlChoices(
     choices.push({ title: decl.hasDefault ? "↩ Use declared default" : "↩ Omit input", value: OMIT_INPUT });
     initial = 0;
   }
-  if (acceptsNull(type)) choices.push({ title: "Set null", value: NULL_INPUT });
+  if (acceptsNull(type)) choices.push({ title: SET_NULL, value: NULL_INPUT });
   if (withEnter) {
     choices.push({ title: "Enter value", value: ENTER_INPUT });
     initial ??= choices.length - 1;
@@ -2830,16 +2865,8 @@ async function promptOpenValue(
       textWidget({
         label,
         instruction: isListKind(type.kind) ? "Enter a JSON array" : "Enter a JSON object",
-        validate: (text) => {
-          if (blankOmits(text)) return undefined;
-          try {
-            parseStructuredInput(text, type, decl.name);
-          } catch (error) {
-            if (error instanceof StructuredInputError) return error.message;
-            throw error;
-          }
-          return undefined;
-        },
+        validate: (text) =>
+          blankOmits(text) ? undefined : refusal(() => parseStructuredInput(text, type, decl.name)),
       }),
     );
     return blankOmits(value) ? OMIT_INPUT : parseStructuredInput(value, type, decl.name);
@@ -2850,13 +2877,7 @@ async function promptOpenValue(
       validate: (text) => {
         if (blankOmits(text) || type === undefined) return undefined;
         // START's own check: the input's string coercion, then its contract.
-        try {
-          buildValueAs(type, coerceParam(decl, text));
-        } catch (error) {
-          if (error instanceof TypeCheckError) return error.message;
-          throw error;
-        }
-        return undefined;
+        return refusal(() => buildValueAs(type, coerceParam(decl, text)));
       },
     }),
   );
@@ -2932,6 +2953,8 @@ type Print = (rows: readonly string[]) => void;
 interface Asking {
   run: RunWidget;
   print: Print;
+  /** Says why an answer is refused, before it is asked for again; throws where it can't be. */
+  refuse: (why: string) => void;
   columns: () => number;
   /** Whether the input gives lines, one for each question. */
   lines: boolean;
@@ -2991,79 +3014,204 @@ function picked(line: string, labels: readonly string[]): string[] {
   return [...new Set(answers)].filter((answer) => answer !== "");
 }
 
+/** An answer as it is given: a text, an option's or the user's own; null; or several, for a multi-select. */
+type Given = string | null | (string | null)[];
+
+/** Whether an answer of `type` is the text as it is typed: a `str` without tags, or `Any`. */
+function isText(type: Type): boolean {
+  return type.tags === undefined && (type.kind === ValueKind.STRING || type.kind === ValueKind.ANY);
+}
+
+/** `text` as an answer of `type`, read as an input's is: a list or a record from JSON, else the number or bool it spells. */
+function readText(type: Type | null, text: string): unknown {
+  if (type === null || isText(type)) return text;
+  if (isListKind(type.kind) || type.kind === ValueKind.OBJECT) return parseStructuredInput(text, type, "answer");
+  return coerceParam(new Parameter("answer", { contract: new ValueContract(type), coerceStrings: true }), text);
+}
+
 /**
- * Ask one question: free text without options; else a choice over `label  —  description` rows
- * and an Other row (a checkbox for `multiSelect`, with a row for none of them), answering the bare
- * labels. Other asks for the text that takes its place. When the input gives `lines`, one answers:
- * the option it names (`named`), or else itself; for `multiSelect`, as `picked` reads it. A blank one
- * answers nothing.
+ * Return `given` as a value of `type`, its texts read by `readText`, a multi-select's as the list's
+ * items; null alone is the whole answer. With no type, it is the answer as given.
+ *
+ * @throws TypeCheckError when it doesn't fit `type` (the check the `ask` node makes of its answer),
+ *   and StructuredInputError as `parseStructuredInput` does.
  */
-async function askQuestion(asking: Asking, question: Omit<QuestionSpec, "header">): Promise<unknown> {
-  const { run, lines, initial } = asking;
+function readAnswer(type: Type | null, given: Given): unknown {
+  if (type === null) return given;
+  const read = (typ: Type | null, text: string | null) => (text === null ? null : readText(typ, text));
+  let value: unknown;
+  if (!Array.isArray(given)) value = read(type, given);
+  else value = given.length === 1 && given[0] === null ? null : given.map((each) => read(elementType(type), each));
+  buildValueAs(type, value);
+  return value;
+}
+
+/**
+ * Ask for an answer of `type` with no options of its question's: a `Literal` is a choice among its
+ * tags, any other type but text a line that must fit it, its type after the label. One that may be
+ * null offers it, as a choice or a blank line.
+ */
+async function askAnswer({ run, lines, initial }: Asking, label: string, type: Type | null): Promise<unknown> {
+  if (type?.tags !== undefined) {
+    const tags = [...type.tags].sort(compareCodePoints);
+    const names = type.nullable ? [...tags, rowName(SET_NULL, tags)] : tags;
+    return tags[await pick(run, lines, { label, titles: names.map(visible), names, initial })] ?? null;
+  }
+  if (type === null || isText(type)) return run(textWidget({ label }));
+  const parts = [label, `(${shownTypeLabel(type)})`];
+  if (type.kind === ValueKind.BOOLEAN) parts.push("yes or no");
+  if (FORMAT_EXAMPLE.has(type.kind)) parts.push(`e.g. ${FORMAT_EXAMPLE.get(type.kind)}`);
+  if (type.nullable) parts.push("or blank for null");
+  const shape = isListKind(type.kind) ? "Enter a JSON array" : "Enter a JSON object";
+  const read = (text: string) => readAnswer(type, type.nullable && BLANK_TEXT.test(text) ? null : text);
+  const widget = textWidget({
+    label: parts.join(" "),
+    ...(isListKind(type.kind) || type.kind === ValueKind.OBJECT ? { instruction: shape } : {}),
+    validate: (text) => refusal(() => read(text)),
+    // JSON may hold a tab, which is dropped and changes nothing.
+    strict: lines && !isListKind(type.kind) && type.kind !== ValueKind.OBJECT,
+  });
+  return read(await run(widget));
+}
+
+/**
+ * Ask one question, whose answer must fit `type` (any, when null): `askAnswer` without options;
+ * else a choice over `label  —  description` rows, "Set null" when the type takes null, and an Other
+ * row, answering the bare labels. Other asks for the text that takes its place. A list takes several
+ * (a checkbox, with a row for none of them), as `multiSelect` does where there is no type to say. An
+ * answer that doesn't fit prints why, and the question is asked again. When the input gives `lines`,
+ * one answers: the option it names (`named`), or else itself; for several, as `picked` reads it. A
+ * blank one answers nothing.
+ */
+async function askQuestion(
+  asking: Asking,
+  question: Omit<QuestionSpec, "header">,
+  type: Type | null,
+): Promise<unknown> {
+  const { run, refuse, lines, initial } = asking;
   const options = question.options;
   const label = visible(question.question);
-  if (options.length === 0) return run(textWidget({ label }));
+  if (options.length === 0) return askAnswer(asking, label, type);
+  const several = type === null || type.kind === ValueKind.ANY ? question.multiSelect : isListKind(type.kind);
+  const labels = options.map((option) => option.label);
+  const empty = type?.nullable ? rowName(SET_NULL, labels) : null;
+  const none = rowName(NONE_OF_THESE, labels);
+  const names = empty === null ? labels : [...labels, empty];
   const titles = options.map((option) =>
     visible(option.description ? `${option.label}  —  ${option.description}` : option.label),
   );
-  const labels = options.map((option) => option.label);
-  const none = rowName(NONE_OF_THESE, labels);
+  if (empty !== null) titles.push(empty);
   if (lines) {
-    const several = question.multiSelect;
-    const names = several ? [...labels, none] : labels;
-    const by = givenBy(names);
+    const rows = several ? [...names, none] : names;
+    const by = givenBy(rows);
     const ask = several
       ? `Options by their ${by}, or your own answers, separated by commas:`
       : `An option's ${by}, or your own answer:`;
-    const read = (line: string) => (several ? picked(line, names) : [names[named(line, names)] ?? line]);
-    const validate = (line: string) => {
-      const answers = read(line);
-      if (answers.every((answer) => BLANK_TEXT.test(answer))) return "A blank line answers nothing";
-      const alone = several && answers.length > 1 && answers.includes(none);
-      return alone ? `${JSON.stringify(none)} goes with no other answer` : undefined;
+    const texts = (line: string) => (several ? picked(line, rows) : [rows[named(line, rows)] ?? line]);
+    const read = (line: string): unknown => {
+      const answers = texts(line).flatMap((text) => (text === none && several ? [] : [text === empty ? null : text]));
+      return readAnswer(type, several ? answers : answers[0]!);
     };
-    const rows = several ? [...titles, none] : titles;
-    const answers = read(await run(textWidget({ label: listed(label, rows, names, ask), validate, strict: true })));
-    if (!several) return answers[0];
-    return answers.filter((answer) => answer !== none);
+    const validate = (line: string) => {
+      const answers = texts(line);
+      if (answers.every((text) => BLANK_TEXT.test(text))) return "A blank line answers nothing";
+      const alone = several && answers.length > 1 && answers.includes(none);
+      return alone ? `${JSON.stringify(none)} goes with no other answer` : refusal(() => read(line));
+    };
+    const shown = several ? [...titles, none] : titles;
+    return read(await run(textWidget({ label: listed(label, shown, rows, ask), validate, strict: true })));
   }
-  const menu = { label, titles: [...titles, OTHER], names: [...labels, "Other"], initial };
-  // Other's index is past the labels'.
-  const labelOf = async (i: number): Promise<string> =>
-    labels[i] ?? (await run(textWidget({ label: "Your answer", mark: "✎" })));
-  if (!question.multiSelect) return labelOf(await run(selectWidget({ ...menu, indicator: true })));
-  const alone = initial === null ? menu.titles.length : undefined;
+  const menu = { label, titles: [...titles, OTHER], names: [...names, "Other"], initial };
+  const alone = several && initial === null ? menu.titles.length : undefined;
   if (alone !== undefined) for (const rows of [menu.titles, menu.names]) rows.push(none);
-  const answers: string[] = [];
-  for (const i of await run(checkboxWidget({ ...menu, alone }))) if (i !== alone) answers.push(await labelOf(i));
-  return answers;
+  // Past the labels come the row for null, if any, and Other's.
+  const chosen = async (i: number): Promise<string | null> => {
+    if (i < names.length) return labels[i] ?? null;
+    return run(textWidget({ label: "Your answer", mark: "✎" }));
+  };
+  for (;;) {
+    let answer: Given;
+    if (several) {
+      answer = [];
+      for (const i of await run(checkboxWidget({ ...menu, alone }))) if (i !== alone) answer.push(await chosen(i));
+    } else answer = await chosen(await run(selectWidget({ ...menu, indicator: true })));
+    const refused = refusal(() => readAnswer(type, answer));
+    if (refused === undefined) return readAnswer(type, answer);
+    refuse(refused);
+  }
+}
+
+/**
+ * The type the answers of a form with `headers` make together: of a union, the members with a field
+ * for each header and none more that is required. `null`, for any answer, when `type` is a union with
+ * none, which no answer fits: the `ask` node says so.
+ */
+function formType(type: Type | null, headers: readonly string[]): Type | null {
+  if (type?.members === undefined) return type;
+  const members = type.members.filter(
+    ({ fields, required }) =>
+      headers.every((header) => fields!.has(header)) && [...(required ?? [])].every((name) => headers.includes(name)),
+  );
+  return members.length === 0 ? null : restrictUnion(type, members);
+}
+
+/** The type of the answer a form of `type` takes under `header`: `null` for any, also where a union's members differ. */
+function answerType(type: Type | null, header: string): Type | null {
+  if (type?.members === undefined) return isDictType(type) ? type.element : (type?.fields?.get(header) ?? null);
+  const field = unionField(type, header);
+  return field.kind === "read" ? field.type : null;
+}
+
+/** The records of the union `type` that take `answer` under `header`; `type` when it is no union, or none does. */
+function narrowed(type: Type | null, header: string, answer: unknown): Type | null {
+  if (type?.members === undefined) return type;
+  const members = type.members.filter(
+    ({ fields }) => refusal(() => buildValueAs(fields!.get(header)!, answer)) === undefined,
+  );
+  return members.length === 0 ? type : restrictUnion(type, members);
 }
 
 /**
  * Answer one ask request inside a turn: a question set (an `ask` node's `QuestionSpec`s)
  * opens with the panel and asks each question under its rule, answering a record keyed by header;
- * `options` are one choice; otherwise a text prompt labelled with the question. The request's
- * text is drawn through `visible`; the answers keep its labels and headers as they are.
+ * `options` are one choice; otherwise one answer to the question. The request's text is drawn
+ * through `visible`; the answers keep its labels and headers as they are. The answer fits `type`,
+ * a question set's each the field its header names in a record, or a dict's values; in a union, in the
+ * records that the answers before it fit. A set whose answers fit no member of a union together is
+ * asked again from its first question.
  */
-async function promptRequest(asking: Asking, request: AskUserRequest): Promise<unknown> {
-  const { run, print, columns } = asking;
+async function promptRequest(asking: Asking, request: AskUserRequest, type: Type | null): Promise<unknown> {
+  const { print, refuse, columns } = asking;
   const questions = (request.questions ?? []) as QuestionSpec[];
   if (questions.length > 0) {
     const title = visible(request.title || request.nodeId || "this step");
     writePanel(print, title, visible(request.question), questions.length);
-    const answers: [string, unknown][] = [];
-    for (const [i, question] of questions.entries()) {
-      writeRule(print, columns, i + 1, questions.length, visible(question.header));
-      answers.push([question.header, await askQuestion(asking, question)]);
+    const form = formType(type, questions.map(({ header }) => header));
+    for (;;) {
+      const answers: [string, unknown][] = [];
+      let fitting = form;
+      for (const [i, question] of questions.entries()) {
+        const { header } = question;
+        writeRule(print, columns, i + 1, questions.length, visible(header));
+        const field = answerType(fitting, header);
+        const answer = await askQuestion(asking, question, field);
+        // One read as text, as its records differ, says nothing of which record it is for.
+        if (field !== null) fitting = narrowed(fitting, header, answer);
+        answers.push([header, answer]);
+      }
+      // `fromEntries` defines each key as data, so a header `__proto__` stays an entry.
+      const record = Object.fromEntries(answers);
+      // Any other type was checked question by question.
+      const refused = form?.members === undefined ? undefined : refusal(() => buildValueAs(form, record));
+      if (refused === undefined) return record;
+      refuse(`These answers don't go together: ${refused}`);
     }
-    // `fromEntries` defines each key as data, so a header `__proto__` stays an entry.
-    return Object.fromEntries(answers);
   }
   if (request.options && request.options.length > 0) {
     const options = request.options.map((label) => ({ label, description: "" }));
-    return askQuestion(asking, { question: request.question, options, multiSelect: false });
+    return askQuestion(asking, { question: request.question, options, multiSelect: false }, type);
   }
-  return run(textWidget({ label: visible(request.question || `input for ${request.nodeId}`) }));
+  return askAnswer(asking, visible(request.question || `input for ${request.nodeId}`), type);
 }
 
 /**
@@ -3129,7 +3277,8 @@ export class QuestionCard {
         tell();
       });
     const print = (rows: readonly string[]): void => void this.#rows.push(...rows.flatMap((row) => row.split("\n")));
-    this.answer = promptRequest({ run, print, columns, lines: false, initial: 0 }, request).then(
+    const refuse = (why: string): void => print([style("31", why)]);
+    this.answer = promptRequest({ run, print, refuse, columns, lines: false, initial: 0 }, request, null).then(
       (value) => ({ value }),
       () => null,
     );

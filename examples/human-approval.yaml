@@ -1,8 +1,8 @@
 # human-approval — a deterministic human gate with the `ask` built-in.
 #
 # An `ask` TOOL node ALWAYS asks at a fixed point in the graph: the host answers at once, or
-# returns `pending()` and answers later with `complete()`. The answer is validated against
-# the node's declared `output:` type before the flow continues. (Contrast with the
+# returns `pending()` and answers later with `complete()`. The answer must fit the node's
+# declared `output:` type: `yian run` offers a Literal's tags as a choice. (Contrast with the
 # `ask_user` tool — see ask-user.yaml — which is model-CHOSEN, not guaranteed.)
 #
 # The flow: an agent drafts a short plan, an `ask` node asks the human to approve or revise

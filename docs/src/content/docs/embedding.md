@@ -1037,15 +1037,20 @@ reads the inbox, the first to open it before the next take is stopped, before it
 call, and that first cut names every agent then bound to the inbox. The interrupt lasts the turn,
 the work between two takes (see [Turns and interrupts](/inboxes/#turns-and-interrupts)): the cut
 uses it up, and the next take from any inbox ends one that cut no one. `interrupt` appends nothing
-(`seq: null`) when the run is waiting for the next message on the inbox, or is already stopping.
-Queued steers stay; `withdraw` takes them back.
+(`seq: null`) when the run is waiting for the next message on the inbox, or is already stopping
+and no message came since, as far as `seen`. Queued steers stay; `withdraw` takes them back.
+
+The turn it stops takes what was sent before the interrupt, another sender's messages too, even one
+your view hasn't shown yet and `seen` is before. A message sent after the interrupt gets a turn of
+its own, so a host that holds such messages sends them after it.
 
 Pass `seen`, the seq of the last record your view showed when the person pressed Stop. When a take
-was recorded after it, the turn they meant is over: only its agents still reading the inbox (those
-started by `seen`) are cut, and with none, nothing is, and `turnOver` is `true`. A turn the person's
-own message started counts as seen: pass a `seen` at or after that send. Without `seen`,
-`interrupt` stops the turn current when it lands, which may already be the next one, answering a
-message the person queued.
+picked messages up after it, the turn they meant is over: only its agents still reading the inbox
+(those started by `seen`) are cut, and with none, nothing is, and `turnOver` is `true`. A turn the
+person's own message started counts as seen: pass a `seen` at or after that send. A message that
+waited behind a reply, or behind a turn with none, is picked up by the take that reads it, any other
+as it is sent. Without `seen`, `interrupt` stops the turn current when it lands, which may already be
+the next one, answering a message the person queued.
 
 With `until: "now"`, `interrupt` stops only the agents reading the inbox now. An agent that
 starts reading it later isn't stopped, and with none reading it, nothing is appended. When your

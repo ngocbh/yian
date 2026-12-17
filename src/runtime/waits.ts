@@ -130,9 +130,9 @@ export interface WaitingNode {
   readonly steerInbox: string | null;
 }
 
-/** A remembered Stop on an inbox. */
+/** A remembered Stop on an inbox. It stops the turn at work, which reads no send made after it. */
 export interface StopState {
-  /** The seq of the host's `interrupted` record that left it, which the record the run applies keeps. */
+  /** The seq of the host's `interrupted` record that left it, the last one's when several did. */
   readonly seq: number;
   /** Who made it: the `by` of the host's `interrupted` record, which the record the run applies copies. */
   readonly by: Author | null;
@@ -164,16 +164,23 @@ export class WaitsState {
   readonly interrupts = new Map<string, number>();
   /**
    * The remembered Stop by inbox: set by an `interrupted` record that named no agent, used up by
-   * the next one on its inbox (the record the run applies for the first reader to open it), and
-   * ended by the next pickup from any inbox or by run end. A steer reader that opens the inbox
-   * while it stands is stopped.
+   * the next one on its inbox that names one (the record the run applies for the first reader to
+   * open it), and ended by run end or the next pickup from any inbox, but not one of a send made
+   * before it that its take picks up again, or of one that a stopped turn left (`giveBack`). A steer
+   * reader that opens the inbox while it stands is stopped.
    */
   readonly stops = new Map<string, StopState>();
   /**
    * The seq of the last pickup: a take waits, a waiting take is answered or times out, an inline
-   * take commits, or a withdraw reopens a take. It ends a turn; `null` before any.
+   * take commits, or a withdraw reopens a take. It ends a turn; `null` before any. An inline take's
+   * is the first send it took since the last reply, as if the take had been waiting for it.
    */
   lastPickup: number | null = null;
+  /**
+   * The seq at which the last reply ended: the last settled node that had called a model or was cut.
+   * `null` once a take has read something, until a reply ends: a turn is at work. 0 before any turn.
+   */
+  lastReply: number | null = 0;
   /**
    * The wire kind of the last frontier record (start, wake, wait, resume, stop, run_waiting,
    * outcome); `null` before any.
@@ -204,6 +211,7 @@ export class WaitsState {
       interrupts: [...this.interrupts],
       stops: [...this.stops],
       lastPickup: this.lastPickup,
+      lastReply: this.lastReply,
       lastFrontier: this.lastFrontier,
       inputsCommitted: this._inputsCommitted,
       lastWoken: [...this._lastWoken],
@@ -225,7 +233,7 @@ export class WaitsState {
     const keys = Object.keys(json);
     if (keys.length !== WAITS_JSON_KEYS.length || !WAITS_JSON_KEYS.every((key) => json[key] !== undefined)) {
       throw new YianRangeError(
-        "waits JSON must hold exactly waiting, calls, inboxes, interrupts, stops, lastPickup, lastFrontier, inputsCommitted, lastWoken, pendingTakes, replies, honored and interruptInboxes",
+        "waits JSON must hold exactly waiting, calls, inboxes, interrupts, stops, lastPickup, lastReply, lastFrontier, inputsCommitted, lastWoken, pendingTakes, replies, honored and interruptInboxes",
       );
     }
     const w = new WaitsState();
@@ -234,9 +242,8 @@ export class WaitsState {
     for (const [name, inbox] of entries(json, "inboxes")) w.inboxes.set(name, inboxFromJson(inbox, `inboxes ${reprText(name)}`));
     for (const [node, seq] of entries(json, "interrupts")) w.interrupts.set(node, int(seq, `interrupts ${reprText(node)}`));
     for (const [name, stop] of entries(json, "stops")) w.stops.set(name, stopFromJson(stop, `stops ${reprText(name)}`));
-    const lastPickup = json.lastPickup === null ? null : intOrNull(json.lastPickup);
-    if (lastPickup === null && json.lastPickup !== null) throw new YianRangeError("waits JSON lastPickup must be an integer or null");
-    w.lastPickup = lastPickup;
+    w.lastPickup = seqOrNull(json.lastPickup, "lastPickup");
+    w.lastReply = seqOrNull(json.lastReply, "lastReply");
     if (json.lastFrontier !== null && typeof json.lastFrontier !== "string") {
       throw new YianRangeError("waits JSON lastFrontier must be a string or null");
     }
@@ -267,6 +274,7 @@ const WAITS_JSON_KEYS = [
   "interrupts",
   "stops",
   "lastPickup",
+  "lastReply",
   "lastFrontier",
   "inputsCommitted",
   "lastWoken",
@@ -291,6 +299,13 @@ export function intOrNull(value: unknown): number | null {
 function int(value: unknown, label: string): number {
   const n = intOrNull(value);
   if (n === null) throw new YianRangeError(`waits JSON ${label} must be an integer`);
+  return n;
+}
+
+/** Return the int or null `value` as a number or null. @throws RangeError naming `label` when it is neither. */
+function seqOrNull(value: unknown, label: string): number | null {
+  const n = intOrNull(value);
+  if (n === null && value !== null) throw new YianRangeError(`waits JSON ${label} must be an integer or null`);
   return n;
 }
 
@@ -424,6 +439,7 @@ export interface WaitsJson {
   readonly interrupts: readonly (readonly [string, number])[];
   readonly stops: readonly (readonly [string, StopState])[];
   readonly lastPickup: number | null;
+  readonly lastReply: number | null;
   readonly lastFrontier: string | null;
   readonly inputsCommitted: boolean;
   readonly lastWoken: readonly (readonly [string, number])[];
@@ -517,10 +533,31 @@ function isClosed(w: WaitsState, name: string): boolean {
   return w.inboxes.get(name)?.closed ?? false;
 }
 
-/** Record the pickup at `seq`, a take's from any inbox: the turn ends, and with it every Stop. */
-function pickup(w: WaitsState, seq: number): void {
-  w.stops.clear();
-  w.lastPickup = seq;
+/**
+ * Return the Stops made after one of the sends `events`, which a waiting take of `inboxes` holds,
+ * and the seq their last one `ends` the turn at: the take reads no later send (`Infinity` without
+ * one). They are for the turn at work, whichever inbox they are on; one on an inbox the take reads
+ * goes first, as a host's press may stop several inboxes in turn.
+ */
+function stopsOver(
+  w: WaitsState,
+  events: readonly number[],
+  inboxes: readonly string[],
+): { readonly names: readonly string[]; readonly ends: number } {
+  const over = [...w.stops].filter(([, stop]) => events.some((seq) => seq < stop.seq));
+  const own = over.filter(([name]) => inboxes.includes(name));
+  const ending = own.length > 0 ? own : over;
+  if (ending.length === 0) return { names: [], ends: Infinity };
+  return { names: over.map(([name]) => name), ends: Math.max(...ending.map(([, stop]) => stop.seq)) };
+}
+
+/**
+ * Record the pickup at `seq`, a take's from any inbox: the turn ends, and with it each Stop but those
+ * `standing`, such as the ones that cover what the take picked up (`stopsOver`).
+ */
+function pickup(w: WaitsState, seq: number, standing: readonly string[] = []): void {
+  for (const name of [...w.stops.keys()]) if (!standing.includes(name)) w.stops.delete(name);
+  w.lastPickup = Math.max(seq, w.lastPickup ?? 0);
 }
 
 /** Take `call` out of the absorbing takes of each inbox it reads. */
@@ -559,8 +596,15 @@ function applyCommit(w: WaitsState, seq: number, record: PoolCommitRecord): void
     // Making again the commit a resume dropped is no new pickup: it read before any Stop made since.
     const again = reclaimedTake(w, record.nodeId) !== null;
     w._pendingTakes.set(record.nodeId, { seq, ...record.take });
+    const waited = nodeCalls(w, record.nodeId).find((call) => call.tool === "take");
+    if (waited !== undefined) giveBack(w, waited, record.take.events);
     // An inline take is a pickup from the inbox; a waited take's commit isn't (its wait or answer was).
-    if (!again && !nodeCalls(w, record.nodeId).some((call) => call.tool === "take")) pickup(w, seq);
+    else if (!again) {
+      const { events } = record.take;
+      const since = w.lastReply ?? seq;
+      pickup(w, events.find((event) => event > since) ?? seq);
+      if (events.length > 0) w.lastReply = null;
+    }
     return;
   }
   if (!record.key.startsWith(SEND_PREFIX)) return;
@@ -571,18 +615,50 @@ function applyCommit(w: WaitsState, seq: number, record: PoolCommitRecord): void
 /**
  * Assign the event `seq` of inbox `name` to its oldest absorbing take, which stops absorbing (from
  * each inbox it reads) after one event for `take: one`, at the record at `at`; return whether a
- * take was absorbing.
+ * take was absorbing. Answering a waiting one ends each Stop but those `standing`, or those that
+ * cover the event.
  */
-function assign(w: WaitsState, name: string, seq: number, at: number): boolean {
+function assign(w: WaitsState, name: string, seq: number, at: number, standing?: readonly string[]): boolean {
   const takeId = inboxOf(w, name).absorbing[0];
   const take = takeId === undefined ? undefined : w.calls.get(takeId);
   if (take === undefined) return false;
   // Answering a waiting take is a pickup; a second event for an answered `take: all` isn't.
-  if (take.state === "open") pickup(w, at);
+  if (take.state === "open") {
+    pickup(w, at, standing ?? stopsOver(w, [seq], takeInboxes(take.inbox!)).names);
+    w.lastReply = null;
+  }
   hold(take, seq, name);
   take.state = "answered";
   if (take.mode === "one") stopAbsorbing(w, take);
   return true;
+}
+
+/**
+ * Give back the sends `call` holds that its take commit of `taken` left for a later take
+ * (`heldEvents`). One may answer a take that waits on another branch, as if it had gone there when it
+ * was sent, but it ends no Stop: the one that left it is for the turn `taken` opens.
+ */
+function giveBack(w: WaitsState, call: Call, taken: readonly number[]): void {
+  const left = heldSends(call).filter(([seq]) => !taken.includes(seq)).sort(([a], [b]) => a - b);
+  drop(call, left.map(([seq]) => seq));
+  for (const [seq, name] of left) {
+    if (assign(w, name, seq, seq, [...w.stops.keys()])) continue;
+    const { unread } = inboxOf(w, name);
+    unread.push(seq);
+    unread.sort((a, b) => a - b);
+  }
+}
+
+/** Take the sends `seqs` from those assigned to `call`. */
+function drop(call: Call, seqs: readonly number[]): void {
+  const kept = heldSends(call).filter(([seq]) => !seqs.includes(seq));
+  call.assigned = kept.map(([seq]) => seq);
+  call.assignedInboxes = kept.map(([, name]) => name);
+}
+
+/** Return the sends assigned to `call`, each with its inbox, in assignment order. */
+function heldSends(call: Call): (readonly [number, string])[] {
+  return call.assigned.map((seq, index) => [seq, call.assignedInboxes[index]!] as const);
 }
 
 /**
@@ -697,8 +773,7 @@ function applyStep(w: WaitsState, seq: number, record: NodeStepRecord): void {
  * which uses it up.
  */
 function applyInterrupted(w: WaitsState, seq: number, record: InterruptedRecord): void {
-  const stop = w.stops.get(record.inbox);
-  if (record.nodes.length === 0) w.stops.set(record.inbox, { seq: stop?.seq ?? seq, by: record.by });
+  if (record.nodes.length === 0) w.stops.set(record.inbox, { seq, by: record.by });
   else w.stops.delete(record.inbox);
   for (const nodeId of record.nodes) {
     w.interrupts.set(nodeId, seq);
@@ -845,9 +920,14 @@ function applyWithdrawn(w: WaitsState, at: number, record: InboxWithdrawnRecord)
   const withdrawn = new Set(record.events);
   for (const seq of record.events) remove(inboxOf(w, record.inbox).unread, seq);
   const offered = new Set([record.inbox]);
-  for (const call of waitedTakes(w, record.inbox)) {
-    const kept = call.assigned.flatMap((seq, index) => (withdrawn.has(seq) ? [] : [[seq, call.assignedInboxes[index]!] as const]));
+  for (const call of takesOf(w, record.inbox)) {
+    const kept = heldSends(call).filter(([seq]) => !withdrawn.has(seq));
     if (kept.length === call.assigned.length) continue;
+    // A woken take loses only sends it leaves for a later take, so it reads on.
+    if (!w.waiting.has(call.nodeId)) {
+      drop(call, record.events);
+      continue;
+    }
     call.assigned.length = 0;
     call.assignedInboxes.length = 0;
     const names = takeInboxes(call.inbox!);
@@ -857,7 +937,7 @@ function applyWithdrawn(w: WaitsState, at: number, record: InboxWithdrawnRecord)
       continue;
     }
     // The take waits for its inboxes' next message again (or reads what is left, or the close): a pickup.
-    pickup(w, at);
+    pickup(w, at, stopsOver(w, kept.map(([seq]) => seq), names).names);
     if (allClosed) {
       const available = availableIn(w, names);
       const next = call.mode === "one" ? available.slice(0, 1) : available;
@@ -924,6 +1004,7 @@ function settle(w: WaitsState, nodeId: string, seq: number): void {
   }
   w.waiting.delete(nodeId);
   w._lastWoken.delete(nodeId);
+  if (w._replies.has(nodeId) || w._honored.has(nodeId)) w.lastReply = seq;
   const take = w._pendingTakes.get(nodeId);
   w._pendingTakes.delete(nodeId);
   if (take !== undefined) reoffer(w, takeInboxes(take.inbox), seq);
@@ -1000,22 +1081,33 @@ export function reclaimedTake(w: WaitsState, nodeId: string): TakeCommit | null 
   return take === undefined ? null : { inbox: take.inbox, events: take.events, closed: take.closed };
 }
 
-/** Return the take calls reading inbox `name` whose node waits (hasn't woken), in registration order. */
+/** Return the take calls reading inbox `name`, in registration order. */
+function takesOf(w: WaitsState, name: string): Call[] {
+  return [...w.calls.values()].filter((call) => call.tool === "take" && takeInboxes(call.inbox!).includes(name));
+}
+
+/** Return those of `takesOf` whose node waits (hasn't woken). */
 function waitedTakes(w: WaitsState, name: string): Call[] {
-  return [...w.calls.values()].filter(
-    (call) => call.tool === "take" && takeInboxes(call.inbox!).includes(name) && w.waiting.has(call.nodeId),
-  );
+  return takesOf(w, name).filter((call) => w.waiting.has(call.nodeId));
 }
 
 /**
  * Return the send seqs of inbox `name` a `withdraw` takes back, in seq order: its unread sends no
- * take commit holds (`availableUnread`) and those assigned to a take whose node hasn't woken. Not
- * included: sends a take commit read, one no success accepted among them (its node takes them
- * again after a resume), sends assigned to a woken take, or read by a steer.
+ * take commit holds (`availableUnread`), those assigned to a take whose node hasn't woken, and those
+ * a woken take leaves for a later one (`leftByWoken`). Not included: sends a take commit read, one
+ * no success accepted among them (its node takes them again after a resume), the others assigned to
+ * a woken take, or read by a steer.
  */
 export function withdrawableEvents(w: WaitsState, name: string): readonly number[] {
-  const held = waitedTakes(w, name).flatMap((call) => call.assigned.filter((_, index) => call.assignedInboxes[index] === name));
-  return [...availableUnread(w, name), ...held].sort((a, b) => a - b);
+  const held = waitedTakes(w, name).flatMap((call) => heldSends(call).flatMap(([seq, of]) => (of === name ? [seq] : [])));
+  return [...availableUnread(w, name), ...held, ...leftByWoken(w, name)].sort((a, b) => a - b);
+}
+
+/** Return the sends of inbox `name` that a woken take holds and its commit, still to come, leaves (`heldEvents`). */
+export function leftByWoken(w: WaitsState, name: string): readonly number[] {
+  return takesOf(w, name)
+    .filter((call) => !w.waiting.has(call.nodeId) && !w._pendingTakes.has(call.nodeId))
+    .flatMap((call) => heldEvents(w, call).left.flatMap(([seq, of]) => (of === name ? [seq] : [])));
 }
 
 /**
@@ -1103,11 +1195,11 @@ export type WaitDecision =
  * `nowMs`.
  *
  * A call the node already waited on (a restart after its `node_woken`) is reused: an answered take
- * takes its assigned events, closed when its inbox is closed with nothing left to read; a timed-out
- * take takes nothing; a timed-out sleep is done. A take whose commit a resume dropped makes it
- * again as it was (`reclaimedTake`). A new take reads the unread events no other pending take
- * commit holds: `take: one` takes the oldest, `take: all` takes them all, closed when that drains a
- * closed inbox; with none, a closed inbox or a zero timeout takes nothing at once, and otherwise
+ * takes its assigned events (`heldEvents`), closed when its inbox is closed with nothing left to
+ * read; a timed-out take takes nothing; a timed-out sleep is done. A take whose commit a resume
+ * dropped makes it again as it was (`reclaimedTake`). A new take reads the unread events no other
+ * pending take commit holds: `take: one` takes the oldest, `take: all` takes them all, closed when
+ * that drains a closed inbox; with none, a closed inbox or a zero timeout takes nothing at once, and otherwise
  * the node waits, until `nowMs` plus the timeout when there is one. A new sleep waits until its
  * `until` or `nowMs` plus its seconds, or is done when that time isn't after `nowMs`.
  *
@@ -1151,15 +1243,24 @@ function heldDecision(w: WaitsState, call: Call): WaitDecision {
   if (call.state === "closed") throw new YianRangeError(`call ${reprText(call.callId)} was closed (${call.closedReason})`);
   if (call.tool === "sleep") return { kind: "slept" };
   const inbox = call.inbox!;
-  const done = (name: string) => isClosed(w, name) && availableUnread(w, name).length === 0;
+  const { taken, left } = heldEvents(w, call);
+  const done = (name: string) => isClosed(w, name) && availableUnread(w, name).length === 0 && !left.some(([, of]) => of === name);
   // A take of one inbox can't time out on a closed one, so it takes the timeout as not closed.
   if (call.state === "timed_out") return take(inbox, [], (name) => typeof inbox !== "string" && done(name));
-  return take(inbox, takenEvents(call), done);
+  return take(inbox, taken, done);
 }
 
-/** Return the sends a settled take call takes: what it was assigned, in seq order; none once it timed out. */
-export function takenEvents(call: Call): number[] {
-  return call.state === "timed_out" ? [] : [...call.assigned].sort((a, b) => a - b);
+/**
+ * Return what a settled take call takes of the sends assigned to it, in seq order (none once it
+ * timed out), and the ones it leaves, each with its inbox. A Stop made since it was answered covers
+ * what was sent before it: the later sends are no part of the stopped turn, so a later take reads
+ * them.
+ */
+export function heldEvents(w: WaitsState, call: Call): { readonly taken: readonly number[]; readonly left: (readonly [number, string])[] } {
+  if (call.state === "timed_out") return { taken: [], left: [] };
+  const held = heldSends(call).sort(([a], [b]) => a - b);
+  const { ends } = stopsOver(w, held.map(([seq]) => seq), takeInboxes(call.inbox!));
+  return { taken: held.flatMap(([seq]) => (seq < ends ? [seq] : [])), left: held.filter(([seq]) => seq > ends) };
 }
 
 /**

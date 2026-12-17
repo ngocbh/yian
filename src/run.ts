@@ -3402,7 +3402,7 @@ export interface InterruptResult {
   /** With `cancelBackground`, the handles of the background calls it cancelled, sorted; absent otherwise. */
   readonly cancelled?: readonly string[];
   /**
-   * With `seen`, whether a take recorded after it found the turn over, with none of its agents
+   * With `seen`, whether a take after it meant the turn is over, with none of its agents
    * left, so nothing was cut; absent otherwise.
    */
   readonly turnOver?: boolean;
@@ -3418,7 +3418,7 @@ export interface InterruptOptions extends DeliveryOptions {
   until?: "turn" | "now";
   /**
    * The seq of the last record the host had seen, such as the one its view showed when the person
-   * pressed Stop. When a take was recorded after it, the turn the host meant is over: only its
+   * pressed Stop. When a take picked messages up after it, the turn the host meant is over: only its
    * agents still reading the inbox (started by `seen`) are cut, and with none nothing is. Absent,
    * the interrupt stops the turn current when it lands.
    */
@@ -3444,18 +3444,21 @@ export interface InterruptOptions extends DeliveryOptions {
  * It names every agent reading `inbox` then: those that opened it, the waiting ones, and the others
  * in flight, or queued again by a resume, whose wiring binds it as their steer inbox, opened yet
  * or not (with `until: "now"` only a crash's count),
- * each stopping as it opens it. With `options.seen`, a take recorded after it means the turn
- * the host meant is over: only that turn's agents (started by `seen`) are cut, as with `until:
+ * each stopping as it opens it. With `options.seen`, a take that picked messages up after it means
+ * the turn the host meant is over: only that turn's agents (started by `seen`) are cut, as with `until:
  * "now"`, and with none nothing is appended (`turnOver`). It also appends nothing when the run
  * waits for the next message on `inbox` (a take of it waits with nothing unread and no reader is
- * there), or when it is already stopping (a Stop on `inbox` stands, or every current reader
- * already holds or has honored an interrupt). Otherwise it records `interrupted {inbox, nodes}`,
- * and `nodes` is empty only when no agent reads `inbox`: then the Stop is remembered until a
- * reader opens `inbox`, the next pickup from any inbox (a take waits, a waiting take is answered
- * or times out, an inline take commits, a withdraw reopens a take), or run end. The first reader
- * to open `inbox` meanwhile is stopped before its first model call, with every other agent then
- * bound to it, which uses the Stop up; only the run's own `interrupted` record (carrying the
- * Stop's `options.by`) and `CallClosed` events report it. With `options.until` `"now"` no Stop is
+ * there), or when it is already stopping (a Stop on `inbox` stands and no message came since, as far
+ * as `options.seen`, or every current reader already holds or has honored an interrupt). Otherwise it records
+ * `interrupted {inbox, nodes}`, and `nodes` is empty only when no agent reads `inbox`: then the Stop
+ * is remembered until a reader opens `inbox`, the next pickup from any inbox (a take waits, a
+ * waiting take is answered or times out, an inline take commits, a withdraw reopens a take that
+ * kept nothing sent before the Stop; not one that a stopped turn's leftovers answer), or run end. A
+ * `take: all` answered before the Stop reads
+ * nothing sent after it: a later take does. The first reader to open `inbox` meanwhile is stopped
+ * before its first model call, with every other agent then bound to it, which uses the Stop up;
+ * only the run's own `interrupted` record (carrying the Stop's `options.by`) and `CallClosed`
+ * events report it. With `options.until` `"now"` no Stop is
  * remembered: only the agents reading `inbox` now are cut, and nothing is appended when none is.
  * Delivered as `send` is; offline, a crashed run's agents stop when they run again. With `options.cancelBackground` it also cancels the inbox's background
  * calls, in the same record (`cancel_background`). When it would append nothing, a

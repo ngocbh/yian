@@ -1,0 +1,311 @@
+# While the take waits, a message answers it, the host interrupts, and another message comes. The
+# Stop covers what was sent before it: `heard` takes only `uno`, and `reply` is stopped before its
+# first model call. `tres` stays unread for the next take, and `next` answers it.
+kind: run
+flow: |
+  id: stop
+  name: stop
+  llm_config: {provider: openai, model: gpt-5.5}
+  input:
+    notes: !Inbox(str)
+  nodes:
+    heard:
+      kind: call
+      call: take
+      input:
+        from: ${input.notes}
+        take: all
+    reply:
+      kind: agent
+      steer_inbox: ${input.notes}
+      input: {got: "${heard.output.events}"}
+      system_prompt: Help.
+      prompt: "answer ${got}"
+      output: !Optional(str)
+    heard_next:
+      kind: call
+      call: take
+      depends_on: [reply]
+      input:
+        from: ${input.notes}
+        take: all
+    next:
+      kind: agent
+      steer_inbox: ${input.notes}
+      input: {got: "${heard_next.output.events}"}
+      system_prompt: Help.
+      prompt: "answer ${got}"
+      output: !Optional(str)
+  output: ${[reply.output :- "stopped", next.output :- "stopped"]}
+run:
+  run_id: r1
+  num_workers: 0
+host:
+  sends:
+  - {inbox: notes, event: uno, hold: true}
+  - {interrupt: notes, hold: true}
+  - {inbox: notes, event: tres}
+  models:
+    next:
+      agent:
+      - reply:
+          format: yian.message.v1
+          role: assistant
+          parts:
+          - type: text
+            text: the answer to tres
+expect:
+  output:
+    status: succeeded
+    output:
+      - stopped
+      - the answer to tres
+  trace:
+  - - run_started
+    - null
+    - effective_llm_by_static_path:
+        next:
+          model: gpt-5.5
+          provider: openai
+        reply:
+          model: gpt-5.5
+          provider: openai
+      num_workers: 0
+  - - pool_commit
+    - __start__
+    - key: system.now
+  - - pool_commit
+    - __start__
+    - key: system.run_id
+      value: r1
+  - - pool_commit
+    - __start__
+    - key: system.today
+  - - pool_commit
+    - __start__
+    - value: {}
+  - - node_started
+    - __start__
+  - - pool_commit
+    - __start__
+    - value:
+        notes:
+          inbox: notes
+  - - node_succeeded
+    - __start__
+    - commit: 6
+  - - node_started
+    - heard
+  - - node_waiting
+    - heard
+    - call_ids:
+        - r1/heard
+      waits:
+        - call_id: r1/heard
+          inbox: notes
+          mode: all
+          tool: take
+  - - run_waiting
+    - null
+    - node_ids:
+        - heard
+  - - pool_commit
+    - __start__
+    - key: __start__.notes
+      value: uno
+  - - interrupted
+    - null
+    - inbox: notes
+      nodes: []
+  - - pool_commit
+    - __start__
+    - key: __start__.notes
+      value: tres
+  - - node_woken
+    - heard
+  - - pool_commit
+    - heard
+    - closed: false
+      events:
+        - 11
+      inbox: notes
+  - - node_succeeded
+    - heard
+    - commit: 15
+  - - node_started
+    - reply
+  - - interrupted
+    - null
+    - inbox: notes
+      nodes:
+        - reply
+  - - node_step
+    - reply
+    - n: 1
+      step:
+        by: 18
+        kind: interrupted
+  - - pool_commit
+    - reply
+  - - pool_commit
+    - reply
+    - key: reply.new_messages
+      steps:
+        - 19
+  - - node_succeeded
+    - reply
+    - commit: 20
+      messages: 21
+  - - node_started
+    - heard_next
+  - - pool_commit
+    - heard_next
+    - closed: false
+      events:
+        - 13
+      inbox: notes
+  - - node_succeeded
+    - heard_next
+    - commit: 24
+  - - node_started
+    - next
+  - - node_step
+    - next
+    - n: 1
+      step:
+        effective_llm_config:
+          model: gpt-5.5
+          provider: openai
+        kind: llm_config
+        layered_llm_config: null
+  - - node_step
+    - next
+    - n: 2
+      step:
+        connection: null
+        finish: null
+        kind: model_call
+        model: gpt-5.5
+        output:
+          format: yian.message.v1
+          parts:
+            - text: the answer to tres
+              type: text
+          role: assistant
+        purpose: chat
+        request_sha256: 297171db3b59017cfd7394e6aa57ecde38a3bc6033e38bf37cbff34bbb01ce1e
+        response_id: null
+        usage: null
+  - - pool_commit
+    - next
+    - value: the answer to tres
+  - - pool_commit
+    - next
+    - key: next.new_messages
+      steps:
+        - 28
+  - - node_succeeded
+    - next
+    - commit: 29
+      messages: 30
+  - - node_started
+    - __end__
+  - - pool_commit
+    - __end__
+    - value:
+        - stopped
+        - the answer to tres
+  - - node_succeeded
+    - __end__
+    - commit: 33
+  events:
+  - - RunStarted
+  - - NodeStarted
+    - node_id: __start__
+  - - NodeSucceeded
+    - node_id: __start__
+      output:
+        notes:
+          inbox: notes
+      interrupted: false
+  - - NodeStarted
+    - node_id: heard
+  - - NodeWaiting
+    - node_id: heard
+      call_ids:
+        - r1/heard
+  - - RunWaiting
+    - node_ids:
+        - heard
+  - - NodeWoken
+    - node_id: heard
+      timed_out: []
+  - - NodeSucceeded
+    - node_id: heard
+      output:
+        closed: false
+        events:
+          - uno
+      interrupted: false
+  - - NodeStarted
+    - node_id: reply
+  - - Interrupted
+    - inbox: notes
+      nodes:
+        - reply
+      scopes: []
+  - - NodeSucceeded
+    - node_id: reply
+      interrupted: true
+  - - NodeStarted
+    - node_id: heard_next
+  - - NodeSucceeded
+    - node_id: heard_next
+      output:
+        closed: false
+        events:
+          - tres
+      interrupted: false
+  - - NodeStarted
+    - node_id: next
+  - - ModelCallStarted
+    - node_id: next
+      n: 2
+      purpose: chat
+      provider: openai
+      model: gpt-5.5
+  - - ModelCallFinished
+    - node_id: next
+      n: 2
+      purpose: chat
+      provider: openai
+      model: gpt-5.5
+  - - NodeSucceeded
+    - node_id: next
+      output: the answer to tres
+      interrupted: false
+  - - NodeStarted
+    - node_id: __end__
+  - - NodeSucceeded
+    - node_id: __end__
+      output:
+        - stopped
+        - the answer to tres
+      interrupted: false
+  - - RunSucceeded
+    - output:
+        - stopped
+        - the answer to tres
+  stream:
+  - node_id: next
+    key: text
+    chunk: the answer to tres
+    final: false
+    n: 2
+    index: 0
+  - node_id: next
+    key: text
+    chunk: ""
+    final: true
+    n: 2
+    index: 1

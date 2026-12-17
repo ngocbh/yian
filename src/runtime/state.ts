@@ -181,12 +181,13 @@ import {
   awaitsNextMessage,
   type Call,
   type CallStateKind,
+  heldEvents,
   interruptedCalls,
   isWakeable,
+  leftByWoken,
   nodeCalls,
   reclaimedTake,
   seqList,
-  takenEvents,
   WaitsState,
   wakeableNodes,
   withdrawableEvents,
@@ -1851,7 +1852,7 @@ export interface PrepareInterruptOptions {
  * interrupt, or running after honoring one). With no reader it names none and only records the
  * Stop, which the first reader to open the inbox before the next pickup honors. With `until:
  * "now"` it cuts only the readers it names, and with none to name nothing is recorded. With
- * `seen`, a pickup recorded after that seq means the turn the host meant is over: it cuts only
+ * `seen`, a pickup after that seq (`pickedUpSince`) means the turn the host meant is over: it cuts only
  * that turn's readers (started by `seen`), as `until: "now"` does, and with none nothing is
  * recorded. The record closes the named nodes' open calls, and a waiting node's released calls (`interrupted`, `interruptedCalls`); a closed inbox can still be interrupted,
  * since a reply may still run on what it already read. With `cancelBackground` it also cancels
@@ -1873,9 +1874,10 @@ export interface PrepareInterruptOptions {
  *   per open host call of the named nodes; `null` when `seen` finds the turn over and none of its
  *   readers left, when the run
  *   waits for the inbox's next message (a take of it waits with nothing unread and no reader is
- *   open), when it is already stopping (a Stop on the inbox stands, or every current reader holds
- *   or has honored an interrupt), or, with `until: "now"`, when it would name no reader. With
- *   `cancelBackground`, a `background_cancelled` in place of `null`, as above.
+ *   open), when it is already stopping (a Stop on the inbox stands and no message came since, as
+ *   far as `seen`, or every current reader holds or has honored an interrupt), or, with `until:
+ *   "now"`, when it would name no reader. With `cancelBackground`, a `background_cancelled` in
+ *   place of `null`, as above.
  * @throws TypeError when an argument has the wrong type, or `seen` isn't an integer.
  * @throws RangeError when `until` is neither `"turn"` nor `"now"`, or `seen` is negative; and
  *   when a running node can't be interrupted (see `validateInterrupted`).
@@ -1904,7 +1906,7 @@ export function prepareInterrupt(
   requireDeclaredInbox(state, inbox);
   // A take since `seen` ended the turn the host meant: only its readers still there are cut.
   const over = pickedUpSince(state, seen);
-  const cut = interruptNames(state, inbox, running, until, over ? seen : null);
+  const cut = interruptNames(state, inbox, running, until, seen);
   if (cut !== null) return prepareRecord(state, new InterruptedRecord(inbox, cut, { by, cancelBackground }));
   if (!cancelBackground) return null;
   // Background calls outlive turns; only a cut of the turn the host meant would reach their moves.
@@ -1920,7 +1922,7 @@ function runningReaders(state: RunState, running: readonly string[] | null): rea
   return running ?? [...state.inFlight].filter((nodeId) => state.flow.nodes.get(nodeId)?.readsSteerInbox === true);
 }
 
-/** Whether a pickup was recorded after `seen`, the seq the host had seen: the turn it meant is over. */
+/** Whether a pickup came after `seen` (`WaitsState.lastPickup`), the seq the host had seen: the turn it meant is over. */
 export function pickedUpSince(state: RunState, seen: number | null): boolean {
   const last = state.waits.lastPickup;
   return seen !== null && last !== null && last > seen;
@@ -1932,17 +1934,19 @@ export function pickedUpSince(state: RunState, seen: number | null): boolean {
  * "now"`, it would name no reader. It names the readers that opened the inbox (`running`, live), the
  * waiting ones, then the others bound to it (`boundReaders`): live, those that haven't opened it
  * yet, but none with `until: "now"`; offline, those a crash or a stop left, whose evaluations are
- * over. It leaves out those already stopping. With `startedBy`, only the nodes whose first start is
- * at or before that seq count, and it leaves no Stop.
+ * over. It leaves out those already stopping. When the turn the host meant by `seen` is over
+ * (`pickedUpSince`), only the nodes whose first start is at or before that seq count, and it leaves
+ * no Stop.
  */
 function interruptNames(
   state: RunState,
   inbox: string,
   running: readonly string[] | null,
   until: InterruptUntil,
-  startedBy: number | null = null,
+  seen: number | null,
 ): readonly string[] | null {
   const w = state.waits;
+  const startedBy = pickedUpSince(state, seen) ? seen : null;
   const counts = (nodeId: string): boolean => startedBy === null || firstStart(state, nodeId) <= startedBy;
   const opened = (running ?? []).filter(counts);
   const bound = boundReaders(state, inbox).filter(
@@ -1953,8 +1957,6 @@ function interruptNames(
   // Actions alone start no turn, so an inbox holding only them still waits for its next message.
   const isAction = (seq: number) => isActionMessage(state.inboxEvents.get(seq)?.toObject());
   if (!readersOpen && awaitsNextMessage(w, inbox, isAction)) return null;
-  // Already stopping: a second Esc never carries a Stop into the next reply.
-  if (w.stops.has(inbox)) return null;
   // Only an interrupt of this inbox makes a reader stopping: one holding it, or, in flight, having
   // honored it.
   const reading = [...opened, ...bound];
@@ -1963,6 +1965,13 @@ function interruptNames(
     (w.interrupts.has(nodeId) || (reading.includes(nodeId) && w._honored.has(nodeId)));
   const waiting = waitingReaders(state, inbox).filter(counts);
   const readers = [...opened, ...waiting, ...bound];
+  const stop = w.stops.get(inbox);
+  if (stop !== undefined) {
+    // Already stopping: a second Esc never carries a Stop into the next reply, but it covers what was sent since, as far as the host had seen.
+    const isSince = (seq: number) => seq > stop.seq && seq <= (seen ?? Infinity);
+    const since = [...w.inboxes.keys()].some((name) => withdrawableEvents(w, name).some(isSince));
+    return since && readers.length === 0 && until === "turn" && startedBy === null ? [] : null;
+  }
   if (readers.length > 0 && readers.every(stopping)) return null;
   const named = readers.filter((nodeId) => !stopping(nodeId));
   // Leaving no Stop (until now, or for a turn that is over), an interrupt naming no one would
@@ -3669,10 +3678,22 @@ export function commitPrepared(log: RunLog, state: RunState, prepared: PreparedT
   }
   const envelope = { seq: prepared.expectedSequence, record: prepared.record };
   applyWaitsRecord(state.waits, envelope);
+  endMissedStop(state, prepared.record);
   applyBackgroundRecord(state.background, envelope);
   keepReattach(state, envelope);
   if (!ended && state.result !== null) settleAtEnd(state.background, envelope.seq);
   return observers;
+}
+
+/**
+ * End the Stop that stands on the steer inbox of the node a step of `record` is by. A Stop cuts an
+ * agent before its first step, so only an older yian's run has one: there a take or a withdraw ended
+ * a Stop that stands for the turn now.
+ */
+function endMissedStop(state: RunState, record: RunRecord): void {
+  if (!(record instanceof NodeStepRecord) || state.waits.stops.size === 0) return;
+  const inbox = boundSteerInbox(state, record.nodeId);
+  if (inbox !== null) state.waits.stops.delete(inbox);
 }
 
 /**
@@ -4777,7 +4798,10 @@ function validateInboxWithdrawn(state: RunState, record: InboxWithdrawnRecord): 
     throw new YianRangeError(`InboxWithdrawn inbox ${reprText(record.inbox)} is no inbox the START declares`);
   }
   const unread = withdrawnSends(state, record.inbox, record.by);
-  const named = record.chosen ? record.events.every((seq) => unread.includes(seq)) : sameItems(record.events, unread);
+  // An older yian's withdraw left out what a woken take will leave (`leftByWoken`).
+  const left = leftByWoken(state.waits, record.inbox);
+  const whole = unread.every((seq) => record.events.includes(seq) || left.includes(seq));
+  const named = record.events.every((seq) => unread.includes(seq)) && (record.chosen || whole);
   if (!named) {
     const which = record.chosen ? "may name only the unread sends" : "must name the whole unread set";
     const whose = record.by === null ? "of" : "its by sent on";
@@ -4794,7 +4818,8 @@ function validateInboxWithdrawn(state: RunState, record: InboxWithdrawnRecord): 
  * holding a pending interrupt already, and none a resume queued again that has honored one. It may
  * name none only when no reader is there to cut: the Stop is recorded for a reader that opens the
  * inbox later. While a Stop stands on the inbox, only the run applies one, which carries that
- * Stop's `by` and names exactly its cut's readers (`prepareAppliedStop`). When a host may record
+ * Stop's `by` and names exactly its cut's readers (`prepareAppliedStop`); a host's, which names
+ * none, takes its place. When a host may record
  * one (the idle, already-stopping and fence rules) is `prepareInterrupt`'s.
  */
 function validateInterrupted(state: RunState, record: InterruptedRecord): void {
@@ -4803,7 +4828,7 @@ function validateInterrupted(state: RunState, record: InterruptedRecord): void {
     throw new YianRangeError(`Interrupted inbox ${reprText(inbox)} is no inbox the START declares`);
   }
   const stop = state.waits.stops.get(inbox);
-  if (stop !== undefined && byJson(stop.by) !== byJson(record.by)) {
+  if (stop !== undefined && nodes.length > 0 && byJson(stop.by) !== byJson(record.by)) {
     throw new YianRangeError(`Interrupted while a Stop stands on ${reprText(inbox)} must carry that Stop's by`);
   }
   if (new Set(nodes).size !== nodes.length) throw new YianRangeError("Interrupted names each node once");
@@ -5946,8 +5971,9 @@ function shownTakeInbox(inbox: TakeInbox): string {
 
 /**
  * Validate a take commit by an in-flight take node with no pending commit, under its target. A node
- * holding its take call commits what the call settled: its assigned events, closed when its inbox is
- * closed with nothing left a take may read; or, timed out, nothing. A node holding none whose take
+ * holding its take call commits what the call settled: its assigned events, those before a Stop made
+ * since (`heldEvents`), closed when its inbox is closed with nothing left a take may read; or, timed
+ * out, nothing. A node holding none whose take
  * commit a resume dropped commits it again as it was (`reclaimedTake`). Any other node commits
  * inline: the oldest event a take may read (`availableUnread`) or all of them, closed when its
  * inbox is closed and it takes them all; with none available, nothing, closed as its inbox is. An
@@ -5988,10 +6014,13 @@ function validateTakeCommit(state: RunState, record: PoolCommitRecord): void {
     if (held.state === "open" || held.state === "closed") {
       throw new YianRangeError(`take node ${reprText(nodeId)} commits from its call, which is ${held.state}`);
     }
-    events = takenEvents(held);
+    const { taken, left } = heldEvents(w, held);
+    // An older yian's take read what was sent after a Stop too.
+    const all = take.events.length === taken.length + left.length;
+    events = all ? [...taken, ...left.map(([seq]) => seq)] : taken;
     // A take of one inbox can't time out on a closed one, so it takes the timeout as not closed.
     const counts = held.state === "answered" || typeof take.inbox !== "string";
-    done = (name) => counts && isClosed(name) && availableUnread(w, name).length === 0;
+    done = (name) => counts && isClosed(name) && availableUnread(w, name).length === 0 && (all || !left.some(([, of]) => of === name));
   } else if (back !== null) {
     if (!sameTakeInbox(back.inbox, take.inbox)) {
       throw new YianRangeError(

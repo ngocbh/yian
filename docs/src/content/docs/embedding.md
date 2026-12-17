@@ -350,15 +350,17 @@ Its message is in yian's terms, so say it in your own words if you like. Nothing
 resume. An agent that asks for its connection only as it starts, such as one a value names, stops the run with a
 [`ConnectionFault`](/reference/#host-faults) instead.
 
-A `ConnectionFault` has a `writtenProvider` too, whether the login is gone or is another one now. Each gives the
-provider that a literal `provider:` sets in the `llm_config` of the agent, its flow or a flow that calls it, and
-says what can help:
+A `ConnectionFault` has a `writtenProvider` too, whether the login is gone or is another one now, and so has a
+[`RebindRefused`](#rebind-a-connection). Each gives the provider that a literal `provider:` sets in the `llm_config`
+of the agent, its flow or a flow that calls it, and says what can help:
 
-- With a provider, the agent runs only on that one, in any run of the flow. Pause, and ask for a login of that
-  provider.
-- With `null`, another pick or a new run may help. The run's own `llmConfig`, the login or a value gives the
-  provider, or a value could. So a default `provider: openai` gives `null` when a layer inside it has a value for its
-  `provider:` or `connection:`, such as an optional pick, even one that is null in this run.
+- With a provider, the agent runs only on that one, in any run of the flow. If the run may use no login of that
+  provider, pause and ask for one. With one, a new run may work: if its `llmConfig` gives a provider beside the
+  connection, an agent that writes another [drops both](/models/#choosing-a-connection-and-model) and asks for its own
+  provider's default login.
+- With `null`, yian can't tell: another pick or a new run may help. The run's own `llmConfig`, the login or a value
+  gives the provider, or a value could. So a default `provider: openai` gives `null` when a layer inside it has a
+  value for its `provider:` or `connection:`, such as an optional pick, even one that is null in this run.
 
 The log doesn't hold it. After a restart, `advance` throws the fault again, with the field.
 
@@ -422,8 +424,14 @@ message names an agent yet to start that asks for the old provider:
 - If the run stopped as that agent started, an interrupt ends its turn with no reply. The next turn can pick the new
   connection.
 - If a branch may still leave the agent out, the same rebind goes through once it has.
-- If each turn of a chat starts the agent, and the flow or the run's start fixes its provider, no interrupt helps:
-  go on in a new run.
+- If each turn of a chat starts the agent, and the flow or the run's start fixes its provider, no interrupt helps.
+  Go on in a new run. With a `writtenProvider`, it needs a login of that provider too.
+
+Its `writtenProvider` is the provider [the flow itself writes](#a-connection-the-run-cant-have) for an agent that asks
+for the name, when the connection you gave is another provider's, or `null`. With a provider, a new run helps only if
+it finds a login of that provider, whatever the `code`. The message may name another agent. One that has ended, or
+that a branch left out, counts too, as a new run checks it. It is also `null` when the connection you gave can't be
+used.
 
 ### Let people pick a connection
 

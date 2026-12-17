@@ -170,6 +170,8 @@ class AnsweringModel implements ChatModel {
  * counts.
  */
 const pastGrace = () => new Promise((resolve) => setTimeout(resolve, 450));
+/** Wait until the question that just showed has been on the screen long enough for an Enter to answer it. */
+const readable = () => new Promise((resolve) => setTimeout(resolve, 800));
 
 /** Run `yian chat` in `root`, its log in `tmp`. */
 function runChat(io: CliIo, model: ChatModel, flow?: string, deps: ChatDeps = {}): Promise<number> {
@@ -2698,6 +2700,7 @@ describe("a run's view presses the assistant's tools as the user", () => {
         "  enter answers · /stop",
         "esc to go back to the chat",
       ]);
+      await readable();
       stdin.write(`blue${ENTER}`);
       await until(() => rows().includes("answered: Which colour?") && rows().at(-1) === "the run has ended · esc to go back");
       expect(rows().some((line) => line.startsWith("questions"))).toBe(false);
@@ -2724,10 +2727,11 @@ describe("a run's view presses the assistant's tools as the user", () => {
       stdin.write(ENTER);
       await until(() => rows().includes("? Which city?"));
       expect(rows().at(-1)).toBe("esc closes the form");
+      await readable();
       stdin.write(`Paris${ENTER}`);
-      await until(() => rows().includes("? How many nights? (Use arrow keys)"));
-      stdin.write(DOWN);
-      stdin.write(ENTER);
+      await until(() => rows().includes("? How many nights? (Type a choice or use arrow keys)"));
+      await readable();
+      stdin.write(`5${ENTER}`);
       await until(() => rows().includes("answered: Plan the trip"));
       const answer = { city: "Paris", nights: "5" };
       expect(actions().map((value) => (value.parts[0] as { arguments?: unknown }).arguments)).toEqual([

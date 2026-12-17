@@ -1460,21 +1460,19 @@ function confirmWidget(label: string): Widget<boolean> {
 }
 
 /**
- * A multi-select, answering the chosen indices in choice order. With nothing selected at first, a
+ * A multi-select with nothing selected at first, answering the chosen indices in choice order. A
  * choice is typed (`pointed`) or moved to; SPACE, or ENTER after letters, ticks it; and ENTER
  * submits what is ticked. The choice `alone` goes with no other: ticking it unticks the rest, and
- * ticking another unticks it. Otherwise SPACE toggles the marked row, `a` selects all (or none when
- * all are selected), `i` inverts, and ENTER submits.
+ * ticking another unticks it.
  */
-function checkboxWidget({ label, titles, names, initial, alone }: Menu & { alone?: number }): Widget<number[]> {
-  const count = titles.length;
-  let at: Pointed = { index: initial === null ? -1 : initial, typed: "" };
+function checkboxWidget({ label, titles, names, alone }: Omit<Menu, "initial"> & { alone: number }): Widget<number[]> {
+  let at: Pointed = { index: -1, typed: "" };
   let hint = "";
   const selected = new Set<number>();
   const toggle = (i: number): void => {
     if (selected.delete(i)) return;
     if (i === alone) selected.clear();
-    else if (alone !== undefined) selected.delete(alone);
+    else selected.delete(alone);
     selected.add(i);
   };
   const row = (title: string, i: number): string => {
@@ -1488,10 +1486,7 @@ function checkboxWidget({ label, titles, names, initial, alone }: Menu & { alone
     if (picked.length === 1) return `[${titles[picked[0]!]}]`;
     return `done (${picked.length} selections)`;
   };
-  const instruction =
-    initial === null
-      ? "(Type a choice or use arrow keys, <space> to select)"
-      : "(Use arrow keys to move, <space> to select, <a> to toggle, <i> to invert)";
+  const instruction = "(Type a choice or use arrow keys, <space> to select)";
   return {
     preface: labelPreface("?", label),
     lines: () => menuLines(label, instruction, at.typed, titles.map(row), hint),
@@ -1501,7 +1496,7 @@ function checkboxWidget({ label, titles, names, initial, alone }: Menu & { alone
       if (key.paste) return undefined;
       hint = "";
       if (key.name === "return" || key.name === "enter") {
-        if (at.typed === "" && (initial !== null || selected.size > 0)) {
+        if (at.typed === "" && selected.size > 0) {
           return { value: titles.map((_, i) => i).filter((i) => selected.has(i)) };
         }
         if (at.typed === "") hint = "Nothing is ticked: type a choice, or tick one with <space>";
@@ -1513,19 +1508,12 @@ function checkboxWidget({ label, titles, names, initial, alone }: Menu & { alone
         return undefined;
       }
       if (key.ctrl && key.name === "q") return { stop: "interrupt" };
-      const plain = !key.ctrl && !key.meta;
       // A space after letters is one of them while a choice goes on with it.
       const inName = at.typed !== "" && names.some((name) => begins(`${at.typed} `, name));
-      if (plain && key.name === "space" && at.index !== -1 && !inName) {
+      if (key.name === "space" && printable(key) && at.index !== -1 && !inName) {
         toggle(at.index);
         at = { index: at.index, typed: "" };
-      } else if (initial === null) at = pointed(key, at, names);
-      else if (plain && key.str === "a") {
-        if (selected.size === count) selected.clear();
-        else for (let i = 0; i < count; i++) selected.add(i);
-      } else if (plain && key.str === "i") {
-        for (let i = 0; i < count; i++) if (!selected.delete(i)) selected.add(i);
-      } else at.index = moved(key, at.index, count);
+      } else at = pointed(key, at, names);
       return undefined;
     },
     idle: () => (at.typed === "" ? selected.size === 0 : at.index === -1),
@@ -1563,7 +1551,7 @@ type RunWidget = <T>(widget: Widget<T>) => Promise<T>;
  * has been on the screen for `ENTER_WAIT_MS`, and `ENTER_GAP_MS` after the last one that didn't. One
  * that may be that last one held, coming again for the first time, doesn't count either.
  */
-function enterWait(now: () => number): () => boolean {
+export function enterWait(now: () => number): () => boolean {
   const from = now();
   let dropped = -Infinity;
   let repeated = false;
@@ -2141,7 +2129,7 @@ export class Terminal {
     const refuse = (why: string): void => this.#refuse(why);
     const ended = await this.#runTurn(signal, (turn) => {
       const run: RunWidget = (widget) => turn(this.#piped ? widget : withoutEarlyEnter(widget, this.#now, this.#plain));
-      const asking = { run, print, refuse, columns, lines: this.#lines, initial: null };
+      const asking = { run, print, refuse, columns, lines: this.#lines, check: buildValueAs };
       return promptRequest(asking, request, answerTypeOf(ctx));
     });
     if ("value" in ended) return ended.value;
@@ -2721,6 +2709,9 @@ export function inputLabel(decl: Parameter): string {
   return parts.join(" ");
 }
 
+/** Throws a `TypeCheckError` saying why when a value doesn't fit a type, as `buildValueAs` does. */
+export type TypeCheck = (type: Type, value: unknown) => unknown;
+
 /** A user mistake in a list/object editor answer, shown in the editor for correction. */
 class StructuredInputError extends YianRangeError {
   override name = "StructuredInputError";
@@ -2733,10 +2724,15 @@ class StructuredInputError extends YianRangeError {
  *
  * @returns The native JSON array or object.
  * @throws StructuredInputError (a RangeError) for invalid JSON, a value nesting too deep, the wrong
- *   root shape or a value the type refuses (`$<path>: <reason>`).
+ *   root shape or a value `check` refuses (`$<path>: <reason>`).
  * @throws TypeError when `type` is neither a list nor an object.
  */
-export function parseStructuredInput(raw: string, type: Type, name: string): JsonValue {
+export function parseStructuredInput(
+  raw: string,
+  type: Type,
+  name: string,
+  check: TypeCheck = buildValueAs,
+): JsonValue {
   let parsed: JsonValue;
   try {
     parsed = parseJson(raw, "codec");
@@ -2758,7 +2754,7 @@ export function parseStructuredInput(raw: string, type: Type, name: string): Jso
     throw new YianTypeError("structured prompt type must be a list or object");
   }
   try {
-    buildValueAs(type, parsed);
+    check(type, parsed);
   } catch (error) {
     if (!(error instanceof TypeCheckError)) throw error;
     const path = error.path
@@ -2770,7 +2766,7 @@ export function parseStructuredInput(raw: string, type: Type, name: string): Jso
 }
 
 /** Why `read` refuses a text, undefined when it doesn't: the message of the type error it throws. */
-function refusal(read: () => unknown): string | undefined {
+export function refusal(read: () => unknown): string | undefined {
   try {
     read();
   } catch (error) {
@@ -2778,6 +2774,12 @@ function refusal(read: () => unknown): string | undefined {
     throw error;
   }
   return undefined;
+}
+
+/** What a list or a record is typed as; `null` for any other type. */
+export function jsonShape(type: Type): "a JSON array" | "a JSON object" | null {
+  if (isListKind(type.kind)) return "a JSON array";
+  return type.kind === ValueKind.OBJECT ? "a JSON object" : null;
 }
 
 /** The prompt controls: leave the input absent, give it a present null, open its editor. */
@@ -2860,11 +2862,12 @@ async function promptOpenValue(
   label: string,
 ): Promise<unknown> {
   const blankOmits = (text: string): boolean => !decl.required && BLANK_TEXT.test(text);
-  if (type !== undefined && (isListKind(type.kind) || type.kind === ValueKind.OBJECT)) {
+  const shape = type === undefined ? null : jsonShape(type);
+  if (type !== undefined && shape !== null) {
     const value = await run(
       textWidget({
         label,
-        instruction: isListKind(type.kind) ? "Enter a JSON array" : "Enter a JSON object",
+        instruction: `Enter ${shape}`,
         validate: (text) =>
           blankOmits(text) ? undefined : refusal(() => parseStructuredInput(text, type, decl.name)),
       }),
@@ -2958,8 +2961,8 @@ interface Asking {
   columns: () => number;
   /** Whether the input gives lines, one for each question. */
   lines: boolean;
-  /** What a menu selects at first: null for nothing, so that no Enter alone answers it. */
-  initial: number | null;
+  /** What an answer is checked with. */
+  check: TypeCheck;
 }
 
 /**
@@ -3023,9 +3026,9 @@ function isText(type: Type): boolean {
 }
 
 /** `text` as an answer of `type`, read as an input's is: a list or a record from JSON, else the number or bool it spells. */
-function readText(type: Type | null, text: string): unknown {
+function readText(type: Type | null, text: string, check: TypeCheck): unknown {
   if (type === null || isText(type)) return text;
-  if (isListKind(type.kind) || type.kind === ValueKind.OBJECT) return parseStructuredInput(text, type, "answer");
+  if (jsonShape(type) !== null) return parseStructuredInput(text, type, "answer", check);
   return coerceParam(new Parameter("answer", { contract: new ValueContract(type), coerceStrings: true }), text);
 }
 
@@ -3033,17 +3036,27 @@ function readText(type: Type | null, text: string): unknown {
  * Return `given` as a value of `type`, its texts read by `readText`, a multi-select's as the list's
  * items; null alone is the whole answer. With no type, it is the answer as given.
  *
- * @throws TypeCheckError when it doesn't fit `type` (the check the `ask` node makes of its answer),
- *   and StructuredInputError as `parseStructuredInput` does.
+ * @throws TypeCheckError when `check` refuses the value, and StructuredInputError as
+ *   `parseStructuredInput` does.
  */
-function readAnswer(type: Type | null, given: Given): unknown {
+export function readAnswer(type: Type | null, given: Given, check: TypeCheck): unknown {
   if (type === null) return given;
-  const read = (typ: Type | null, text: string | null) => (text === null ? null : readText(typ, text));
+  const read = (typ: Type | null, text: string | null) => (text === null ? null : readText(typ, text, check));
   let value: unknown;
   if (!Array.isArray(given)) value = read(type, given);
   else value = given.length === 1 && given[0] === null ? null : given.map((each) => read(elementType(type), each));
-  buildValueAs(type, value);
+  check(type, value);
   return value;
+}
+
+/** `label`, followed by what an answer of `type` looks like unless it is any text. */
+export function answerLabel(label: string, type: Type | null): string {
+  if (type === null || isText(type)) return label;
+  const parts = [label, `(${shownTypeLabel(type)})`];
+  if (type.kind === ValueKind.BOOLEAN) parts.push("yes or no");
+  if (FORMAT_EXAMPLE.has(type.kind)) parts.push(`e.g. ${FORMAT_EXAMPLE.get(type.kind)}`);
+  if (type.nullable) parts.push("or blank for null");
+  return parts.join(" ");
 }
 
 /**
@@ -3051,25 +3064,21 @@ function readAnswer(type: Type | null, given: Given): unknown {
  * tags, any other type but text a line that must fit it, its type after the label. One that may be
  * null offers it, as a choice or a blank line.
  */
-async function askAnswer({ run, lines, initial }: Asking, label: string, type: Type | null): Promise<unknown> {
+async function askAnswer({ run, lines, check }: Asking, label: string, type: Type | null): Promise<unknown> {
   if (type?.tags !== undefined) {
     const tags = [...type.tags].sort(compareCodePoints);
     const names = type.nullable ? [...tags, rowName(SET_NULL, tags)] : tags;
-    return tags[await pick(run, lines, { label, titles: names.map(visible), names, initial })] ?? null;
+    return tags[await pick(run, lines, { label, titles: names.map(visible), names, initial: null })] ?? null;
   }
   if (type === null || isText(type)) return run(textWidget({ label }));
-  const parts = [label, `(${shownTypeLabel(type)})`];
-  if (type.kind === ValueKind.BOOLEAN) parts.push("yes or no");
-  if (FORMAT_EXAMPLE.has(type.kind)) parts.push(`e.g. ${FORMAT_EXAMPLE.get(type.kind)}`);
-  if (type.nullable) parts.push("or blank for null");
-  const shape = isListKind(type.kind) ? "Enter a JSON array" : "Enter a JSON object";
-  const read = (text: string) => readAnswer(type, type.nullable && BLANK_TEXT.test(text) ? null : text);
+  const shape = jsonShape(type);
+  const read = (text: string) => readAnswer(type, type.nullable && BLANK_TEXT.test(text) ? null : text, check);
   const widget = textWidget({
-    label: parts.join(" "),
-    ...(isListKind(type.kind) || type.kind === ValueKind.OBJECT ? { instruction: shape } : {}),
+    label: answerLabel(label, type),
+    ...(shape === null ? {} : { instruction: `Enter ${shape}` }),
     validate: (text) => refusal(() => read(text)),
     // JSON may hold a tab, which is dropped and changes nothing.
-    strict: lines && !isListKind(type.kind) && type.kind !== ValueKind.OBJECT,
+    strict: lines && shape === null,
   });
   return read(await run(widget));
 }
@@ -3088,7 +3097,7 @@ async function askQuestion(
   question: Omit<QuestionSpec, "header">,
   type: Type | null,
 ): Promise<unknown> {
-  const { run, refuse, lines, initial } = asking;
+  const { run, refuse, lines, check } = asking;
   const options = question.options;
   const label = visible(question.question);
   if (options.length === 0) return askAnswer(asking, label, type);
@@ -3110,7 +3119,7 @@ async function askQuestion(
     const texts = (line: string) => (several ? picked(line, rows) : [rows[named(line, rows)] ?? line]);
     const read = (line: string): unknown => {
       const answers = texts(line).flatMap((text) => (text === none && several ? [] : [text === empty ? null : text]));
-      return readAnswer(type, several ? answers : answers[0]!);
+      return readAnswer(type, several ? answers : answers[0]!, check);
     };
     const validate = (line: string) => {
       const answers = texts(line);
@@ -3121,10 +3130,9 @@ async function askQuestion(
     const shown = several ? [...titles, none] : titles;
     return read(await run(textWidget({ label: listed(label, shown, rows, ask), validate, strict: true })));
   }
-  const menu = { label, titles: [...titles, OTHER], names: [...names, "Other"], initial };
-  const alone = several && initial === null ? menu.titles.length : undefined;
-  if (alone !== undefined) for (const rows of [menu.titles, menu.names]) rows.push(none);
-  // Past the labels come the row for null, if any, and Other's.
+  const menu = { label, titles: [...titles, OTHER], names: [...names, "Other"] };
+  // Past the labels come the row for null, if any, Other's, and a checkbox's row for none.
+  const alone = menu.titles.length;
   const chosen = async (i: number): Promise<string | null> => {
     if (i < names.length) return labels[i] ?? null;
     return run(textWidget({ label: "Your answer", mark: "✎" }));
@@ -3133,10 +3141,11 @@ async function askQuestion(
     let answer: Given;
     if (several) {
       answer = [];
-      for (const i of await run(checkboxWidget({ ...menu, alone }))) if (i !== alone) answer.push(await chosen(i));
-    } else answer = await chosen(await run(selectWidget({ ...menu, indicator: true })));
-    const refused = refusal(() => readAnswer(type, answer));
-    if (refused === undefined) return readAnswer(type, answer);
+      const boxes = { label, titles: [...menu.titles, none], names: [...menu.names, none], alone };
+      for (const i of await run(checkboxWidget(boxes))) if (i !== alone) answer.push(await chosen(i));
+    } else answer = await chosen(await run(selectWidget({ ...menu, initial: null, indicator: true })));
+    const refused = refusal(() => readAnswer(type, answer, check));
+    if (refused === undefined) return readAnswer(type, answer, check);
     refuse(refused);
   }
 }
@@ -3163,11 +3172,9 @@ function answerType(type: Type | null, header: string): Type | null {
 }
 
 /** The records of the union `type` that take `answer` under `header`; `type` when it is no union, or none does. */
-function narrowed(type: Type | null, header: string, answer: unknown): Type | null {
+function narrowed(type: Type | null, header: string, answer: unknown, check: TypeCheck): Type | null {
   if (type?.members === undefined) return type;
-  const members = type.members.filter(
-    ({ fields }) => refusal(() => buildValueAs(fields!.get(header)!, answer)) === undefined,
-  );
+  const members = type.members.filter(({ fields }) => refusal(() => check(fields!.get(header)!, answer)) === undefined);
   return members.length === 0 ? type : restrictUnion(type, members);
 }
 
@@ -3181,7 +3188,7 @@ function narrowed(type: Type | null, header: string, answer: unknown): Type | nu
  * asked again from its first question.
  */
 async function promptRequest(asking: Asking, request: AskUserRequest, type: Type | null): Promise<unknown> {
-  const { print, refuse, columns } = asking;
+  const { print, refuse, columns, check } = asking;
   const questions = (request.questions ?? []) as QuestionSpec[];
   if (questions.length > 0) {
     const title = visible(request.title || request.nodeId || "this step");
@@ -3196,13 +3203,13 @@ async function promptRequest(asking: Asking, request: AskUserRequest, type: Type
         const field = answerType(fitting, header);
         const answer = await askQuestion(asking, question, field);
         // One read as text, as its records differ, says nothing of which record it is for.
-        if (field !== null) fitting = narrowed(fitting, header, answer);
+        if (field !== null) fitting = narrowed(fitting, header, answer, check);
         answers.push([header, answer]);
       }
       // `fromEntries` defines each key as data, so a header `__proto__` stays an entry.
       const record = Object.fromEntries(answers);
       // Any other type was checked question by question.
-      const refused = form?.members === undefined ? undefined : refusal(() => buildValueAs(form, record));
+      const refused = form?.members === undefined ? undefined : refusal(() => check(form, record));
       if (refused === undefined) return record;
       refuse(`These answers don't go together: ${refused}`);
     }
@@ -3246,11 +3253,13 @@ function folded(line: string, columns: number): string[] {
 
 /**
  * A question card that a whole-screen view draws inside itself (`showScreen` with `key`): `request`
- * asked as `askUser` asks it (`promptRequest`), each key the view passes going to the widget asking.
- * Its rows are those the card printed (the panel, each question's rule, the line each answered one
- * collapsed to), then the widget asking, folded to `columns()` as the terminal would wrap them.
+ * asked as `askUser` asks it (`promptRequest`), for an answer of `type` that `check` takes, each key
+ * the view passes going to the widget asking. Its rows are those the card printed (the panel, each
+ * question's rule, the line each answered one collapsed to), then the widget asking, folded to
+ * `columns()` as the terminal would wrap them.
  * `answer` settles with the answer, or `null` once Escape cancels it or a widget stops (Ctrl-Q,
- * Ctrl-D); `changed` is called, later, each time a widget opens and once the card settles.
+ * Ctrl-D); `changed` is called, later, each time a widget opens and once the card settles. An Enter
+ * counts by `now` (`withoutEarlyEnter`).
  */
 export class QuestionCard {
   readonly answer: Promise<{ value: unknown } | null>;
@@ -3259,7 +3268,13 @@ export class QuestionCard {
   /** The widget asking, and how it ends: with its outcome, or cancelled (`null`). */
   #asking: { widget: Widget<unknown>; end: (outcome: { value: unknown } | null) => void } | null = null;
 
-  constructor(request: AskUserRequest, columns: () => number, changed: () => void) {
+  constructor(
+    request: AskUserRequest,
+    { type, check }: { type: Type | null; check: TypeCheck },
+    columns: () => number,
+    changed: () => void,
+    now: () => number,
+  ) {
     this.#columns = columns;
     // Later, so a view never draws in the middle of a key it is taking.
     const tell = (): void => queueMicrotask(changed);
@@ -3273,12 +3288,12 @@ export class QuestionCard {
           if (line !== null) this.#rows.push(...line.split("\n"));
           resolve(outcome.value as T);
         };
-        this.#asking = { widget: widget as Widget<unknown>, end };
+        this.#asking = { widget: withoutEarlyEnter(widget, now, false) as Widget<unknown>, end };
         tell();
       });
     const print = (rows: readonly string[]): void => void this.#rows.push(...rows.flatMap((row) => row.split("\n")));
     const refuse = (why: string): void => print([style("31", why)]);
-    this.answer = promptRequest({ run, print, refuse, columns, lines: false, initial: 0 }, request, null).then(
+    this.answer = promptRequest({ run, print, refuse, columns, lines: false, check }, request, type).then(
       (value) => ({ value }),
       () => null,
     );

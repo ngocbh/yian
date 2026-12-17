@@ -798,10 +798,10 @@ export class ToolNode extends Node {
   }
 
   /**
-   * The type a host's answer must fit, `null` for any: the declared output's, for an `ask` without
-   * null, which means nobody answered.
+   * @internal The type a host's answer must fit, `null` for any: the declared output's, for an
+   * `ask` without null, which means nobody answered.
    */
-  private get answerType(): Type | null {
+  get answerType(): Type | null {
     const declared = outputContractType(this.outputContract);
     return declared !== null && this.builtin === ASK ? declared.replace({ nullable: false }) : declared;
   }

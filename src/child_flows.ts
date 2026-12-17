@@ -89,9 +89,8 @@ import { credentialFieldError } from "./llm_clients/config.ts";
 import { type Connections, connectionsOption } from "./llm_clients/connection.ts";
 import { givenAllow, givenConnections, type ModelAccess } from "./llm_clients/factory.ts";
 import type { Author, MemoryBase } from "./memory/base.ts";
-import { NodeKind } from "./nodes/base.ts";
 import { checkInputNames } from "./nodes/binding.ts";
-import { outputContractType } from "./nodes/contracts.ts";
+import { ToolNode } from "./nodes/tool/node.ts";
 import { isSystemError, processWarn, removeEmptyDir, type Scheduler, sleepUntil, warn } from "./platform.ts";
 import {
   advance,
@@ -157,11 +156,14 @@ import { registeredTools, type ToolEntry } from "./tools/registry.ts";
 import { YianRangeError, YianTypeError } from "./typesys/errors.ts";
 import { builtinType } from "./typesys/types.ts";
 import {
+  buildValueAs,
+  fromHost,
   isInboxType,
   isMemoryType,
   isRecord,
   quoteAsJson,
   type Type,
+  TypeCheckError,
   typeEquals,
   TypedValue,
   type Value,
@@ -1746,24 +1748,20 @@ export class ChildFlows {
    */
   answer(id: string, call: string, value: unknown, options: Sent = {}): Promise<ChildStatus> {
     const child = this.#child(id);
-    // The levels below the answer, itself one: a run refuses a value nested deeper, which `complete`
-    // reports, so the walks read no further.
-    const levels = () => withEnv(this.#options.env, () => current().maxValueNesting) - 1;
     const from = options.from ?? null;
     // Signed by the refusal, which goes first and reads the call's type as the child's log lists it.
     let output = value;
     const refusal = () => {
-      const signed = signedRefusal(value, levels());
+      const levels = this.#answerLevels();
+      const signed = signedRefusal(value, levels);
       if (signed !== null) return { reason: signed.code, note: signed.message };
       const open = this.#openCall(child, call);
       if (open?.held === true) {
         return { reason: "held_call" as const, note: `call ${reprText(call)} is a held tool call, not a question` };
       }
       if (from === null) return null;
-      const forged = forgedRefusal(value, levels());
-      if (forged !== null) return { reason: forged.code, note: forged.message };
       try {
-        output = signedAs(answerType(child.flow, open), value, from.label, levels(), []);
+        output = signedAnswer(answerType(child.flow, open), value, from.label, levels);
       } catch (error) {
         if (!(error instanceof SigningRefused)) throw error;
         return { reason: error.code, note: error.message };
@@ -1772,6 +1770,34 @@ export class ChildFlows {
     };
     const answer = (log: string, delivery: DeliveryOptions) => complete(log, call, { output }, delivery);
     return this.#deliver(child, answer, { ...options, refusal });
+  }
+
+  /**
+   * The levels below an answer, itself one: a run refuses a value nested deeper, which `complete`
+   * reports, so the walks that sign one read no further.
+   */
+  #answerLevels(): number {
+    return withEnv(this.#options.env, () => current().maxValueNesting) - 1;
+  }
+
+  /** @internal `ChildFlowOwner.answerType`. @throws {RangeError} When no child has the id. */
+  answerType(id: string, call: PendingCall): Type | null {
+    return answerType(this.#child(id).flow, call);
+  }
+
+  /** @internal `ChildFlowOwner.checkAnswer`, the answer signed with `label`. */
+  checkAnswer(type: Type, value: unknown, label: string): void {
+    const levels = this.#answerLevels();
+    const refused = signedRefusal(value, levels);
+    if (refused !== null) throw new TypeCheckError(refused.message, { cause: refused });
+    let signed: unknown;
+    try {
+      signed = signedAnswer(type, value, label, levels);
+    } catch (error) {
+      if (!(error instanceof SigningRefused)) throw error;
+      throw new TypeCheckError(error.message, { cause: error });
+    }
+    buildValueAs(type, fromHost(signed, "answer"));
   }
 
   /**
@@ -2947,6 +2973,26 @@ export class ChildFlowOwner {
     return { result: acted.result as never, recorded: reason === null, reason };
   }
 
+  /**
+   * @internal The type run `id` checks an answer to its open call `call` (as `pendingCalls` lists it)
+   * against, `null` for any, so a view can read and check what a person types before they press.
+   *
+   * @throws {RangeError} When this owner doesn't reach the run.
+   */
+  answerType(id: string, call: PendingCall): Type | null {
+    return this.#driver.answerType(this.#mine(id), call);
+  }
+
+  /**
+   * @internal Check `value`, an answer of `type` or a part of one, as a run would check it from
+   * `person`'s press: with its messages signed as theirs.
+   *
+   * @throws {TypeCheckError} When the run would refuse it.
+   */
+  checkAnswer(person: string, type: Type, value: unknown): void {
+    this.#driver.checkAnswer(type, value, relaySender(person, this.#owned).label);
+  }
+
   /** Run `tool` on run `id` with `args` as `from`, keying a message by `key`, and say what came of it. */
   async #act(tool: keyof PressArguments, id: string, args: JsonObject, from: ChildSender, key: string): Promise<Acted> {
     let refused: ChildRefusal | null = null;
@@ -3193,7 +3239,19 @@ function checkedRecord(record: PressRecord | null): PressRecord {
 }
 
 /**
- * The type `complete` checks an answer to `call` against: the declared output of the TOOL node of
+ * `value`, an answer of `type`, with the user messages in it signed by `label` (`signedAs`). Only
+ * `levels` levels below it are read.
+ *
+ * @throws SigningRefused For a message only a run makes, or one that `type` would take unsigned.
+ */
+function signedAnswer(type: Type | null, value: unknown, label: string, levels: number): unknown {
+  const forged = forgedRefusal(value, levels);
+  if (forged !== null) throw forged;
+  return signedAs(type, value, label, levels, []);
+}
+
+/**
+ * The type `complete` checks an answer to `call` against: the answer type of the TOOL node of
  * `flow` that asks it. `null` for no call, an untyped question, or an agent's call, whose answer
  * its model reads as text.
  */
@@ -3201,7 +3259,7 @@ function answerType(flow: ComposedFlow, call: PendingCall | null): Type | null {
   if (call === null) return null;
   const path = staticPathOf(call.node);
   const node = staticNodes(flow).find(([each]) => each === path)?.[1];
-  return node?.kind === NodeKind.TOOL ? outputContractType(node.outputContract) : null;
+  return node instanceof ToolNode ? node.answerType : null;
 }
 
 /** The element type of `flow`'s inbox input `inbox`; `null` when the flow declares no such inbox. */

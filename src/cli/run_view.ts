@@ -42,7 +42,7 @@ import type { PendingCall } from "../run.ts";
 import { ASK_USER } from "../tools/context.ts";
 import type { ToolSource } from "../tools/gate.ts";
 import type { AskUserRequest } from "../tools/registry.ts";
-import { TypedValue } from "../typesys/values.ts";
+import { type Type, TypedValue } from "../typesys/values.ts";
 import { cells, fit, mostCells, wrapLine } from "./cells.ts";
 import { runStatusLabel, shortArgs, summary } from "./chat_view.ts";
 import { TAB } from "./markdown.ts";
@@ -57,7 +57,20 @@ import {
   type Style,
 } from "./render.ts";
 import { sanitize } from "./sanitize.ts";
-import { joinDrafts, type Key, LineEditor, QuestionCard, textDraft } from "./terminal.ts";
+import {
+  answerLabel,
+  type Draft,
+  enterWait,
+  joinDrafts,
+  jsonShape,
+  type Key,
+  LineEditor,
+  QuestionCard,
+  readAnswer,
+  refusal,
+  textDraft,
+  type TypeCheck,
+} from "./terminal.ts";
 
 /** The most rows of a run's progress the view keeps: the last ones, the rest counted. */
 const KEPT_ROWS = 2_000;
@@ -369,6 +382,9 @@ type Held = Target & { readonly kind: "held" };
  */
 type Deciding = { readonly target: Held; readonly call: PendingCall; readonly text: string; readonly reason: string | null; whole: boolean };
 
+/** An open call of the run, and the type its answer must fit (`null` for any). */
+type OpenCall = { readonly call: PendingCall; readonly type: Type | null };
+
 /** The strip's rows, in order: each kind of target and what its row is called. */
 const STRIP: readonly (readonly [Target["kind"], string])[] = [
   ["inbox", "inboxes"],
@@ -394,6 +410,10 @@ export interface RunViewHost {
   progress(): { readonly lines: readonly string[]; readonly earlier: number };
   /** Its open host calls as its log lists them now (`pendingCalls`). */
   pendingCalls(): readonly PendingCall[];
+  /** The type the run checks an answer to its open call `call` against; `null` for any. */
+  answerType(call: PendingCall): Type | null;
+  /** Check an answer, or a part of one, as the run will check it from the person. */
+  readonly checkAnswer: TypeCheck;
   /** Press the assistant's tool `tool` on the run as the person (`ChildFlowOwner.press`). */
   press<K extends keyof PressArguments>(
     tool: K,
@@ -521,16 +541,19 @@ function heldCard(
  * which keeps its text and pastes as the chat's does. Each key presses the assistant's tool as the
  * person, never the chat's own. Enter on an inbox sends the box's text as it is (`message`), or
  * keeps it there and says why when only the host sends to the inbox (`RunViewHost.hostOnly`); on a
- * question, answers it with the text as it is (`answer`), or for a form (an ask's `questions`) or
- * an agent's question with options opens the chat's question card in place of the box, which
- * Escape closes; on a held call, shows the call on a card in place of the box, as the run's log
- * holds it, and asks: `a` approves it, once the card is drawn whole, and `r` refuses it
- * (`approve`), the box's text as the reason. While the run works, a question or held call picked
- * stays picked, and Enter on it waits for the run to wait. `/close` closes the inbox
- * (`close_inbox`) and `/stop` stops the run (`stop`), each after a `y`, and Escape, while the status
- * drawn is `running` and an inbox is picked, interrupts it (`interrupt`), the lines it takes back
- * returning to the box. Escape otherwise closes the view, pressing nothing. Once the run has ended,
- * the box gives way to a line saying so.
+ * question, answers it with the text read by the type the run wants (`answer`), or keeps it there
+ * and says why when it doesn't fit; a form (an ask's `questions`), a question that wants a
+ * `Literal`'s tag and an agent's question with options open the chat's question card in place of the
+ * box, which Escape closes, bringing the box's text back; on a held call, shows the call on a card in
+ * place of the box, as the run's log holds it, and asks: `a` approves it, once the card is drawn
+ * whole, and `r` refuses it (`approve`), the box's text as the reason. An Enter answers a question
+ * once it has been the one picked for a while (`enterWait`), and what was typed for a target that left
+ * goes to the next one only with a second Enter. While the run works, a question or held call picked
+ * stays picked, and Enter on it waits for the run to wait. `/close` closes the inbox (`close_inbox`)
+ * and `/stop` stops the run (`stop`), each after a `y`, and Escape, while the status drawn is
+ * `running` and an inbox is picked, interrupts it (`interrupt`), the lines it takes back returning to
+ * the box. Escape otherwise closes the view, pressing nothing. Once the run has ended, the box gives
+ * way to a line saying so.
  */
 export class RunView {
   readonly #host: RunViewHost;
@@ -546,13 +569,21 @@ export class RunView {
   /** The status the screen shows: keys act on its targets, and Escape interrupts only a run it shows running. */
   #shown: ChildStatus | null = null;
   /** The run's open calls as its log listed them, by id; a question's never changes. */
-  readonly #calls = new Map<string, PendingCall>();
+  readonly #calls = new Map<string, OpenCall>();
   /** The status (`ChildStatus.seq`) at which the run's open calls were last read; `null` before any read. */
   #readAt: number | null = null;
   /** The questions and held calls pressed here, by key: one leaving the strip needs no word then. */
   readonly #pressed = new Set<string>();
   /** The card of the question being answered, in place of the box; `null` when none is up. */
   #card: QuestionCard | null = null;
+  /** The box's text as the card took its place. */
+  #under: string | Draft = "";
+  /** The question or held call that left while the box had text for it, or its card was up; `null` once said. */
+  #left: string | null = null;
+  /** Whether an Enter on the target picked counts (`enterWait`); `null` when any does. */
+  #counts: (() => boolean) | null = null;
+  /** Whether the last key was an Enter that came too soon to count. */
+  #early = false;
   /** The held call being decided, on its card in place of the box; `null` when none is. */
   #deciding: Deciding | null = null;
   /** Where the box's rows, or the card's, start among those drawn last. */
@@ -564,9 +595,11 @@ export class RunView {
   /** The press a command waits to make on a `y`, while its question is what the view says; `null` when none. */
   #confirming: (() => void) | null = null;
   readonly #listeners = new Set<() => void>();
+  readonly #now: () => number;
 
-  constructor(host: RunViewHost, out: Colored, env: Env) {
+  constructor(host: RunViewHost, out: Colored, env: Env, now: () => number = Date.now) {
     this.#host = host;
+    this.#now = now;
     this.#colors = { out, env };
     this.#style = (text, s) => paint(text, s, out, env);
     const close = { name: "/close", description: "Close the inbox: the run reads no more from it" };
@@ -616,7 +649,8 @@ export class RunView {
         status.status === "running" && target?.kind === "inbox"
           ? style(`esc interrupts ${sanitize(target.inbox)} · ctrl-c goes back to the chat`, "dim")
           : style("esc to go back to the chat", "dim");
-      foot = [...this.#strip(status, target, columns), ...this.#saidRows(columns), ...lower, waiting ? behind : back];
+      const again = this.#early ? [style("press enter again", "yellow")] : [];
+      foot = [...this.#strip(status, target, columns), ...this.#saidRows(columns), ...again, ...lower, waiting ? behind : back];
     }
     const screen = runScreen({ id, name, status }, this.#host.progress(), columns, rows, style, foot);
     this.#boxAt = screen.length - 1 - lower.length;
@@ -632,6 +666,7 @@ export class RunView {
 
   /** Take one key; return whether to close the view. */
   key(key: Key): boolean {
+    this.#early = false;
     if (this.#confirming !== null) {
       const press = this.#confirming;
       this.#confirming = null;
@@ -707,15 +742,30 @@ export class RunView {
     }
     const now = targets[Math.min(this.#place, targets.length - 1)] ?? null;
     if (picked !== null && picked.kind !== "inbox" && !ENDED.has(status.status)) {
+      const left = this.#named(picked);
+      // What was typed for it stays in the box, and isn't meant for the target that comes next.
+      const carded = this.#card !== null || this.#deciding !== null;
+      if (carded) this.#editor.set(this.#deciding?.text ?? this.#under);
+      if (carded || this.#editor.text() !== "") this.#left = left;
       this.#card = null;
       this.#deciding = null;
-      if (!this.#pressed.has(picked.key)) {
-        const what = picked.kind === "question" ? `the question "${oneLine(this.#question(picked))}"` : `${oneLine(picked.tool)}'s held call`;
-        this.#say({ text: `${what} is no longer open`, style: "yellow" });
-      }
+      if (!this.#pressed.has(picked.key)) this.#say({ text: `${left} is no longer open`, style: "yellow" });
     }
-    this.#picked = now;
+    this.#goTo(now);
     return now;
+  }
+
+  /** Pick `target`: a question that the box answers shows in its edge from now. */
+  #goTo(target: Target | null): void {
+    this.#picked = target;
+    this.#early = false;
+    this.#counts = target?.kind === "question" && this.#asked(target) === null ? enterWait(this.#now) : null;
+  }
+
+  /** `target` in a sentence: an inbox's name, the question asked, or the tool whose call is held. */
+  #named(target: Target): string {
+    if (target.kind === "inbox") return oneLine(target.inbox);
+    return target.kind === "question" ? `the question "${oneLine(this.#question(target))}"` : `${oneLine(target.tool)}'s held call`;
   }
 
   /** Pick the next target in the strip, or the one before (`back`), around its ends. */
@@ -726,19 +776,21 @@ export class RunView {
     const now = this.#target();
     const at = Math.max(0, targets.findIndex((target) => target.key === now?.key));
     this.#place = (at + (back ? count - 1 : 1)) % count;
-    this.#picked = targets[this.#place]!;
+    this.#goTo(targets[this.#place]!);
   }
 
   /**
    * Open call `id` as the run's log lists it, `null` when it doesn't: the log is read at most once a
    * status, and only for a call not read before.
    */
-  #call(id: string): PendingCall | null {
+  #call(id: string): OpenCall | null {
     const seq = this.#status().seq;
     if (!this.#calls.has(id) && this.#readAt !== seq) {
       this.#readAt = seq;
       try {
-        for (const call of this.#host.pendingCalls()) this.#calls.set(call.callId, call);
+        for (const call of this.#host.pendingCalls()) {
+          this.#calls.set(call.callId, { call, type: this.#host.answerType(call) });
+        }
       } catch {
         // Unread, it is a question the box answers until a later status reads it.
       }
@@ -747,15 +799,21 @@ export class RunView {
   }
 
   /**
-   * The question card `target` opens, as the chat's own asks it: a form (an ask's `questions`), or
-   * an agent's question with options (its choices and Other); `null` for one the box answers.
+   * The question card `target` opens, as the chat's own asks it: a form (an ask's `questions`), a
+   * question that wants a `Literal`'s tag (a menu of them), or an agent's question with options (its
+   * choices and Other); `null` for one the box answers.
    */
   #asked(target: Target): AskUserRequest | null {
     if (target.kind !== "question") return null;
-    const call = this.#call(target.call);
-    if (call === null) return null;
+    const open = this.#call(target.call);
+    if (open === null) return null;
+    const { call, type } = open;
     const { ask, node: nodeId } = call;
-    if (ask !== null) return (ask.questions ?? []).length > 0 ? { ...ask, options: null, nodeId } : null;
+    if (ask !== null) {
+      if ((ask.questions ?? []).length > 0) return { ...ask, options: null, nodeId };
+      // Its title is the node's: the strip and the box name the question.
+      return type?.tags === undefined ? null : { ...ask, questions: null, options: null, title: null, nodeId };
+    }
     const options = call.arguments?.["options"];
     if (call.tool !== ASK_USER || !Array.isArray(options) || options.length === 0) return null;
     if (!options.every((option) => typeof option === "string")) return null;
@@ -779,17 +837,29 @@ export class RunView {
     }
     if (target.kind === "held") return `enter approves or refuses${tab} · /stop`;
     const asked = this.#asked(target);
-    const enter = asked === null ? "enter answers" : asked.questions === null ? "enter opens the choices" : "enter opens the form";
+    const type = this.#type(target);
+    const shape = type === null ? null : jsonShape(type);
+    let enter = shape === null ? "enter answers" : `enter answers with ${shape}`;
+    if (asked !== null) enter = asked.questions === null ? "enter opens the choices" : "enter opens the form";
     return `${enter}${tab} · /stop`;
   }
 
-  /** What the box's edge names: the inbox picked, the question, or what the text is for a held call. */
+  /** The type `target`'s answer must fit; `null` for any, or while the question's call is unread. */
+  #type(target: Question): Type | null {
+    return this.#call(target.call)?.type ?? null;
+  }
+
+  /**
+   * What the box's edge names: the inbox picked, the question with its answer's type when the box
+   * answers it, or what the text is for a held call.
+   */
   #title(): string {
     const target = this.#target();
     if (target === null) return "";
     if (target.kind === "inbox") return oneLine(target.inbox);
     if (target.kind === "held") return `reason for ${oneLine(target.tool)}, if any`;
-    return oneLine(this.#question(target));
+    const question = oneLine(this.#question(target));
+    return this.#asked(target) === null ? answerLabel(question, this.#type(target)) : question;
   }
 
   /**
@@ -831,7 +901,8 @@ export class RunView {
 
   /**
    * Enter in the box with `text`: a command, asked first; else, for the target picked, the text sent
-   * to an inbox or answering a question as it is, a question card, or a held call's card.
+   * to an inbox as it is or answering a question (`#reply`), a question card, or a held call's card. The
+   * first Enter since a target left with text typed for it only says so.
    */
   #enter(text: string): void {
     const command = text.trim();
@@ -853,6 +924,15 @@ export class RunView {
       const ask = `close ${inbox}? nothing more can be sent to it (y/N)`;
       return this.#confirm(ask, () => this.#press("close_inbox", { run, inbox }, `closed ${inbox}`));
     }
+    if (this.#left !== null) {
+      const again = `${this.#left} is no longer open; press enter again for ${this.#named(target)}`;
+      this.#left = null;
+      // The same key, held, isn't that second Enter.
+      this.#counts = enterWait(this.#now);
+      return this.#say({ text: again, style: "yellow" });
+    }
+    this.#early = this.#counts !== null && !this.#counts();
+    if (this.#early) return;
     const now = this.#shown?.status;
     if (target.kind !== "inbox" && (now === "running" || now === "stopped")) {
       const what = target.kind === "question" ? "question" : "held call";
@@ -865,14 +945,26 @@ export class RunView {
       const why = `only the host sends to ${oneLine(target.inbox)}: it can't tell who wrote this`;
       return this.#say({ text: why, style: "yellow" });
     }
+    if (target.kind === "question") return this.#reply(target, text);
     this.#editor.set("");
-    if (target.kind !== "inbox") return this.#answer(target, text);
     this.#press("message", { run, inbox: target.inbox, text }, `sent to ${target.inbox}`, text);
   }
 
   /** Whether only the host can send to the run's inbox `inbox`, which can't hold a person's signed message. */
   #hostOnly(inbox: string): boolean {
     return this.#host.hostOnly?.includes(inbox) ?? false;
+  }
+
+  /**
+   * Answer `target` with `text`, read by the type it wants (`readAnswer`). One that doesn't fit stays
+   * in the box, and the view says why.
+   */
+  #reply(target: Question, text: string): void {
+    const read = () => readAnswer(this.#type(target), text, this.#host.checkAnswer);
+    const refused = refusal(read);
+    if (refused !== undefined) return this.#say({ text: refused, style: "red" });
+    this.#editor.set("");
+    this.#answer(target, read());
   }
 
   /** Press `answer` on `target` with `value`. */
@@ -882,16 +974,23 @@ export class RunView {
     this.#press("answer", { run: this.#host.id, call: target.call, answer: value }, did);
   }
 
-  /** Open `target`'s question card in place of the box; its answers go as one `answer`. */
+  /**
+   * Open `target`'s question card in place of the box, whose text comes back when it closes unanswered;
+   * its answers go as one `answer`.
+   */
   #open(target: Question): void {
-    const card = new QuestionCard(this.#asked(target)!, () => this.#size.columns, () => this.#notify());
+    const answers = { type: this.#type(target), check: this.#host.checkAnswer };
+    const card = new QuestionCard(this.#asked(target)!, answers, () => this.#size.columns, () => this.#notify(), this.#now);
     this.#card = card;
+    this.#under = this.#editor.draft();
+    this.#editor.set("");
     this.#say(null);
     void card.answer.then((answered) => {
       // Gone with its question, or with the run: nothing to answer.
       if (this.#card !== card) return;
       this.#card = null;
-      if (answered !== null) this.#answer(target, answered.value);
+      if (answered === null) this.#editor.set(this.#under);
+      else this.#answer(target, answered.value);
     });
   }
 

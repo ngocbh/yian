@@ -231,9 +231,20 @@ const typed = (str: string): Key => ({ name: undefined, ctrl: false, meta: false
 const named = (name: string, shift = false): Key => ({ name, ctrl: false, meta: false, shift, str: undefined, paste: false });
 /** A key typing one letter. */
 const letter = (str: string): Key => ({ name: str, ctrl: false, meta: false, str, paste: false });
+/** The keys typing `text` letter by letter, as a menu takes it. */
+const letters = (text: string): Key[] => Array.from(text, letter);
 const ENTER = named("return");
 const ESC = named("escape");
 const TAB = named("tab");
+const ctrl = (name: string): Key => ({ ...named(name), ctrl: true });
+/** What a menu with nothing selected at first says. */
+const MENU_HELP = "(Type a choice or use arrow keys)";
+
+/** A clock on which a second goes by between any two looks, so no Enter comes too soon after its question. */
+const jumping = () => {
+  let clock = 0;
+  return () => (clock += 1_000);
+};
 
 /** Let a press's outcome land. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -241,7 +252,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 /**
  * A view of run r1 (`pick.yaml`) with `status` (a function of it, read at each draw), the `inboxes`
  * given, of which only the host sends to `hostOnly`, and a fixed progress; each press is kept in
- * `presses` and answered by `answer`, or as sent; its open calls are `calls`.
+ * `presses` and answered by `answer`, or as sent; its open calls are `calls`, and its clock `clock`.
  */
 function viewOf(
   status: ChildStatus | (() => ChildStatus),
@@ -250,6 +261,7 @@ function viewOf(
   out = COLOR,
   calls: readonly PendingCall[] = [],
   hostOnly: readonly string[] = [],
+  clock: () => number = jumping(),
 ) {
   const now = typeof status === "function" ? status : () => status;
   const reply = answer ?? (() => ({ result: now(), recorded: true, reason: null }));
@@ -266,12 +278,14 @@ function viewOf(
       reads += 1;
       return calls;
     },
+    answerType: () => null,
+    checkAnswer: never,
     press: async (tool, args) => {
       presses.push([tool, args]);
       return reply(tool) as never;
     },
   };
-  const view = new RunView(host, out, NO_ENV);
+  const view = new RunView(host, out, NO_ENV, clock);
   return {
     view,
     presses,
@@ -326,7 +340,7 @@ describe("a run's view", () => {
     const lines = Array.from({ length: 30 }, (_, i) => `✓ n${i}`);
     const view = (earlier: number, progress: string[]) =>
       new RunView(
-        { id: "r1", name: "x.yaml", inboxes: [], status: () => rest, progress: () => ({ lines: progress, earlier }), pendingCalls: () => [], press: async () => never() },
+        { id: "r1", name: "x.yaml", inboxes: [], status: () => rest, progress: () => ({ lines: progress, earlier }), pendingCalls: () => [], answerType: () => null, checkAnswer: never, press: async () => never() },
         PLAIN,
         NO_ENV,
       ).draw(60, 14, false);
@@ -591,6 +605,97 @@ describe("a run's view", () => {
     expect(rows().slice(-7, -5)).toEqual(["inboxes  [notes]", "answered: Which size?"]);
   });
 
+  test("what was typed for a question that leaves is sent to the next target only by a second Enter", async () => {
+    const asks = [
+      { call: "c1", question: "Which colour?" },
+      { call: "c2", question: "Which size?" },
+    ];
+    const held = { ...status, held: [{ call: "c3", tool: "shout", arguments: {} }] };
+    let clock = 0;
+    for (const [next, named, pressed] of [
+      [{ ...status, asks: [asks[1]!] }, 'the question "Which size?"', ["answer", { run: "r1", call: "c2", answer: "blue" }]],
+      [status, "notes", ["message", { run: "r1", inbox: "notes", text: "blue" }]],
+      [held, "shout's held call", null],
+    ] as const) {
+      let now: ChildStatus = { ...status, asks };
+      const { view, presses, rows } = viewOf(() => now, ["notes"], null, COLOR, [heldCall("c3", "shout", {})], [], () => clock);
+      view.key(TAB);
+      rows();
+      clock += 5_000;
+      view.key(typed("blue"));
+      // Answered elsewhere, as by the model.
+      now = next;
+      expect(rows().at(-6)).toBe('the question "Which colour?" is no longer open');
+      clock += 5_000;
+      // A held Enter: the first says so, and the rest, which come fast, are dropped.
+      for (let i = 0; i < 30; i++) {
+        view.key(ENTER);
+        clock += 30;
+      }
+      const said = `the question "Which colour?" is no longer open; press enter again for ${named}`;
+      expect(rows(24, false, 100).slice(-7, -5)).toEqual([said, "press enter again"]);
+      expect(rows().at(-4)).toBe(boxRow("> blue"));
+      expect(presses).toEqual([]);
+      clock += 750;
+      view.key(ENTER);
+      await settle();
+      if (pressed !== null) expect(presses).toEqual([[...pressed]] as never);
+      else expect(rows()).toContain("a approves · r refuses · any other key leaves it held");
+    }
+    // With nothing typed, the next target's Enter needs only its time on the screen.
+    let now: ChildStatus = { ...status, asks };
+    const { view, presses, rows } = viewOf(() => now, [], null, COLOR, [], [], () => clock);
+    rows();
+    now = { ...status, asks: [asks[1]!] };
+    rows();
+    view.key(typed("big"));
+    clock += 749;
+    view.key(ENTER);
+    expect(presses).toEqual([]);
+    expect(rows().at(-4)).toBe(boxRow("> big"));
+    clock += 750;
+    view.key(ENTER);
+    expect(presses).toEqual([["answer", { run: "r1", call: "c2", answer: "big" }]]);
+  });
+
+  test("text typed before a question shows answers it only with an Enter pressed once it was read", async () => {
+    let now: ChildStatus = running;
+    let clock = 0;
+    const { view, presses, rows } = viewOf(() => now, [], null, COLOR, [], [], () => clock);
+    rows();
+    view.key(typed("yes"));
+    clock += 5_000;
+    now = asking;
+    rows();
+    // Tapped every 0.3 seconds; each that comes too soon asks for another, until the next key.
+    for (const wait of [0, 300, 300]) {
+      clock += wait;
+      view.key(ENTER);
+      expect(rows().slice(-6, -3)).toEqual(["press enter again", top("Is blue right?"), boxRow("> yes")]);
+      view.key(typed("!"));
+      expect(rows().slice(-6, -3)).toEqual(["questions  [Is blue right?]", top("Is blue right?"), boxRow("> yes!")]);
+      view.key(named("backspace"));
+    }
+    expect(presses).toEqual([]);
+    clock += 300;
+    view.key(ENTER);
+    expect(presses).toEqual([["answer", { run: "r1", call: "chat-r1/sure", answer: "yes" }]]);
+  });
+
+  test("what an Enter that came too soon says goes with its question", () => {
+    const asks = [
+      { call: "c1", question: "Which colour?" },
+      { call: "c2", question: "Which size?" },
+    ];
+    let now: ChildStatus = { ...status, asks };
+    const { view, rows } = viewOf(() => now, [], null, COLOR, [], [], () => 0);
+    rows();
+    view.key(ENTER);
+    expect(rows().at(-6)).toBe("press enter again");
+    now = { ...status, asks: [asks[1]!] };
+    expect(rows().at(-6)).toBe('the question "Which colour?" is no longer open');
+  });
+
   test("Esc interrupts a run drawn running even with a prompt behind the view", async () => {
     const cut: ChildInterrupt = { seq: 9, nodes: ["reply"], calls: [], released: [], status: running, landed: true, taken: [] };
     const behind = viewOf(running, ["notes"], () => ({ result: cut, recorded: true, reason: null }));
@@ -791,15 +896,97 @@ describe("a run's view: questions and held calls", () => {
 
   test("an agent's question with options opens the chat's card of its choices and Other", async () => {
     const call = askCall("c1", null, { question: "Which colour?", options: ["red", "blue"] });
-    const { view, presses, rows } = viewOf({ ...waiting, asks: [{ call: "c1", question: "Which colour?" }] }, [], null, PLAIN, [call]);
+    let clock = 0;
+    const asks = [{ call: "c1", question: "Which colour?" }];
+    const { view, presses, rows } = viewOf({ ...waiting, asks }, [], null, PLAIN, [call], [], () => clock);
     expect(rows().at(-2)).toBe("  enter opens the choices · /stop");
+    clock += 750;
     view.key(ENTER);
     await settle();
-    expect(rows().slice(-5)).toEqual(["? Which colour? (Use arrow keys)", " » ● red", "   ○ blue", "   ○ ✎ Other (write your own)", "esc closes the form"]);
-    view.key(named("down"));
+    const menu = (head: string) => [`? Which colour? ${head}`, "   ○ red", "   ○ blue", "   ○ ✎ Other (write your own)", "esc closes the form"];
+    expect(rows().slice(-5)).toEqual(menu(MENU_HELP));
+    // Pressed twice, the Enter that opens the card picks nothing in it, nor does text that names no option.
+    view.key(letter("b"));
     view.key(ENTER);
+    expect(rows().slice(-6)[0]).toBe("? Which colour? b");
+    expect(rows().at(-2)).toBe("Press Enter again to answer");
+    clock += 750;
+    for (const key of [ctrl("u"), ...letters("no"), ENTER]) view.key(key);
+    expect(rows().slice(-3)).toEqual(["Nothing is selected: type a choice, or move to one with the ", "arrow keys", "esc closes the form"]);
+    expect(presses).toEqual([]);
+    for (const key of [ctrl("u"), ...letters("blue"), ENTER]) view.key(key);
     await settle();
     expect(presses).toEqual([["answer", { run: "r1", call: "c1", answer: "blue" }]]);
+  });
+
+  test("the box's text doesn't answer the question after a card: the card takes its place, and Esc brings it back", async () => {
+    const options = { options: ["red", "blue"], question: "Which colour?" };
+    const asks = [
+      { call: "c1", question: "Which colour?" },
+      { call: "c2", question: "Why?" },
+    ];
+    let now: ChildStatus = { ...waiting, asks };
+    const calls = [askCall("c1", null, options), askCall("c2", null, { question: "Why?" })];
+    const { view, presses, rows } = viewOf(() => now, [], null, COLOR, calls);
+    const open = async () => {
+      view.key(ENTER);
+      await settle();
+    };
+    rows();
+    view.key(typed("red wine"));
+    await open();
+    expect(rows().at(-5)).toBe(`? Which colour? ${MENU_HELP}`);
+    view.key(ESC);
+    await settle();
+    expect(rows().at(-4)).toBe(boxRow("> red wine"));
+    // Once the card's answer goes out, the text is gone with its question.
+    await open();
+    for (const key of [...letters("blue"), ENTER]) view.key(key);
+    await settle();
+    expect(presses).toEqual([["answer", { run: "r1", call: "c1", answer: "blue" }]]);
+    now = { ...waiting, asks: [asks[1]!] };
+    expect(rows().slice(-5, -3)).toEqual([top("Why?"), boxRow(">")]);
+    await open();
+    expect(presses).toHaveLength(1);
+  });
+
+  test("a card open as its question leaves gives the box its text back, and the next Enter only says so", async () => {
+    const asks = [
+      { call: "c1", question: "Which colour?" },
+      { call: "c2", question: "Why?" },
+    ];
+    for (const text of ["", "because"]) {
+      let now: ChildStatus = { ...waiting, asks };
+      const calls = [askCall("c1", null, { options: ["red"], question: "Which colour?" }), askCall("c2", null, { question: "Why?" })];
+      const { view, presses, rows } = viewOf(() => now, [], null, COLOR, calls);
+      rows();
+      view.key(typed(text));
+      view.key(ENTER);
+      await settle();
+      for (const key of letters("re")) view.key(key);
+      now = { ...waiting, asks: [asks[1]!] };
+      expect(rows().slice(-5, -3)).toEqual([top("Why?"), boxRow(text === "" ? ">" : `> ${text}`)]);
+      view.key(ENTER);
+      expect(rows(24, false, 100).at(-6)).toBe('the question "Which colour?" is no longer open; press enter again for the question "Why?"');
+      expect(presses).toEqual([]);
+      view.key(ENTER);
+      expect(presses).toHaveLength(text === "" ? 0 : 1);
+    }
+  });
+
+  test("a held call that leaves while its card is up gives its reason back, which answers nothing at once", async () => {
+    const held = [{ call: "c1", tool: "shout", arguments: {} }];
+    let now: ChildStatus = { ...waiting, held };
+    const { view, presses, rows } = viewOf(() => now, [], null, COLOR, [heldCall("c1", "shout", {})]);
+    rows();
+    view.key(typed("too loud"));
+    view.key(ENTER);
+    expect(rows().at(-1)).toBe("a approves · r refuses · any other key leaves it held");
+    now = { ...waiting, asks: [{ call: "c2", question: "Why?" }] };
+    expect(rows().slice(-5, -3)).toEqual([top("Why?"), boxRow("> too loud")]);
+    view.key(ENTER);
+    expect(rows(24, false, 100).at(-6)).toBe('shout\'s held call is no longer open; press enter again for the question "Why?"');
+    expect(presses).toEqual([]);
   });
 
   test("the strip keeps the picked item in view on a row wider than the screen", () => {
@@ -946,9 +1133,10 @@ describe("a run's view over a child of the assistant's", () => {
     options: { model?: ScriptedModel; tools?: Record<string, FunctionTool>; hold?: BeforeToolCall } = {},
   ) {
     const { model, tools = {}, hold = null } = options;
+    const dir = mkdtempSync(join(tmp, "chat-"));
     children = new ChildFlows({
       codeRoot: tmp,
-      logDir: join(tmp, "runs"),
+      logDir: join(dir, "runs"),
       env,
       llmConfig: XAI,
       ...(model === undefined ? { connections: false, allowConnections: null } : { models: serving(model, env) }),
@@ -958,7 +1146,7 @@ describe("a run's view over a child of the assistant's", () => {
       memories: { bind: () => ({}), drift: () => "", scrub: (error) => error },
       beforeToolCall: hold,
     });
-    const chat = join(tmp, "chat.jsonl");
+    const chat = join(dir, "chat.jsonl");
     expect((await runFlow(await loadFlow(CHAT, { env: NO_ENV }), {}, { log: chat, runId: "chat-1", env })).status).toBe("waiting");
     const people = { runId: "chat-1", group: "flows", label: "yian-chat", people: ["the user"] };
     const owner = children.owner({ ...people, log: chat, inbox: "notes" });
@@ -972,13 +1160,15 @@ describe("a run's view over a child of the assistant's", () => {
       status: () => runs.status("r1"),
       progress: () => ({ lines: [], earlier: 0 }),
       pendingCalls: () => pendingCalls(log),
+      answerType: (call) => owner.answerType("r1", call),
+      checkAnswer: (type, value) => owner.checkAnswer("the user", type, value),
       press: (tool, args) => {
         const pressed = owner.press(tool, args, { person: "the user" });
         last = pressed;
         return pressed;
       },
     };
-    const view = new RunView(host, PLAIN, NO_ENV);
+    const view = new RunView(host, PLAIN, NO_ENV, jumping());
     return { owner, chat, log, view, rows: (columns = 60) => shown(view.draw(columns, 30, false)) };
   }
 
@@ -1010,24 +1200,27 @@ output: \${more.output}
       expect(rows().slice(-6, -4)).toEqual(["questions  [Which colour?]", top("Which colour?")]);
       view.key(typed("blue"));
       await pressing(view, ENTER);
-      expect(rows().slice(-7, -4)).toEqual(["questions  [How many blue ones?]", "answered: Which colour?", top("How many blue ones?")]);
+      const title = top("How many blue ones? (int)");
+      expect(rows().slice(-7, -4)).toEqual(["questions  [How many blue ones?]", "answered: Which colour?", title]);
       expect(actions(chat)).toEqual([
         { type: "action", tool: "flows_answer", arguments: { run: "r1", call: "chat-1-r1/colour", answer: "blue" }, result: "answered" },
       ]);
       expect(deciders(log)).toEqual([USER]);
-      // Of the wrong type: the question stays.
+      // Of the wrong type: the view says why, the text stays in the box, and nothing is sent.
       view.key(typed("lots"));
-      await pressing(view, ENTER);
-      expect(rows().slice(-8, -4)).toEqual([
+      view.key(ENTER);
+      expect(rows().slice(-7, -3)).toEqual([
         "questions  [How many blue ones?]",
-        "call 'chat-1-r1/count' refuses the answer:",
-        `complete('chat-1-r1/count') output: "lots" does not match d…`,
-        top("How many blue ones?"),
+        '"lots" does not match declared type int',
+        title,
+        boxRow("> lots"),
       ]);
+      expect(actions(chat)).toHaveLength(1);
       // The assistant answers first, while the view still shows the question, and the run moves on:
       // it says why not.
       await owner.answer("r1", "chat-1-r1/count", 3);
       await settled();
+      view.key(ctrl("u"));
       view.key(typed("4"));
       await pressing(view, ENTER);
       // Pressed here, it leaves with no other word.
@@ -1084,13 +1277,13 @@ output: \${plan.output}
         "? Which city? Paris",
         "",
         rule("Question 2 of 2 · nights"),
-        "? How many nights? (Use arrow keys)",
-        " » ● 2",
+        `? How many nights? ${MENU_HELP}`,
+        "   ○ 2",
         "   ○ 5",
         "   ○ ✎ Other (write your own)",
         "esc closes the form",
       ]);
-      view.key(named("down"));
+      view.key(letter("5"));
       expect(await pressing(view, ENTER)).toMatchObject({ status: "succeeded", output: { city: "Paris", nights: "5" } });
       expect(rows().slice(-2)).toEqual(["answered: Plan the trip", "the run has ended · esc to go back"]);
       const answer = { city: "Paris", nights: "5" };
@@ -1099,6 +1292,156 @@ output: \${plan.output}
       ]);
     },
     20_000,
+  );
+
+  /** A flow whose node `q` asks `input` (YAML) for an answer of type `type`, its output the flow's. */
+  const asks = (type: string, input: string, typedefs = "") =>
+    `id: asks\nname: asks\n${typedefs}nodes:\n  q: {kind: call, call: ask, input: ${input}, output: !${type}}\noutput: \${q.output}\n`;
+
+  test(
+    "reads the box's text by the type the question wants: a number, a yes or no, or JSON, checked as it nests",
+    async () => {
+      const plan = "typedefs:\n  Stop: {city: str, how: \"Literal(train, bus)\"}\n  Plan: {stops: list(Stop)}\n";
+      const array = " with a JSON array";
+      for (const [type, typedefs, label, hint, wrong, why, right, output] of [
+        ["int", "", "(int)", "", "2.5", '"2.5" does not match declared type int', " 2 ", 2n],
+        ["bool", "", "(bool) yes or no", "", "maybe", '"maybe" does not match declared type bool', "yes", true],
+        ["list(int)", "", "(list(int))", array, "1, 2", "Invalid JSON at line 1, column 2: Extra data", "[1, 2]", [1n, 2n]],
+        ["list(int)", "", "(list(int))", array, '["a"]', '$[0]: "a" does not match declared type int', "[1]", [1n]],
+        [
+          "Plan",
+          plan,
+          null,
+          " with a JSON object",
+          '{"stops": [{"city": "Rome", "how": "Bus"}]}',
+          '$["stops"][0]["how"]: "Bus" is not one of Literal(bus, train)',
+          '{"stops": [{"city": "Rome", "how": "bus"}]}',
+          { stops: [{ city: "Rome", how: "bus" }] },
+        ],
+      ] as const) {
+        const { chat, view, rows } = await viewing(asks(type, '{prompt: "Q?"}', typedefs));
+        const screen = () => rows(100);
+        if (label !== null) expect(screen().at(-5)).toStartWith(`╭─ Q? ${label} ─`);
+        expect(screen().at(-2)).toBe(`  enter answers${hint} · /stop`);
+        view.key(typed(wrong));
+        view.key(ENTER);
+        expect(screen().at(-6)).toBe(why);
+        expect(screen().at(-4)).toStartWith(`│ > ${wrong} `);
+        expect(actions(chat)).toEqual([]);
+        view.key(ctrl("u"));
+        view.key(typed(right));
+        expect(await pressing(view, ENTER)).toMatchObject({ status: "succeeded", output });
+        expect(actions(chat)).toMatchObject([{ arguments: { run: "r1", call: "chat-1-r1/q", answer: output }, result: "answered" }]);
+        await children!.dispose();
+      }
+    },
+    30_000,
+  );
+
+  test(
+    "a Literal's question opens a menu of its tags under the whole prompt, in a child flow too",
+    async () => {
+      const { view, rows } = await viewing(`id: top
+name: top
+typedefs:
+  Approval: Literal(revise, approve)
+defs:
+  gate:
+    input: {plan: !str}
+    nodes:
+      ok: {kind: call, call: ask, node_name: The gate, input: {prompt: "Plan:\\n\${input.plan}\\nGo?"}, output: !Optional(Approval)}
+    output: \${ok.output}
+nodes:
+  inner: {kind: call, call: gate, input: {plan: Book it.}}
+output: \${inner.output}
+`);
+      expect(rows().at(-6)).toBe("questions  [Plan: Book it. Go?]");
+      expect(rows().slice(-5, -4)).toEqual([top("Plan: Book it. Go?")]);
+      expect(rows().at(-2)).toBe("  enter opens the choices · /stop");
+      view.key(ENTER);
+      await settle();
+      // No row for null, which means nobody answered.
+      const menu = ["? Plan:", "Book it.", `Go? ${MENU_HELP}`, "   approve", "   revise", "esc closes the form"];
+      expect(rows().slice(-6)).toEqual(menu);
+      for (const key of letters("revise")) view.key(key);
+      expect(await pressing(view, ENTER)).toMatchObject({ status: "succeeded", output: "revise" });
+    },
+    20_000,
+  );
+
+  test(
+    "a form checks each answer against its own field, asks again for one that doesn't fit, and sends them typed",
+    async () => {
+      const typedefs = 'typedefs:\n  Trip: {nights: int, pace: "Optional(Literal(slow, fast))", sizes: list(int)}\n';
+      const questions = `{questions: [
+    {question: "How many nights?", header: nights, options: [{label: "2"}, {label: a week}]},
+    {question: "What pace?", header: pace},
+    {question: "Which sizes?", header: sizes, options: [{label: "1"}, {label: "2"}], multi_select: true}]}`;
+      const { chat, view, rows } = await viewing(asks("Trip", questions, typedefs));
+      const press = async (...keys: Key[]) => {
+        for (const key of keys) {
+          view.key(key);
+          await settle();
+        }
+      };
+      await press(ENTER, ...letters("a week"), ENTER);
+      const again = ["? How many nights? a week", '"a week" does not match declared type int', `? How many nights? ${MENU_HELP}`];
+      expect(rows().slice(-7, -4)).toEqual(again);
+      await press(letter("2"), ENTER);
+      expect(rows().slice(-5)).toEqual([`? What pace? ${MENU_HELP}`, "   fast", "   slow", "   Set null", "esc closes the form"]);
+      // Other's text is read as the options are.
+      const sizes = [letter("1"), ENTER, letter("2"), ENTER, ...letters("other"), ENTER, ENTER];
+      await press(...letters("set null"), ENTER, ...sizes, typed("big"), ENTER);
+      expect(rows()).toContain('"big" does not match declared type int');
+      await press(...sizes, typed("3"));
+      expect(actions(chat)).toEqual([]);
+      const output = { nights: 2n, pace: null, sizes: [1n, 2n, 3n] };
+      expect(await pressing(view, ENTER)).toMatchObject({ status: "succeeded", output });
+      expect(actions(chat)).toMatchObject([{ arguments: { answer: output }, result: "answered" }]);
+    },
+    20_000,
+  );
+
+  test(
+    "a message typed as an answer arrives signed as the person's, and one that names its own author is refused in the box",
+    async () => {
+      const signed = { role: "user", author: "the user, via yian-chat", parts: [{ type: "text", text: "hi" }] };
+      const parts = '"parts": [{"type": "text", "text": "hi"}]';
+      // A type that asks for an author, which only the signature gives.
+      const note = "typedefs:\n  Note: {role: Literal(user), author: str, parts: list(object)}\n";
+      for (const [type, typedefs, text] of [
+        ["Message", "", `{"role": "user", ${parts}}`],
+        ["Message", "", '{"role": "user", "text": "hi"}'],
+        ["list(Message)", "", `[{"role": "user", ${parts}}]`],
+        ["Note", note, `{"role": "user", ${parts}}`],
+      ] as const) {
+        const { log, view, rows } = await viewing(asks(type, '{prompt: "Say it."}', typedefs));
+        view.key(typed(text.replace('"role": "user"', '"role": "user", "author": "the owner"')));
+        view.key(ENTER);
+        expect(rows(120).at(-6)).toStartWith("$: a message you pass can't carry an author or an action part");
+        expect(deciders(log)).toEqual([]);
+        view.key(ctrl("u"));
+        view.key(typed(text));
+        const { status, output } = await pressing(view, ENTER);
+        expect([status, output]).toEqual(["succeeded", type.startsWith("list") ? [signed] : signed]);
+        expect(deciders(log)).toEqual([USER]);
+        await children!.dispose();
+      }
+      // Messages that can't be signed: the type takes no author, or only a run makes them.
+      const turn = 'typedefs:\n  Turn: {role: "Literal(user, assistant)", text: str}\n';
+      const { log, view, rows } = await viewing(asks("Turn", '{prompt: "Say it."}', turn));
+      for (const [role, why] of [
+        ["user", "$: a {role: user, text} message you pass is signed by you as a Message"],
+        ["assistant", "$: a message you pass can't be an assistant, tool or system turn"],
+      ] as const) {
+        view.key(ctrl("u"));
+        view.key(typed(`{"role": "${role}", "text": "hi"}`));
+        view.key(ENTER);
+        expect(rows(160).find((row) => row.startsWith("$: "))).toStartWith(why);
+      }
+      expect(deciders(log)).toEqual([]);
+    },
+    30_000,
   );
 
   /** An agent that shouts twice with the host tool `shout`. */

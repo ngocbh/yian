@@ -657,7 +657,9 @@ For example:
 - A messages commit holds no `value` but `steps`: the seqs of the AGENT's steps
   its success rebuilds `<node>.new_messages` from (each chat reply that arrived, every tool
   result, and a structured agent's accepted call). An AGENT writes it right after its output
-  commit, and `node_succeeded.messages` names it.
+  commit, and `node_succeeded.messages` names it. In a log of an older yian, the commit of an agent
+  that an interrupt ended can also name its last structured call, whose reply was refused: the
+  message of that call is then the output, `null`.
 - A take commit holds no `value` but `inbox`, `events` (the seqs of the send
   commits it consumed, in order) and `closed` (whether it saw the inbox closed); its node's
   success rebuilds the value from those sends. A take of several inboxes holds their list as

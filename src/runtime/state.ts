@@ -6990,13 +6990,13 @@ function requireCommitFrom(state: RunState, nodeId: string, from: ReadonlyMap<st
 
 /**
  * The `n`s of the steps `nodeId`'s new messages are made of, as its node picks them from its
- * recorded steps (`Node.messageSteps`).
+ * recorded steps, or picked them in an older yian (`older`; `Node.messageSteps`).
  *
  * @throws RangeError when the node picks a step it didn't record.
  */
-function messageStepNumbers(state: RunState, nodeId: string): number[] {
+function messageStepNumbers(state: RunState, nodeId: string, older = false): number[] {
   const steps = state.nodeSteps.get(nodeId) ?? [];
-  return state.flow.nodes.get(nodeId)!.messageSteps(steps).map((n) => {
+  return state.flow.nodes.get(nodeId)!.messageSteps(steps, older).map((n) => {
     if (!(Number.isSafeInteger(n) && 1 <= n && n <= steps.length)) {
       throw new YianRangeError(`node ${reprText(nodeId)} picked step ${n}, which it didn't record`);
     }
@@ -7013,7 +7013,8 @@ function messageStepSeqs(state: RunState, nodeId: string): number[] {
 /**
  * Validate a messages commit and rebuild its value: its node produces messages and is in flight,
  * the key is `messagesKey(<node>)`, it follows the node's own output commit and is the first since,
- * and `steps` are exactly the seqs the node picks (`messageStepSeqs`).
+ * and `steps` are exactly the seqs the node picks (`messageStepSeqs`), or picked in an older yian,
+ * whose log keeps the messages it made of them.
  *
  * @returns The rebuilt `list(Message)` value's canonical typed wire text.
  * @throws RangeError otherwise, or when the picked steps rebuild to a value `list(Message)`
@@ -7041,12 +7042,13 @@ function validateMessagesCommit(state: RunState, record: PoolCommitRecord): stri
   if (pending !== undefined) {
     throw new YianRangeError(`node ${reprText(nodeId)} already has a pending messages commit at seq ${pending.seq}`);
   }
-  const numbers = messageStepNumbers(state, nodeId);
   const seqs = state.nodeStepSeqs.get(nodeId) ?? [];
-  const expected = numbers.map((n) => seqs[n - 1]!);
-  if (!sameItems(record.steps!, expected)) {
+  const isNamed = (numbers: readonly number[]) => sameItems(record.steps!, numbers.map((n) => seqs[n - 1]!));
+  const expected = messageStepNumbers(state, nodeId);
+  const numbers = [expected, messageStepNumbers(state, nodeId, true)].find(isNamed);
+  if (numbers === undefined) {
     throw new YianRangeError(
-      `the messages commit of ${reprText(nodeId)} must name steps [${expected.join(", ")}], found [${record.steps!.join(", ")}]`,
+      `the messages commit of ${reprText(nodeId)} must name steps [${expected.map((n) => seqs[n - 1]!).join(", ")}], found [${record.steps!.join(", ")}]`,
     );
   }
   const steps = state.nodeSteps.get(nodeId) ?? [];

@@ -3,7 +3,7 @@
  * times and the schema checks. Each rejection is pinned with its class and message.
  */
 
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -37,9 +37,13 @@ import {
 import { canonicalListing, listingDigest } from "../../src/tools/mcp.ts";
 import * as json from "../../src/typesys/json.ts";
 import { folderSyncs } from "../helpers/folder_syncs.ts";
+import { realSyncs, skipSyncs } from "../helpers/syncs.ts";
 import { testNode } from "../helpers/test_node.ts";
 import { YianRangeError, YianTypeError } from "../../src/typesys/errors.ts";
 import { thrownClass } from "../helpers/own_errors.ts";
+
+beforeAll(realSyncs);
+afterAll(skipSyncs);
 
 const DIGEST = "d".repeat(64);
 /** A record time, as a log writes one, and a clock that always reads it. */

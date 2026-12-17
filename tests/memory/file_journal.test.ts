@@ -1,6 +1,6 @@
 /** FileMemory's journal: its lines and their fsyncs, change ids, and writers across sessions. */
 
-import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -19,6 +19,10 @@ import { FileMemory, type FileMemoryOptions, memoryVersion, readMembers } from "
 import { Journal, type JournalEntry } from "../../src/memory/file_journal.ts";
 import { lockFile, realScheduler, virtualScheduler } from "../../src/platform.ts";
 import { canonicalJson, type JsonObject } from "../../src/typesys/json.ts";
+import { realSyncs, skipSyncs } from "../helpers/syncs.ts";
+
+beforeAll(realSyncs);
+afterAll(skipSyncs);
 
 let dir: string;
 let root: string;

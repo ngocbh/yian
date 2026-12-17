@@ -7,7 +7,7 @@
  *              starts an advance makes), typesys.
  */
 
-import { inFlightLlmConfigs } from "../compile/llm_cascade.ts";
+import { inFlightLlmConfigs, knownCallTimeRequests, runWrittenProvider } from "../compile/llm_cascade.ts";
 import { reprText } from "../diagnostics.ts";
 import {
   blockProblem,
@@ -56,13 +56,28 @@ export class RebindRefused extends YianRangeError {
    * to start isn't one, though an interrupt may end its turn too.
    */
   readonly atWork: readonly string[];
+  /**
+   * The provider the flow itself writes for an agent that asks for `connection`, when no value can change it and the
+   * new connection is another provider's. The agent runs only on that provider, in any run of the flow, so a new run
+   * helps only if it finds a login of it. It can be another agent than the message names, also one that has ended or
+   * that this run left out, as a new run checks them all. `null` when none is known, so another pick or a new run may
+   * help, and when there is no new connection to compare with.
+   */
+  readonly writtenProvider: string | null;
 
-  /** Hold `code`, the message, `connection` and `atWork`. */
-  constructor(code: RebindRefusal, message: string, connection: string | null = null, atWork: readonly string[] = []) {
+  /** Hold `code`, the message, `connection`, `atWork` and `writtenProvider`. */
+  constructor(
+    code: RebindRefusal,
+    message: string,
+    connection: string | null = null,
+    atWork: readonly string[] = [],
+    writtenProvider: string | null = null,
+  ) {
     super(message);
     this.code = code;
     this.connection = connection;
     this.atWork = Object.freeze([...atWork]);
+    this.writtenProvider = writtenProvider;
   }
 }
 
@@ -128,16 +143,28 @@ export function reboundConnections(
       .map(([node, config]) => ({ node, name: nameOf(config), config })),
   ];
   const known = new Set([...state.connections.keys(), ...starting.flatMap(({ name }) => name ?? [])]);
+  // `RebindRefused.writtenProvider`, of every agent known to ask for the name, whether or not it still starts.
+  const writtenBeside = (name: string, given: NamedConnection): string | null => {
+    const agents: (readonly [string, Asking["config"]])[] = [
+      ...started,
+      ...starts.map(({ nodeId, asked }) => [nodeId, asked] as const),
+      ...Object.entries(state.effectiveLlmByStaticPath),
+      ...Object.entries(knownCallTimeRequests(state.flow, (state.callTimeLlm ?? {}) as Record<string, Asking["config"]>)),
+    ];
+    const written = agents.flatMap(([node, config]) => (nameOf(config) === name ? runWrittenProvider(state.flow, node) ?? [] : []));
+    return written.find((provider) => provider !== given.provider) ?? null;
+  };
   const rebound: [string, Connection][] = [];
   for (const [name, target] of entries) {
     const holding = started.filter(([, config]) => nameOf(config) === name);
     const atWork = holding.map(([node]) => node);
-    if (!known.has(name)) throw unknownName(view, name, known, atWork);
-    const bound = state.connections.get(name) ?? null;
     const given = targetOf(view, name, target, atWork);
+    if (!known.has(name)) throw unknownName(view, name, known, atWork, given instanceof RebindRefused ? null : writtenBeside(name, given));
+    if (given instanceof RebindRefused) throw given;
+    const bound = state.connections.get(name) ?? null;
     if (bound !== null && isBound(given, bound)) continue;
     const refuse = (code: RebindRefusal, why: string) =>
-      new RebindRefused(code, `the run can't rebind ${reprText(name)} there: ${why}`, name, atWork);
+      new RebindRefused(code, `the run can't rebind ${reprText(name)} there: ${why}`, name, atWork, writtenBeside(name, given));
     for (const [node, config] of holding) {
       // A start whose models bind no connection recorded its provider alone.
       const on = (config["_connection"] as Connection | null) ?? { provider: config["provider"], method: given.method };
@@ -224,8 +251,14 @@ export function laterStarts(state: RunState, ending: ReadonlySet<string>): (path
   return (path) => path.split("/").some((_, i, segments) => undecided.has(segments.slice(0, i + 1).join("/")));
 }
 
-/** The refusal of `name`, which isn't one of `known`, the names the run can rebind, with the agents `atWork` on it. */
-function unknownName(view: ConnectionView, name: string, known: ReadonlySet<string>, atWork: readonly string[]): RebindRefused {
+/** The refusal of `name`, which isn't one of `known`, the names the run can rebind, with its `atWork` and `writtenProvider`. */
+function unknownName(
+  view: ConnectionView,
+  name: string,
+  known: ReadonlySet<string>,
+  atWork: readonly string[],
+  writtenProvider: string | null,
+): RebindRefused {
   try {
     view.refuseKey(name);
   } catch (error) {
@@ -235,11 +268,11 @@ function unknownName(view: ConnectionView, name: string, known: ReadonlySet<stri
   const names = [...known].map((each) => reprText(each)).join(", ");
   const can = names === "" ? "it can rebind none" : `it can rebind ${names}`;
   const why = `the run can't rebind ${reprText(name)}: no agent has bound it or is about to; ${can}`;
-  return new RebindRefused("rebind.unknown_name", why, name, atWork);
+  return new RebindRefused("rebind.unknown_name", why, name, atWork, writtenProvider);
 }
 
-/** Return the connection `target` names in `view`, which `name` is to stand for; a refusal holds the agents `atWork` on it. */
-function targetOf(view: ConnectionView, name: string, target: string, atWork: readonly string[]): NamedConnection {
+/** Return the connection `target` names in `view`, which `name` is to stand for, or its refusal, with the agents `atWork` on it. */
+function targetOf(view: ConnectionView, name: string, target: string, atWork: readonly string[]): NamedConnection | RebindRefused {
   let why = "there is no such connection, or this run or this yian can't use it";
   try {
     const found = isRequestedName(target) ? view.byName(target) : null;
@@ -249,7 +282,7 @@ function targetOf(view: ConnectionView, name: string, target: string, atWork: re
     if (!(error instanceof RangeError)) throw error;
     why = error.message;
   }
-  throw new RebindRefused("rebind.target", `the connection to rebind ${reprText(name)} to can't be used: ${why}`, name, atWork);
+  return new RebindRefused("rebind.target", `the connection to rebind ${reprText(name)} to can't be used: ${why}`, name, atWork);
 }
 
 /** Why `connection` refuses what `config` sets; `null` when it takes it. */

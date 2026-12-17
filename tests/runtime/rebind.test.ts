@@ -9,10 +9,12 @@ import { join } from "node:path";
 
 import { afterAll, describe, expect, test } from "bun:test";
 
+import { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { ModelCallStarted, NodeRouted, NodeSucceeded, ReplayDegraded, type RunEvent } from "../../src/events.ts";
 import { ConnectionFault, OAuthCredentials } from "../../src/llm_clients/auth/index.ts";
 import { chatModelTarget, type ModelAccess } from "../../src/llm_clients/factory.ts";
+import { AgentNode } from "../../src/nodes/agent/node.ts";
 import { advance, type AdvanceOptions, agentCall, agentCalls, cancel, complete, inspectRun, interrupt, replayRunLog, runFlow, send } from "../../src/run.ts";
 import { MemoryRunLog, NodeStepRecord, readRunLog } from "../../src/runtime/log.ts";
 import { type RebindRefusal, RebindRefused } from "../../src/runtime/rebind.ts";
@@ -23,7 +25,7 @@ import { pending } from "../../src/tools/context.ts";
 import { FunctionTool } from "../../src/tools/function_tools.ts";
 import { withAppendHook } from "../helpers/append_hook.ts";
 import { answers, ConnectionRig, keyOf } from "../helpers/connection_rig.ts";
-import { anthropicText, callReply, crashAfter, recording, type Replier, rejected, serving, sse, textReply, toolReply } from "../helpers/run_state_fixtures.ts";
+import { anthropicText, callReply, crashAfter, graph, recording, type Replier, rejected, serving, sse, textReply, toolReply } from "../helpers/run_state_fixtures.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-rebind-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -835,10 +837,10 @@ describe("a chat whose connection is another by its next turn", () => {
   // Run start fixes a provider and a model for each agent whose `llm_config` takes no value, its login's where the flow
   // sets none, so such an agent asks for that provider at each turn.
   test.each([
-    ["that its flow sets", "{connection: office, provider: openai, model: gpt-x}", true],
-    ["that run start took from its login", "{connection: office}", true],
-    ["that its flow sets beside a value", '{connection: "${turn.output.connection}", provider: openai}', false],
-  ])("is refused another provider than the one %s, and nothing but that", async (_, config, fixed) => {
+    ["that its flow sets", "{connection: office, provider: openai, model: gpt-x}", true, "openai"],
+    ["that run start took from its login", "{connection: office}", true, null],
+    ["that its flow sets beside a value", '{connection: "${turn.output.connection}", provider: openai}', false, "openai"],
+  ])("is refused another provider than the one %s, and nothing but that", async (_, config, fixed, writtenProvider) => {
     const { rig, models, options, say } = await chatting(config, answers("from the key"));
     await say("one");
     await replaced["another provider's key"](rig);
@@ -847,6 +849,7 @@ describe("a chat whose connection is another by its next turn", () => {
     if (fixed) expect(await refused(rig, options, { office: "office" }, "rebind.provider")).toBe(asks("turns/reply"));
     await rejected(say("two"));
     expect(await refused(rig, options, { office: "office" }, "rebind.provider")).toBe(asks("turns#1/reply"));
+    expect(await refusal(options, { office: "office" })).toMatchObject({ writtenProvider });
     await rig.subscribe("plan");
     expect((await advance({ ...options, rebind: { office: "plan" } })).status).toBe("waiting");
     expect(sentTo(models).at(-1)).toEqual(["chatgpt.com", "at-plan"]);
@@ -1369,6 +1372,192 @@ describe("a refusal that lists no agent at work", () => {
     const refused = await refusal(options, rebind);
     expect(refused).toMatchObject(none);
     expect(refused.message).toContain("node 'turns/reply' asks for provider openai");
+  });
+});
+
+// --- the provider the flow writes -------------------------------------------- //
+
+describe("the provider the flow writes for an agent, which a refusal holds", () => {
+  /** A flow whose `a` asks the user on `config`, before its `nodes`. Its def `sub`, with the layer `layer`, has an agent on `x`. */
+  const then = (config: string, nodes: string[], { flow = "{}", layer = "{}", x = "{}" } = {}) =>
+    loadFlow(`id: f
+name: f
+llm_config: ${flow}
+defs:
+  sub:
+    description: a helper
+    input: {v: !str z}
+    llm_config: ${layer}
+    nodes:
+      x: {kind: agent, prompt: hi, llm_config: ${x}}
+    output: {v: "\${x.output}"}
+nodes:
+  ${asking("a", config)}
+${nodes.map((node) => `  ${node}\n`).join("")}output: \${a.output}
+`);
+  const agent = (config: string, id = "b") => `${id}: {kind: agent, prompt: hi, depends_on: [a], llm_config: ${config}}`;
+  const CALL = "c: {kind: call, call: sub, depends_on: [a]}";
+  const ITEMS = 'c: {kind: map, over: [p, q], call: sub, input: {v: "${item}"}, depends_on: [a]}';
+  const TURNS = "c: {kind: loop, times: 2, call: sub, input: {v: z}, depends_on: [a]}";
+  const TOOL = "c: {kind: agent, prompt: hi, tools: [sub], depends_on: [a]}";
+  const OWN = { x: "{provider: openai}" };
+
+  /** How a new run of `flow`, its log beside the run's, is refused, or stopped at its first call. */
+  const anew = (flow: Awaited<ReturnType<typeof then>>, options: Parameters<typeof runFlow>[2] & { log: string }) =>
+    rejected(runFlow(flow, {}, { ...options, log: `${options.log}2`, onEvent: stopAtCall }));
+  const unavailable = { name: "ConnectionUnavailable", reason: "other_provider", writtenProvider: "openai" };
+
+  type Written = [what: string, flow: Parameters<typeof then>, written: "openai" | null];
+  // Each run starts on the connection `office`, an OpenAI key, and stays at `a`, which is at work there and is named.
+  test.each<Written>([
+    ["a later agent's, though the one at work takes any", ["{}", [agent("{provider: openai}")]], "openai"],
+    ["that of the agent at work", ["{provider: openai}", []], "openai"],
+    ["a later agent's, its model a value", ["{}", [agent('{provider: openai, model: !str "${a.output}"}')]], "openai"],
+    ["its flow's", ["{}", [], { flow: "{provider: openai}" }], "openai"],
+    ["none: none writes one", ["{}", [agent("{}")]], null],
+    ["none: a value gives it", ["{}", [agent('{provider: !str "${a.output}"}')]], null],
+    ["none: the later agent's connection is a value, so it may ask for another", ["{}", [agent('{connection: !str "${a.output}", provider: openai}')]], null],
+    ["none: the agent that writes one is on another name", ["{}", [agent("{connection: spare, provider: openai}")]], null],
+    ["none: those it is written for inherit nothing", ["{inherit: false, connection: office}", [agent("{inherit: false, connection: office}")], { flow: "{provider: openai}" }], null],
+    ["an agent's of a flow called later", ["{}", [CALL], OWN], "openai"],
+    ["that of a flow called later", ["{}", [CALL], { layer: "{provider: openai}" }], "openai"],
+    ["an agent's of a flow called later, its model a value", ["{}", [CALL], { x: '{provider: openai, model: "${input.v}"}' }], "openai"],
+    ["none: that flow's connection is a value", ["{}", [CALL], { layer: "{provider: openai}", x: '{connection: "${input.v}"}' }], null],
+    ["an agent's of a later map", ["{}", [ITEMS], OWN], "openai"],
+    ["an agent's of a later loop", ["{}", [TURNS], OWN], "openai"],
+    ["an agent's of a flow that a later agent has as a tool", ["{}", [TOOL], OWN], "openai"],
+  ])("%s: just when a new run can't start on that connection either", async (_, parts, written) => {
+    const rig = new Rig();
+    for (const name of ["office", "spare"]) await rig.save(name, `sk-${name}`);
+    const options = { log: rig.log, env: rig.env, models: recording(rig.env, asksAfterReasoning), tools: { ask_user: async () => pending() } };
+    const flow = await then(...parts);
+    const start = { ...options, llmConfig: { connection: "office" } };
+    expect((await runFlow(flow, {}, start)).status).toBe("waiting");
+    await replaced["another provider's key"](rig);
+    const error = await refusal(options, { office: "office" });
+    expect(error).toMatchObject({ code: "rebind.provider", atWork: ["a"], writtenProvider: written });
+    expect(error.message).toContain("node 'a' is in the middle of its work on a connection of provider openai");
+    expect(rig.text()).not.toContain("written_provider");
+    expect(await anew(flow, start)).toMatchObject(written === null ? { message: "host stopped" } : unavailable);
+  });
+
+  /** The provider that the refusal of `rebind` holds, with its code and the node its message names. */
+  const says = async (options: Parameters<typeof advance>[0], rebind: Record<string, string>) => {
+    const { code, message, writtenProvider } = await refusal(options, rebind);
+    return [code, /node '([^']+)'/.exec(message)?.[1] ?? null, writtenProvider];
+  };
+
+  const WRITES = "b: {kind: agent, prompt: hi, llm_config: {connection: office, provider: openai}}";
+  test.each<[string, string[], number]>([
+    ["has ended", [WRITES, "a: {kind: agent, prompt: hi, depends_on: [b], tools: [ask_user], llm_config: {connection: office}}"], 2],
+    [
+      "a branch left out",
+      ["pick: {kind: code, output: !bool , code: return true}", "gate: {kind: case, cases: [{when: pick.output, then: a}], else: b}", WRITES, asking("a", "{connection: office}")],
+      1,
+    ],
+  ])("is also that of an agent that %s, as a new run checks it", async (_, nodes, call) => {
+    const rig = new Rig();
+    await rig.save("office", "sk-a");
+    const models = recording(rig.env, (sent, count) => (count === call ? asksAfterReasoning() : answers("ok")(sent, count)));
+    const options = { log: rig.log, env: rig.env, models, tools: { ask_user: async () => pending() } };
+    const flow = await flowOf(...nodes);
+    expect((await runFlow(flow, {}, options)).waits.map(({ node }) => node)).toEqual(["a"]);
+    await replaced["another provider's key"](rig);
+    expect(await says(options, { office: "office" })).toEqual(["rebind.provider", "a", "openai"]);
+    expect(await anew(flow, options)).toMatchObject(unavailable);
+  });
+
+  test.each([
+    ["at work there, in an item of a map", "map, over: [p, q]", '{provider: openai, connection: !str "${pick.output}"}', "{connection: office}", "c#0/x"],
+    ["that starts there later, in a call", "call", "{connection: office}", '{connection: office, provider: openai, model: !str "${x.output}"}', "c/x"],
+  ])("is that of an agent in a flow that has begun: %s", async (_, kind, x, y, named) => {
+    const rig = new Rig();
+    await rig.save("office", "sk-a");
+    const options = { log: rig.log, env: rig.env, models: recording(rig.env, asksAfterReasoning), tools: { ask_user: async () => pending() } };
+    const flow = await loadFlow(
+      "id: f\nname: f\ndefs:\n  sub:\n    input: {v: !str }\n    nodes:\n" +
+        `      pick: {kind: code, output: !str , code: "return 'office'"}\n      ${asking("x", x)}\n` +
+        `      y: {kind: agent, prompt: hi, depends_on: [x], llm_config: ${y}}\n    output: !str \${y.output}\n` +
+        `nodes:\n  c: {kind: ${kind}, call: sub, input: {v: z}}\noutput: \${c.output}\n`,
+    );
+    expect((await runFlow(flow, {}, options)).status).toBe("waiting");
+    await replaced["another provider's key"](rig);
+    expect(await says(options, { office: "office" })).toEqual(["rebind.provider", named, "openai"]);
+  });
+
+  test("is there whatever the code, and only for the entry refused", async () => {
+    /** The name `office`, as a value gives it. */
+    const value = '{connection: !str "${a.output}"';
+    // `a` ended on `office`, of `provider`; `b` is about to start, and `c`, which writes `provider`, starts after it.
+    const before = async (provider: string, b: string, c = `{connection: office, provider: ${provider}}`) => {
+      const rig = new Rig({ XAI_API_KEY: "sk-x" });
+      await rig.save("office", "sk-a", { provider });
+      for (const name of ["spare", "later"]) await rig.save(name, `sk-${name}`);
+      const options = { log: rig.log, env: rig.env, models: recording(rig.env, orClaude(answers("office"), "office")) };
+      const nodes = ["a: {kind: agent, prompt: hi, llm_config: {connection: office}}", agent(b), agent(c, "c").replace("[a]", "[b]")];
+      await rejected(runFlow(await flowOf(...nodes), {}, { ...options, onEvent: stopAfter("a") }));
+      await rig.save("claude", "sk-c", { provider: "anthropic", model: "claude-test" });
+      await rig.subscribe("plan");
+      return options;
+    };
+    const given = await before("openai", `${value}, provider: openai, model: gpt-x}`, "{connection: spare}");
+    expect(await says(given, { office: "claude" })).toEqual(["rebind.provider", "b", "openai"]);
+    const model = await before("openai", `${value}}`);
+    expect(await says(model, { office: "env:XAI_API_KEY" })).toEqual(["rebind.model", "b", "openai"]);
+    const block = await before("anthropic", `${value}, openai: {temperature: 0.5}}`);
+    expect(await says(block, { office: "plan" })).toEqual(["rebind.block", "b", "anthropic"]);
+    // One that fits is no reason, nor is one that asks for another name.
+    const fits = await before("openai", `${value}, openai: {temperature: 0.5}}`);
+    expect(await says(fits, { office: "plan" })).toEqual(["rebind.block", "b", null]);
+    expect(await says(fits, { office: "claude", spare: "claude" })).toEqual(["rebind.provider", "c", "openai"]);
+    // Only a later agent asks for this name, so it can't be rebound yet, and that connection wouldn't do either.
+    const later = await before("openai", `${value}}`, "{connection: later, provider: openai}");
+    expect(await says(later, { later: "claude" })).toEqual(["rebind.unknown_name", null, "openai"]);
+    for (const target of ["spare", "nope"]) expect(await says(later, { later: target })).toEqual(["rebind.unknown_name", null, null]);
+    expect(await says(later, { never: "claude" })).toEqual(["rebind.unknown_name", null, null]);
+    // There is no connection to compare with.
+    expect(await says(model, { office: "nope" })).toEqual(["rebind.target", null, null]);
+    expect(await says(model, { "two words": "claude" })).toEqual(["rebind.name", null, null]);
+    const { connections: _, ...own } = model.models;
+    expect(await says({ ...model, models: own }, { office: "claude" })).toEqual(["rebind.models", null, null]);
+  });
+
+  test("may be there though a new run works, as that agent finds another login of its provider", async () => {
+    const rig = new Rig();
+    // Saved first, so it is OpenAI's default login.
+    for (const name of ["spare", "office"]) await rig.save(name, `sk-${name}`);
+    const models = recording(rig.env, orClaude(answers("ok"), "ok"));
+    const options = { log: rig.log, env: rig.env, models };
+    const flow = await flowOf("a: {kind: agent, prompt: hi}", agent("{provider: openai}"));
+    await rejected(runFlow(flow, {}, { ...options, llmConfig: { connection: "office", provider: "openai" }, onEvent: stopAfter("a") }));
+    await replaced["another provider's key"](rig);
+    expect(await says(options, { office: "office" })).toEqual(["rebind.provider", "b", "openai"]);
+    // `b` writes another provider than it inherits, so it asks for that provider's default login.
+    const llmConfig = { connection: "office", provider: "anthropic" };
+    expect((await runFlow(flow, {}, { ...options, log: `${rig.log}2`, llmConfig })).status).toBe("succeeded");
+    expect(sentTo(models).slice(1)).toEqual([["api.anthropic.com", "sk-c"], ["api.openai.com", "sk-spare"]]);
+  });
+
+  test.each(["b/x", "b#1"])("is that of an agent with an id only code can give, %s, also in a fault", async (id) => {
+    const rig = new Rig();
+    await rig.save("office", "sk-a");
+    const nodes = [["a", { connection: "office" }], [id, { connection: "office", provider: "openai" }]] as const;
+    const flow = new ComposedFlow(graph(nodes.map(([each, llmConfig]) => new AgentNode(each, { prompt: "hi", llmConfig })), [["__start__", "a"], ["a", id], [id, "__end__"]]));
+    const options = { log: rig.log, env: rig.env, models: recording(rig.env, answers("ok")), flow };
+    const { flow: _, ...start } = options;
+    await rejected(runFlow(flow, {}, { ...start, onEvent: stopAfter("a") }));
+    await replaced["another provider's key"](rig);
+    expect(await says(options, { office: "office" })).toEqual(["rebind.provider", id, "openai"]);
+    expect(await rejected(advance(options))).toMatchObject({ code: "provider.connection_changed", writtenProvider: "openai" });
+  });
+
+  test("is none for another login method, which every provider written fits", async () => {
+    const rig = new Rig();
+    await rig.save("office", "sk-a");
+    const options = { log: rig.log, env: rig.env, models: recording(rig.env, asksAfterReasoning), tools: { ask_user: async () => pending() } };
+    await runFlow(await then("{connection: office, provider: openai}", []), {}, options);
+    await replaced["a ChatGPT login"](rig);
+    expect(await says(options, { office: "office" })).toEqual(["rebind.method", "a", null]);
   });
 });
 

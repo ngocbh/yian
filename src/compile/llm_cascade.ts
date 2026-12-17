@@ -651,18 +651,25 @@ function resolveCarried(
  * Return the provider the flow of a run writes for its agent `nodeId` (`writtenProvider`), or `null` for another node.
  *
  * @param flow The run's flow, grown as the run has.
+ * @param nodeId The agent's id, or its static path, which an agent yet to start has too.
  */
 export function runWrittenProvider(flow: CompiledFlow, nodeId: string): string | null {
-  const node = flow.nodes.get(nodeId);
+  const path = staticPathOf(nodeId).split("/");
+  const flows = flowsTo(flow, path).reverse();
+  const node = flow.nodes.get(nodeId) ?? flows[0]!.nodes.get(path.at(-1)!);
   if (!(node instanceof AgentNode)) return null;
-  const flows = node.llmInherit ? flowsTo(flow, staticPathOf(nodeId).split("/")).reverse() : [];
-  return writtenProvider([node.ownLlmConfig, ...flows.map(({ flowLlmConfig }) => flowLlmConfig)]);
+  return writtenProvider([node.ownLlmConfig, ...(node.llmInherit ? flows.map(({ flowLlmConfig }) => flowLlmConfig) : [])]);
 }
 
-/** Return the flows that hold the agent at static `path`, `flow`, the outermost, first. */
+/**
+ * Return the flows that hold the node at static `path`, `flow`, the outermost, first. They end where the path leaves
+ * the flow, as that of an id with a `/` of its own does, which only a graph built in code has.
+ */
 function flowsTo(flow: CascadeFlow, [nodeId, ...rest]: readonly string[]): CascadeFlow[] {
   if (rest.length === 0) return [flow];
-  const child = nodeChildren(flow.nodes.get(nodeId!)!).find(({ segment }) => segment === null || segment === rest[0])!;
+  const node = flow.nodes.get(nodeId!);
+  const child = node && nodeChildren(node).find(({ segment }) => segment === null || segment === rest[0]);
+  if (!child) return [flow];
   return [flow, ...flowsTo(child.flow, child.segment === null ? rest : rest.slice(1))];
 }
 

@@ -142,10 +142,15 @@ interface Widget<T> {
   /** The one line the frame collapses to once the widget has ended; null erases it and leaves none. */
   done(outcome: Outcome<T>): string | null;
   /**
-   * For a plain terminal, after a key: the error a refused answer drew, with the typed text
-   * dropped so the next line is a fresh answer; undefined when nothing was refused.
+   * For a plain terminal or a piped input, after a key: the error a refused answer drew, with the
+   * typed text dropped so the next line is a fresh answer; undefined when nothing was refused.
    */
   refused?(): string | undefined;
+  /** Whether an Enter now would answer nothing, only say so: a menu's, with nothing selected. */
+  idle?(): boolean;
+  /** The text typed so far, and `set` to put another in its place: a text prompt's. */
+  text?(): string;
+  set?(text: string): void;
   /** Calls `redraw` when the widget's lines change without a key; returns what stops it. */
   watch?(redraw: () => void): () => void;
   /** Drawn on the whole (alternate) screen, which the terminal gives back as it was. */
@@ -275,11 +280,14 @@ function labelPreface(mark: string, label: string): string {
   return lines.map((line, i) => `${i === 0 ? `${style("1;36", mark)} ` : ""}${style("1", line)}\r\n`).join("");
 }
 
-/** `index` moved by an up (up, `k`, Ctrl-P) or down (down, `j`, Ctrl-N) key among `count` rows, wrapping. */
+/**
+ * `index` (-1 for none) moved by an up (up, `k`, Ctrl-P) or down (down, `j`, Ctrl-N) key among
+ * `count` rows, wrapping.
+ */
 function moved(key: Key, index: number, count: number): number {
   const up = key.ctrl ? key.name === "p" : !key.meta && (key.name === "up" || key.name === "k");
   const down = key.ctrl ? key.name === "n" : !key.meta && (key.name === "down" || key.name === "j");
-  if (up) return (index - 1 + count) % count;
+  if (up) return (index <= 0 ? count : index) - 1;
   return down ? (index + 1) % count : index;
 }
 
@@ -397,9 +405,10 @@ function sameUnits(a: readonly Unit[], b: readonly Unit[]): boolean {
 /**
  * A one-line text editor; `mask` draws `*` per character and keeps the answer off the screen, and
  * with `escapes` Esc ends it as Ctrl-C does. With `clears`, an answer `validate` refuses is cleared,
- * as a plain terminal's is, so a refused text that may be a key doesn't stay on the screen. With `collapse`, a long paste (more than `PASTE_LINES`
- * lines or `PASTE_CHARS` characters) goes in as one token, which the caret and the deleting keys
- * treat as one character and the answer expands.
+ * as a plain terminal's is, so a refused text that may be a key doesn't stay on the screen. With
+ * `strict`, so is one typed with a key that isn't text and did nothing, such as an arrow key. With
+ * `collapse`, a long paste (more than `PASTE_LINES` lines or `PASTE_CHARS` characters) goes in as
+ * one token, which the caret and the deleting keys treat as one character and the answer expands.
  */
 function textWidget(options: {
   label: string;
@@ -408,6 +417,7 @@ function textWidget(options: {
   mark?: string;
   instruction?: string;
   validate?: (text: string) => string | undefined;
+  strict?: boolean;
   collapse?: boolean;
   escapes?: boolean;
   clears?: boolean;
@@ -423,6 +433,8 @@ function textWidget(options: {
   let chars: Unit[] = Array.from(options.initial ?? "");
   let pos = chars.length;
   let error: string | undefined;
+  /** Whether a key typed since the last Enter was dropped. */
+  let dropped = false;
   let version = 0;
   const shown = (part: readonly Unit[]): string =>
     options.mask ? "*".repeat(part.length) : part.map((unit) => drawn(unit)).join("");
@@ -459,7 +471,8 @@ function textWidget(options: {
       else if (options.escapes && key.name === "escape") return { stop: "interrupt" };
       else if (newline) {
         const answer = text();
-        error = options.validate?.(answer);
+        error = options.strict && dropped ? "That line holds a key that isn't text" : options.validate?.(answer);
+        dropped = false;
         if (error === undefined) return { value: answer };
         if (options.clears) {
           chars = [];
@@ -467,6 +480,7 @@ function textWidget(options: {
         }
       } else if (key.ctrl && key.name === "d") {
         if (chars.length === 0) return { stop: "eof" };
+        dropped = true;
       } else if (key.name === "home" || (key.ctrl && key.name === "a")) pos = 0;
       else if (key.name === "end" || (key.ctrl && key.name === "e")) pos = chars.length;
       else if (key.ctrl && key.name === "u") {
@@ -477,7 +491,11 @@ function textWidget(options: {
       else if (key.name === "backspace") {
         if (pos > 0) chars.splice(--pos, 1);
       } else if (key.name === "delete") chars.splice(pos, 1);
-      else if (printable(key)) insert(Array.from(key.str));
+      else {
+        if (printable(key)) insert(Array.from(key.str));
+        // An Escape just before a letter is dropped, and the letter kept.
+        if (!printable(key) || key.escaped) dropped = true;
+      }
       return undefined;
     },
     done: (outcome) =>
@@ -498,6 +516,7 @@ function textWidget(options: {
       chars = unitsOf(text);
       pos = chars.length;
       error = undefined;
+      dropped = false;
     },
     version: () => version,
   };
@@ -549,6 +568,21 @@ const LIST_MARGIN = 4;
  * opens over a watch's editor (the live box): an Enter meant for the line mustn't answer it.
  */
 const YIELD_GRACE_MS = 400;
+
+/**
+ * How long a question is on the screen, in milliseconds, before an Enter counts: longer than a held
+ * key takes to repeat (0.5 to 0.66 s by default).
+ */
+const ENTER_WAIT_MS = 750;
+
+/**
+ * How long after an Enter that didn't count, in milliseconds, the next one may: longer than a held
+ * key takes between two repeats (30 to 100 ms), and shorter than a person takes to press it again.
+ */
+const ENTER_GAP_MS = 250;
+
+/** The soonest a held key first comes again, in milliseconds (after 0.5 to 0.66 s by default). */
+const ENTER_REPEAT_MS = 450;
 
 /**
  * A line typed in a framed box `columns()` wide: a box holding `> ` and the text, folded onto as
@@ -1230,39 +1264,170 @@ const ESCAPED: unique symbol = Symbol("escaped");
 /** How `readLine` with `escape` ends on Escape: the text typed so far. */
 type Escaped = { escape: true; draft: string };
 
-/**
- * A picker over `titles`, answering the chosen index, so equal titles stay apart. `indicator`
- * draws `●`/`○` before each title; with `escapes`, Esc ends it as Ctrl-C does.
- */
-function selectWidget(options: {
+/** A menu's choices, and how it draws and ends. */
+interface Menu {
   label: string;
   titles: readonly string[];
-  initial?: number;
+  /** What each choice is typed as, such as an option without its description. */
+  names: readonly string[];
+  /** The choice selected at first; null for none, so that an Enter alone answers nothing. */
+  initial: number | null;
+  /** Draw `●`/`○` before each title. */
   indicator?: boolean;
+  /** Esc ends it as Ctrl-C does. */
   escapes?: boolean;
-}): Widget<number> {
-  const count = options.titles.length;
-  let index = options.initial ?? 0;
+}
+
+/** The choice a menu points at (-1 for none), and the letters typed toward one. */
+interface Pointed {
+  index: number;
+  typed: string;
+}
+
+/** What a menu says to an Enter that names no choice. */
+const UNSELECTED = "Nothing is selected: type a choice, or move to one with the arrow keys";
+
+/** The index of the one of `labels` that `text` is, as it is or else the spaces around it aside; -1 for none or several. */
+function spelled(text: string, labels: readonly string[]): number {
+  const exact = labels.indexOf(text);
+  if (exact !== -1) return exact;
+  const same = labels.flatMap((label, i) => (label.trim() === text.trim() ? [i] : []));
+  return same.length === 1 ? same[0]! : -1;
+}
+
+/** Whether the letters `typed` begin `name`, in either case; a number doesn't begin a longer one (`1`, and `10` or `1.5`). */
+function begins(typed: string, name: string): boolean {
+  const [start, whole] = [typed.trimStart().toLowerCase(), name.trim().toLowerCase()];
+  if (!whole.startsWith(start)) return false;
+  return !/\p{Nd}$/u.test(start) || !/^[.,]?\p{Nd}/u.test(whole.slice(start.length));
+}
+
+/**
+ * `row`, the name of a menu's own row, followed by "(leave empty)" while one of `texts`, which name
+ * other answers, reads the same.
+ */
+function rowName(row: string, texts: readonly string[]): string {
+  const taken = new Set(texts.map((text) => text.trim().toLowerCase()));
+  let name = row;
+  while (taken.has(name.toLowerCase())) name = `${name} (leave empty)`;
+  return name;
+}
+
+/**
+ * The index of the one of `names` that the letters `typed` so far stand for: the one they spell
+ * (`spelled`), else the only one they spell in either case, else the only one they begin; -1 for
+ * none or several.
+ */
+function begun(typed: string, names: readonly string[]): number {
+  const exact = spelled(typed, names);
+  if (typed.trim() === "" || exact !== -1) return exact;
+  const starts = names.flatMap((name, i) => (begins(typed, name) ? [i] : []));
+  const same = starts.filter((i) => names[i]!.trim().length === typed.trim().length);
+  const found = same.length === 1 ? same : starts;
+  return found.length === 1 ? found[0]! : -1;
+}
+
+/**
+ * `at` after `key`, in a menu with nothing selected at first: a letter, Backspace or Ctrl-U changes
+ * what is typed, which points at the choice it stands for (`begun`); an arrow key moves, and the
+ * letters start over.
+ */
+function pointed(key: Key, at: Pointed, names: readonly string[]): Pointed {
+  let typed = at.typed;
+  if (printable(key) && (typed !== "" || key.name !== "space")) typed += key.str;
+  else if (key.name === "backspace") typed = Array.from(typed).slice(0, -1).join("");
+  else if (key.ctrl && key.name === "u") typed = "";
+  else return { index: moved(key, at.index, names.length), typed: "" };
+  return typed === at.typed ? at : { index: begun(typed, names), typed };
+}
+
+/** A menu's rows: its label with `instruction`, or with the letters typed; `rows`; and `hint`. */
+function menuLines(label: string, instruction: string, typed: string, rows: readonly string[], hint: string): string[] {
+  const head = typed === "" ? promptHead("?", label, instruction) : `${promptHead("?", label)} ${typed}`;
+  return [head, ...rows, ...(hint === "" ? [] : [style("31", hint)])];
+}
+
+/**
+ * A menu answering the chosen index, so equal titles stay apart. With nothing selected at first, a
+ * choice is typed (`pointed`) or moved to.
+ */
+function selectWidget({ label, titles, names, initial, indicator, escapes }: Menu): Widget<number> {
+  let at: Pointed = { index: initial === null ? -1 : initial, typed: "" };
+  let hint = "";
   const row = (title: string, i: number): string => {
-    if (i !== index) return `   ${options.indicator ? "○ " : ""}${title}`;
-    return ` ${style("1;36", "»")} ${style("36", `${options.indicator ? "● " : ""}${title}`)}`;
+    if (i !== at.index) return `   ${indicator ? "○ " : ""}${title}`;
+    return ` ${style("1;36", "»")} ${style("36", `${indicator ? "● " : ""}${title}`)}`;
   };
+  const instruction = initial === null ? "(Type a choice or use arrow keys)" : "(Use arrow keys)";
   return {
-    preface: labelPreface("?", options.label),
-    lines: () => [promptHead("?", options.label, "(Use arrow keys)"), ...options.titles.map(row)],
+    preface: labelPreface("?", label),
+    lines: () => menuLines(label, instruction, at.typed, titles.map(row), hint),
     cursor: () => null,
     key(key) {
       // A paste reaches questionary's select as one paste event, which it ignores.
       if (key.paste) return undefined;
-      if (key.name === "return" || key.name === "enter") return { value: index };
+      hint = "";
+      if (key.name === "return" || key.name === "enter") {
+        if (at.index !== -1) return { value: at.index };
+        hint = UNSELECTED;
+        return undefined;
+      }
       // questionary binds Ctrl-Q like Ctrl-C in its pickers.
       if (key.ctrl && key.name === "q") return { stop: "interrupt" };
-      if (options.escapes && key.name === "escape") return { stop: "interrupt" };
-      index = moved(key, index, count);
+      if (escapes && key.name === "escape") return { stop: "interrupt" };
+      if (initial === null) at = pointed(key, at, names);
+      else at.index = moved(key, at.index, titles.length);
       return undefined;
     },
-    done: (outcome) => collapsed("?", options.label, "value" in outcome ? options.titles[outcome.value]! : ""),
+    idle: () => at.index === -1,
+    done: (outcome) => collapsed("?", label, "value" in outcome ? titles[outcome.value]! : ""),
   };
+}
+
+/**
+ * Whether a line may give one of `labels` by its number in a list: not once one of them starts with
+ * a number itself, signs before it aside, as `1` among `2 nights`, `1 night` could mean either.
+ */
+function byNumber(labels: readonly string[]): boolean {
+  return labels.every((label) => !/^[^\p{L}\p{N}]*\p{N}/u.test(label));
+}
+
+/** What a line may give one of `labels` by. */
+function givenBy(labels: readonly string[]): string {
+  return byNumber(labels) ? "text or number" : "text";
+}
+
+/**
+ * The label of a prompt whose line answers a choice: `label`, then `titles`, numbered from 1 where
+ * a number names one of `labels` (`byNumber`), then `ask`.
+ */
+function listed(label: string, titles: readonly string[], labels: readonly string[], ask: string): string {
+  const rows = byNumber(labels) ? titles.map((title, i) => `${i + 1}. ${title}`) : titles;
+  return [label, ...rows.map((row) => `  ${row}`), ask].join("\n");
+}
+
+/**
+ * The index of the one of `labels` that `text` names: the one it is (`spelled`), else the one it is
+ * the number of, from 1, where a number names one (`byNumber`); -1 for none.
+ */
+function named(text: string, labels: readonly string[]): number {
+  const index = spelled(text, labels);
+  if (index !== -1 || !byNumber(labels) || !/^\s*[0-9]+\s*$/.test(text)) return index;
+  return Number(text) <= labels.length ? Number(text) - 1 : -1;
+}
+
+/**
+ * Ask for one choice, answering its index: with `selectWidget`, or, for an input that gives `lines`,
+ * with a line that must name one (`named`), an empty one naming `blank` when there is one.
+ */
+async function pick(run: RunWidget, lines: boolean, menu: Menu, blank: number | null = null): Promise<number> {
+  if (!lines) return run(selectWidget(menu));
+  const { label, titles, names } = menu;
+  const chosen = (line: string): number => (blank !== null && line === "" ? blank : named(line, names));
+  const or = blank === null ? "" : `, or a blank line for ${JSON.stringify(titles[blank])}`;
+  const ask = `A choice's ${givenBy(names)}${or}:`;
+  const validate = (line: string) => (chosen(line) === -1 ? `That line isn't a choice's ${givenBy(names)}` : undefined);
+  return chosen(await run(textWidget({ label: listed(label, titles, names, ask), validate, strict: true })));
 }
 
 /**
@@ -1291,50 +1456,76 @@ function confirmWidget(label: string): Widget<boolean> {
 }
 
 /**
- * A multi-select over `titles`, answering the chosen indices in choice order: SPACE toggles the
- * marked row, `a` selects all (or none when all are selected), `i` inverts, ENTER submits.
+ * A multi-select, answering the chosen indices in choice order. With nothing selected at first, a
+ * choice is typed (`pointed`) or moved to; SPACE, or ENTER after letters, ticks it; and ENTER
+ * submits what is ticked. The choice `alone` goes with no other: ticking it unticks the rest, and
+ * ticking another unticks it. Otherwise SPACE toggles the marked row, `a` selects all (or none when
+ * all are selected), `i` inverts, and ENTER submits.
  */
-function checkboxWidget(options: { label: string; titles: readonly string[] }): Widget<number[]> {
-  const count = options.titles.length;
-  let index = 0;
+function checkboxWidget({ label, titles, names, initial, alone }: Menu & { alone?: number }): Widget<number[]> {
+  const count = titles.length;
+  let at: Pointed = { index: initial === null ? -1 : initial, typed: "" };
+  let hint = "";
   const selected = new Set<number>();
+  const toggle = (i: number): void => {
+    if (selected.delete(i)) return;
+    if (i === alone) selected.clear();
+    else if (alone !== undefined) selected.delete(alone);
+    selected.add(i);
+  };
   const row = (title: string, i: number): string => {
-    const pointer = i === index ? ` ${style("1;36", "»")} ` : "   ";
+    const pointer = i === at.index ? ` ${style("1;36", "»")} ` : "   ";
     if (selected.has(i)) return pointer + style("32", `● ${title}`);
-    return `${pointer}○ ${i === index ? style("36", title) : title}`;
+    return `${pointer}○ ${i === at.index ? style("36", title) : title}`;
   };
   // questionary's answer line: "done", the one title in brackets, or the count.
   const summary = (picked: readonly number[]): string => {
     if (picked.length === 0) return "done";
-    if (picked.length === 1) return `[${options.titles[picked[0]!]}]`;
+    if (picked.length === 1) return `[${titles[picked[0]!]}]`;
     return `done (${picked.length} selections)`;
   };
+  const instruction =
+    initial === null
+      ? "(Type a choice or use arrow keys, <space> to select)"
+      : "(Use arrow keys to move, <space> to select, <a> to toggle, <i> to invert)";
   return {
-    preface: labelPreface("?", options.label),
-    lines: () => [
-      promptHead("?", options.label, "(Use arrow keys to move, <space> to select, <a> to toggle, <i> to invert)"),
-      ...options.titles.map(row),
-    ],
+    preface: labelPreface("?", label),
+    lines: () => menuLines(label, instruction, at.typed, titles.map(row), hint),
     cursor: () => null,
     key(key) {
       // A paste reaches questionary's checkbox as one paste event, which it ignores.
       if (key.paste) return undefined;
+      hint = "";
       if (key.name === "return" || key.name === "enter") {
-        return { value: options.titles.map((_, i) => i).filter((i) => selected.has(i)) };
+        if (at.typed === "" && (initial !== null || selected.size > 0)) {
+          return { value: titles.map((_, i) => i).filter((i) => selected.has(i)) };
+        }
+        if (at.typed === "") hint = "Nothing is ticked: type a choice, or tick one with <space>";
+        else if (at.index === -1) hint = UNSELECTED;
+        else {
+          if (!selected.has(at.index)) toggle(at.index);
+          at = { index: at.index, typed: "" };
+        }
+        return undefined;
       }
       if (key.ctrl && key.name === "q") return { stop: "interrupt" };
       const plain = !key.ctrl && !key.meta;
-      if (plain && key.name === "space") {
-        if (!selected.delete(index)) selected.add(index);
-      } else if (plain && key.str === "a") {
+      // A space after letters is one of them while a choice goes on with it.
+      const inName = at.typed !== "" && names.some((name) => begins(`${at.typed} `, name));
+      if (plain && key.name === "space" && at.index !== -1 && !inName) {
+        toggle(at.index);
+        at = { index: at.index, typed: "" };
+      } else if (initial === null) at = pointed(key, at, names);
+      else if (plain && key.str === "a") {
         if (selected.size === count) selected.clear();
         else for (let i = 0; i < count; i++) selected.add(i);
       } else if (plain && key.str === "i") {
         for (let i = 0; i < count; i++) if (!selected.delete(i)) selected.add(i);
-      } else index = moved(key, index, count);
+      } else at.index = moved(key, at.index, count);
       return undefined;
     },
-    done: (outcome) => collapsed("?", options.label, "value" in outcome ? summary(outcome.value) : ""),
+    idle: () => (at.typed === "" ? selected.size === 0 : at.index === -1),
+    done: (outcome) => collapsed("?", label, "value" in outcome ? summary(outcome.value) : ""),
   };
 }
 
@@ -1363,6 +1554,59 @@ interface Turn {
 /** Runs one widget inside a turn: its answer, or a throw when it stops, fails or the turn aborts. */
 type RunWidget = <T>(widget: Widget<T>) => Promise<T>;
 
+/**
+ * Tells of each Enter on a question that shows from now (`now()`) whether it counts: once the question
+ * has been on the screen for `ENTER_WAIT_MS`, and `ENTER_GAP_MS` after the last one that didn't. One
+ * that may be that last one held, coming again for the first time, doesn't count either.
+ */
+function enterWait(now: () => number): () => boolean {
+  const from = now();
+  let dropped = -Infinity;
+  let repeated = false;
+  return () => {
+    const at = now();
+    const gap = at - dropped;
+    // A held key's next repeat comes fast, so a third Enter that doesn't is pressed.
+    repeated = !repeated && gap >= ENTER_REPEAT_MS && gap < ENTER_WAIT_MS;
+    if (at - from >= ENTER_WAIT_MS && gap >= ENTER_GAP_MS && !repeated) return true;
+    dropped = at;
+    return false;
+  };
+}
+
+/**
+ * `widget`, a question that opens now (`now()`), without the Enters that come too soon to count
+ * (`enterWait`): it asks for another under its rows, until the next key. One that can't answer anyway
+ * (`idle`) says so at once. What is typed stays, for the person to read and change; a `plain` terminal,
+ * whose tty can't change a line entered, asks for the line again.
+ */
+function withoutEarlyEnter<T>(widget: Widget<T>, now: () => number, plain: boolean): Widget<T> {
+  const counts = enterWait(now);
+  /** Whether the last key was an Enter that came too soon. */
+  let early = false;
+  let refused: string | undefined;
+  return {
+    ...widget,
+    lines: () => (early ? [...widget.lines(), style("31", "Press Enter again to answer")] : widget.lines()),
+    key(key) {
+      const again = early;
+      early = (key.name === "return" || key.name === "enter") && !widget.idle?.() && !counts();
+      if (!early) return widget.key(key);
+      if (plain) {
+        widget.set?.("");
+        // Once for an Enter that is held.
+        if (!again) refused = "That line came too soon to have read the question: enter it again";
+      }
+      return undefined;
+    },
+    refused() {
+      const why = refused ?? widget.refused?.();
+      refused = undefined;
+      return why;
+    },
+  };
+}
+
 /** Run `action`, dropping what it throws: a cleanup step or host hook never replaces an outcome. */
 function quietly(action: () => unknown): void {
   try {
@@ -1375,6 +1619,10 @@ function quietly(action: () => unknown): void {
  * ones before it, takes the terminal for its widgets and gives it back restored. Ctrl-C (except at
  * `readLine`), the end of input or `close()` closes the terminal, so every queued and later prompt
  * gets no answer.
+ *
+ * An input that isn't a TTY (a pipe) gives lines, one for each prompt, and can't be asked again: a
+ * line a prompt refuses prints its error and closes the terminal as the end of input does, since
+ * the line after it answers the next prompt.
  *
  * @example
  * const terminal = new Terminal({ onStop: () => controller.abort() });
@@ -1456,6 +1704,19 @@ export class Terminal {
   /** The keys typed that no widget has read yet, which `close` drops: for a terminal after it. */
   typedAhead(): Key[] {
     return [...this.#buffer];
+  }
+
+  /** Whether the input gives lines rather than keys: it isn't a TTY. */
+  get #piped(): boolean {
+    return this.#input.isTTY !== true;
+  }
+
+  /**
+   * Whether a prompt with choices takes a line rather than a menu's keys: a plain terminal can't
+   * draw a menu again, and reads what a TTY's own line editing sends.
+   */
+  get #lines(): boolean {
+    return this.#plain || this.#piped;
   }
 
   /** Whether `approve` can ask: the terminal isn't plain or closed, and its input is a TTY. */
@@ -1659,7 +1920,9 @@ export class Terminal {
    * A single choice among strings; null when cancelled or closed. The label is drawn through
    * `sanitize` and each choice through `visible` (a provider's model ids are choices); a choice is
    * answered as given. With `cancellable`, Esc
-   * or Ctrl-C answers null and leaves the terminal open; otherwise Ctrl-C closes it.
+   * or Ctrl-C answers null and leaves the terminal open; otherwise Ctrl-C closes it. Where the
+   * input gives lines (`#lines`), one answers with a choice's text or its number, and `initial`
+   * isn't used.
    */
   async askChoice(
     label: string,
@@ -1672,12 +1935,13 @@ export class Terminal {
       throw new YianRangeError(`askChoice's initial ${JSON.stringify(options.initial)} is not one of the choices`);
     }
     const initial = options.initial === undefined ? 0 : choices.indexOf(options.initial);
+    const titles = choices.map(visible);
     const escapes = options.cancellable === true;
     // As `approve` shows its title: a sequence in the question is shown, not sent to the terminal.
     const shown = sanitize(label, { sequences: "show" });
     const ended = await this.#runTurn(
       options.signal,
-      (run) => run(selectWidget({ label: shown, titles: choices.map(visible), initial, escapes })),
+      (run) => pick(run, this.#lines, { label: shown, titles, names: choices, initial, escapes }),
       { keepOpen: escapes },
     );
     return "value" in ended ? choices[ended.value]! : null;
@@ -1686,7 +1950,8 @@ export class Terminal {
   /**
    * A searchable choice among `choices` (`Picker`): the index picked, or null when Esc or Ctrl-C
    * cancels it, which leaves the terminal open, or the terminal is closed. Each choice is drawn
-   * through `visible`. On a plain terminal it is a choice among the titles, each with its detail.
+   * through `visible`. Where the input gives lines (`#lines`), one answers with a title or its
+   * number, each listed with its detail.
    */
   async askPick(
     label: string,
@@ -1701,23 +1966,15 @@ export class Terminal {
     }));
     const initial = options.initial ?? 0;
     const output = this.#output;
-    const widget = this.#plain
-      ? selectWidget({
-          label,
-          titles: shown.map(({ title, detail }) => (detail ? `${title} · ${detail}` : title)),
-          initial,
-          escapes: true,
-        })
-      : pickerWidget(
-          new Picker({
-            label,
-            choices: shown,
-            initial,
-            columns: () => columnsOf(output),
-            rows: () => rowsOf(output),
-          }),
-        );
-    const ended = await this.#runTurn(options.signal, (run) => run(widget), { keepOpen: true });
+    const ask = (run: RunWidget): Promise<number> => {
+      if (this.#lines) {
+        const titles = shown.map(({ title, detail }) => (detail ? `${title} · ${detail}` : title));
+        return pick(run, true, { label, titles, names: choices.map(({ title }) => title), initial });
+      }
+      const size = { columns: () => columnsOf(output), rows: () => rowsOf(output) };
+      return run(pickerWidget(new Picker({ label, choices: shown, initial, ...size })));
+    };
+    const ended = await this.#runTurn(options.signal, ask, { keepOpen: true });
     return "value" in ended ? ended.value : null;
   }
 
@@ -1817,7 +2074,7 @@ export class Terminal {
         signal,
         (run) => {
           this.#print(card);
-          return run(selectWidget({ label, titles, initial }));
+          return run(selectWidget({ label, titles, names: titles, initial }));
         },
         { keepOpen: true },
       );
@@ -1848,7 +2105,7 @@ export class Terminal {
     const ended = await this.#runTurn(undefined, async (run) => {
       const gathered: [string, unknown][] = [];
       for (const decl of missing) {
-        const value = await promptInput(run, decl);
+        const value = await promptInput(run, this.#lines, decl);
         if (value === OMIT_INPUT) continue;
         gathered.push([decl.name, value === NULL_INPUT ? null : value]);
       }
@@ -1862,7 +2119,9 @@ export class Terminal {
    * The run's ask handler (an `AskUserHandler` from tools/registry.ts): asks `request` in one
    * turn and returns the answer. A question set (`questions`, an `ask` node's
    * `QuestionSpec`s) answers a record keyed by header; `options` a single choice; otherwise a
-   * free-text prompt. `answerSchema` isn't used.
+   * free-text prompt. `answerSchema` isn't used. Where the input gives lines (`#lines`), each
+   * question takes one. An Enter answers only a question that could be read (`withoutEarlyEnter`),
+   * except from a pipe.
    *
    * @throws `ctx.signal.reason` when the signal aborts first, or when Ctrl-C or a closed terminal
    *   ends the call after the signal aborted (an `onStop` that aborts it, say).
@@ -1874,7 +2133,10 @@ export class Terminal {
     const signal = ctx.signal;
     const print = (rows: readonly string[]): void => this.#print(rows);
     const columns = (): number => columnsOf(this.#output);
-    const ended = await this.#runTurn(signal, (run) => promptRequest(run, print, columns, request));
+    const ended = await this.#runTurn(signal, (turn) => {
+      const run: RunWidget = (widget) => turn(this.#piped ? widget : withoutEarlyEnter(widget, this.#now, this.#plain));
+      return promptRequest({ run, print, columns, lines: this.#lines, initial: null }, request);
+    });
     if ("value" in ended) return ended.value;
     if (ended.stop !== "eof" && signal.aborted) throw signal.reason;
     throw new TerminalStopped(ended.stop);
@@ -2332,6 +2594,11 @@ export class Terminal {
         if (widget.screen && !this.#plain && drawnAt !== size()) draw();
         const ended = widget.key(key);
         if (ended !== undefined) return "value" in ended ? finish(ended) : stop(ended.stop);
+        const refused = this.#piped ? widget.refused?.() : undefined;
+        if (refused !== undefined) {
+          this.#print([refused]);
+          return stop("eof");
+        }
         redraw();
       } catch (error) {
         finish({ error });
@@ -2508,9 +2775,9 @@ function controlChoices(
   decl: Parameter,
   type: Type | undefined,
   withEnter = false,
-): { choices: Choice[]; initial: number | undefined } {
+): { choices: Choice[]; initial: number | null } {
   const choices: Choice[] = [];
-  let initial: number | undefined;
+  let initial: number | null = null;
   if (!decl.required) {
     choices.push({ title: decl.hasDefault ? "↩ Use declared default" : "↩ Omit input", value: OMIT_INPUT });
     initial = 0;
@@ -2524,12 +2791,26 @@ function controlChoices(
 }
 
 /**
- * Run a select over `choices` (no indicator), preselecting `initial` (the first choice when
- * undefined), and return the chosen one's value.
+ * Ask for one of `choices` (`pick`), `initial` preselected or, when null, none; return its value. A
+ * text value is typed as itself unless a title is the same text, any other choice as its title.
  */
-async function choose(run: RunWidget, label: string, choices: readonly Choice[], initial = 0): Promise<unknown> {
-  const index = await run(selectWidget({ label, titles: choices.map((choice) => choice.title), initial }));
-  return choices[index]!.value;
+async function choose(
+  run: RunWidget,
+  lines: boolean,
+  label: string,
+  choices: readonly Choice[],
+  initial: number | null,
+): Promise<unknown> {
+  const titles = choices.map((choice) => choice.title);
+  const names = choices.map(({ title, value }) => (typeof value === "string" && !titles.includes(value) ? value : title));
+  return choices[await pick(run, lines, { label, titles, names, initial }, initial)]!.value;
+}
+
+/** Ask a yes/no question whose Enter answers no: with `confirmWidget`, or for an input that gives `lines`, a line. */
+async function confirm(run: RunWidget, lines: boolean, label: string): Promise<boolean> {
+  if (!lines) return run(confirmWidget(label));
+  const validate = (line: string) => (line === "" || /^\s*(y|yes|n|no)\s*$/i.test(line) ? undefined : "Answer y or n");
+  return /^\s*y/i.test(await run(textWidget({ label, instruction: "(y/N)", validate, strict: true })));
 }
 
 /**
@@ -2585,21 +2866,22 @@ async function promptOpenValue(
 /**
  * Ask for one declared input: its value, `OMIT_INPUT` or `NULL_INPUT`; a stop throws through
  * `run`. A required non-nullable bool confirms; other bools and Literals select among the allowed
- * controls and their values; a null-capable open input first selects omit, null or Enter, and an
- * optional blank in its editor returns to the palette; other inputs open their editor directly.
+ * controls and their values, a required Literal with none preselected; a null-capable open input
+ * first selects omit, null or Enter, and an optional blank in its editor returns to the palette;
+ * other inputs open their editor directly.
  */
-async function promptInput(run: RunWidget, decl: Parameter): Promise<unknown> {
+async function promptInput(run: RunWidget, lines: boolean, decl: Parameter): Promise<unknown> {
   const label = inputLabel(decl);
   const type = decl.contract?.type;
 
   if (type?.kind === ValueKind.BOOLEAN) {
-    if (decl.required && !acceptsNull(type)) return run(confirmWidget(label));
+    if (decl.required && !acceptsNull(type)) return confirm(run, lines, label);
     const { choices: controls, initial } = controlChoices(decl, type);
     const values = [
       { title: "true", value: true },
       { title: "false", value: false },
     ];
-    return choose(run, label, [...controls, ...values], decl.required ? controls.length + 1 : initial);
+    return choose(run, lines, label, [...controls, ...values], decl.required ? controls.length + 1 : initial);
   }
 
   if (type?.tags !== undefined && type.tags.size > 0) {
@@ -2608,18 +2890,18 @@ async function promptInput(run: RunWidget, decl: Parameter): Promise<unknown> {
       .sort(compareCodePoints)
       .map((tag) => ({ title: decl.required && !nullCapable ? tag : `Set value: ${tag}`, value: tag }));
     const { choices: controls, initial } = controlChoices(decl, type);
-    return choose(run, label, [...controls, ...values], decl.required && nullCapable ? controls.length : initial);
+    return choose(run, lines, label, [...controls, ...values], initial);
   }
 
   if (type?.kind === ValueKind.NONE) {
     const { choices: controls, initial } = controlChoices(decl, type);
-    return choose(run, label, controls, initial);
+    return choose(run, lines, label, controls, initial ?? 0);
   }
 
   if (acceptsNull(type)) {
     const { choices: controls, initial } = controlChoices(decl, type, true);
     while (true) {
-      const action = await choose(run, label, controls, initial);
+      const action = await choose(run, lines, label, controls, initial);
       if (action !== ENTER_INPUT) return action;
       const value = await promptOpenValue(run, decl, type, label);
       if (value !== OMIT_INPUT) return value;
@@ -2630,6 +2912,8 @@ async function promptInput(run: RunWidget, decl: Parameter): Promise<unknown> {
 }
 
 const OTHER = "✎ Other (write your own)";
+/** The row of a multi-select whose answer is no option. */
+const NONE_OF_THESE = "None of these";
 
 /**
  * `text` safe to draw, through `sanitize`: escape sequences are shown rather than dropped (`^[`
@@ -2643,6 +2927,17 @@ function visible(text: string): string {
 
 /** Prints rows for good above the prompt that comes next. */
 type Print = (rows: readonly string[]) => void;
+
+/** What a request is asked with. */
+interface Asking {
+  run: RunWidget;
+  print: Print;
+  columns: () => number;
+  /** Whether the input gives lines, one for each question. */
+  lines: boolean;
+  /** What a menu selects at first: null for nothing, so that no Enter alone answers it. */
+  initial: number | null;
+}
 
 /**
  * Print the box that opens a question set: who needs the input (`title`), the prompt when there is
@@ -2681,28 +2976,67 @@ function writeRule(
 }
 
 /**
- * Ask one question: free text without options; else a choice over `label  —  description` rows
- * and an Other row (a checkbox for `multiSelect`), answering the bare labels. Other asks for the
- * text that takes its place.
+ * The answers `line` gives a multi-select: its parts between commas, each the option it names
+ * (`named`) or the user's own answer, once each. Parts that are one option's text together, commas
+ * and all, are that option.
  */
-async function askQuestion(run: RunWidget, question: Omit<QuestionSpec, "header">): Promise<unknown> {
+function picked(line: string, labels: readonly string[]): string[] {
+  const parts = line.split(",");
+  const answers: string[] = [];
+  while (parts.length > 0) {
+    const whole = parts.findLastIndex((_, i) => i > 0 && spelled(parts.slice(0, i + 1).join(","), labels) !== -1);
+    const part = parts.splice(0, Math.max(whole, 0) + 1).join(",");
+    answers.push(labels[named(part, labels)] ?? part.trim());
+  }
+  return [...new Set(answers)].filter((answer) => answer !== "");
+}
+
+/**
+ * Ask one question: free text without options; else a choice over `label  —  description` rows
+ * and an Other row (a checkbox for `multiSelect`, with a row for none of them), answering the bare
+ * labels. Other asks for the text that takes its place. When the input gives `lines`, one answers:
+ * the option it names (`named`), or else itself; for `multiSelect`, as `picked` reads it. A blank one
+ * answers nothing.
+ */
+async function askQuestion(asking: Asking, question: Omit<QuestionSpec, "header">): Promise<unknown> {
+  const { run, lines, initial } = asking;
   const options = question.options;
   const label = visible(question.question);
   if (options.length === 0) return run(textWidget({ label }));
   const titles = options.map((option) =>
     visible(option.description ? `${option.label}  —  ${option.description}` : option.label),
   );
-  titles.push(OTHER);
-  const other = (): Promise<string> => run(textWidget({ label: "Your answer", mark: "✎" }));
-  if (question.multiSelect) {
-    const labels: string[] = [];
-    for (const i of await run(checkboxWidget({ label, titles }))) {
-      labels.push(i === options.length ? await other() : options[i]!.label);
-    }
-    return labels;
+  const labels = options.map((option) => option.label);
+  const none = rowName(NONE_OF_THESE, labels);
+  if (lines) {
+    const several = question.multiSelect;
+    const names = several ? [...labels, none] : labels;
+    const by = givenBy(names);
+    const ask = several
+      ? `Options by their ${by}, or your own answers, separated by commas:`
+      : `An option's ${by}, or your own answer:`;
+    const read = (line: string) => (several ? picked(line, names) : [names[named(line, names)] ?? line]);
+    const validate = (line: string) => {
+      const answers = read(line);
+      if (answers.every((answer) => BLANK_TEXT.test(answer))) return "A blank line answers nothing";
+      const alone = several && answers.length > 1 && answers.includes(none);
+      return alone ? `${JSON.stringify(none)} goes with no other answer` : undefined;
+    };
+    const rows = several ? [...titles, none] : titles;
+    const answers = read(await run(textWidget({ label: listed(label, rows, names, ask), validate, strict: true })));
+    if (!several) return answers[0];
+    return answers.filter((answer) => answer !== none);
   }
-  const chosen = await run(selectWidget({ label, titles, indicator: true }));
-  return chosen === options.length ? other() : options[chosen]!.label;
+  const menu = { label, titles: [...titles, OTHER], names: [...labels, "Other"], initial };
+  // Other's index is past the labels'.
+  const labelOf = async (i: number): Promise<string> =>
+    labels[i] ?? (await run(textWidget({ label: "Your answer", mark: "✎" })));
+  if (!question.multiSelect) return labelOf(await run(selectWidget({ ...menu, indicator: true })));
+  const alone = initial === null ? menu.titles.length : undefined;
+  if (alone !== undefined) for (const rows of [menu.titles, menu.names]) rows.push(none);
+  const answers: string[] = [];
+  for (const i of await run(checkboxWidget({ ...menu, alone }))) if (i !== alone) answers.push(await labelOf(i));
+  return answers;
 }
 
 /**
@@ -2711,12 +3045,8 @@ async function askQuestion(run: RunWidget, question: Omit<QuestionSpec, "header"
  * `options` are one choice; otherwise a text prompt labelled with the question. The request's
  * text is drawn through `visible`; the answers keep its labels and headers as they are.
  */
-async function promptRequest(
-  run: RunWidget,
-  print: Print,
-  columns: () => number,
-  request: AskUserRequest,
-): Promise<unknown> {
+async function promptRequest(asking: Asking, request: AskUserRequest): Promise<unknown> {
+  const { run, print, columns } = asking;
   const questions = (request.questions ?? []) as QuestionSpec[];
   if (questions.length > 0) {
     const title = visible(request.title || request.nodeId || "this step");
@@ -2724,14 +3054,14 @@ async function promptRequest(
     const answers: [string, unknown][] = [];
     for (const [i, question] of questions.entries()) {
       writeRule(print, columns, i + 1, questions.length, visible(question.header));
-      answers.push([question.header, await askQuestion(run, question)]);
+      answers.push([question.header, await askQuestion(asking, question)]);
     }
     // `fromEntries` defines each key as data, so a header `__proto__` stays an entry.
     return Object.fromEntries(answers);
   }
   if (request.options && request.options.length > 0) {
     const options = request.options.map((label) => ({ label, description: "" }));
-    return askQuestion(run, { question: request.question, options, multiSelect: false });
+    return askQuestion(asking, { question: request.question, options, multiSelect: false });
   }
   return run(textWidget({ label: visible(request.question || `input for ${request.nodeId}`) }));
 }
@@ -2799,7 +3129,7 @@ export class QuestionCard {
         tell();
       });
     const print = (rows: readonly string[]): void => void this.#rows.push(...rows.flatMap((row) => row.split("\n")));
-    this.answer = promptRequest(run, print, columns, request).then(
+    this.answer = promptRequest({ run, print, columns, lines: false, initial: 0 }, request).then(
       (value) => ({ value }),
       () => null,
     );

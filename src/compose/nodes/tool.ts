@@ -499,6 +499,11 @@ export class ToolDescriptor extends NodeDescriptor {
     if (auto !== null) checkAdaptiveFields(wording, auto, autoRange, diagnostics);
   }
 
+  /** The map or loop whose generated body this node is, as messages name it; `null` for a lifted `call(...)`, whose site does. */
+  private bodyOf(ctx: BuildContext): string | null {
+    return this.wording.site === null ? (ctx.bodyOf?.label ?? null) : null;
+  }
+
   /**
    * Build the runtime `ToolNode` and its flow-owned wiring.
    *
@@ -530,8 +535,6 @@ export class ToolDescriptor extends NodeDescriptor {
     const retries = builtin ? 0 : this.retries;
     // A name the run supplies may be a mistyped def or alias.
     const hint = module === null && !builtin ? closeCallable(ctx, this.toolRef, this.wording) : null;
-    const site = this.wording.site;
-    const bodyOf = site === null ? (ctx.bodyOf?.label ?? null) : null;
     // A loop's tool with no `output:` returns the carried record (`resultContract`).
     const carriedOutput = this.writtenKind === "loop" && this.outputs === null;
     const node = new ToolNode(this.id, {
@@ -539,8 +542,8 @@ export class ToolDescriptor extends NodeDescriptor {
       title: this.nodeName,
       retries,
       module,
-      site,
-      bodyOf,
+      site: this.wording.site,
+      bodyOf: this.bodyOf(ctx),
       carriedOutput,
       hint,
     });
@@ -680,6 +683,8 @@ export class ToolDescriptor extends NodeDescriptor {
       title: this.nodeName,
       retries: this.retries,
       memoryTool: true,
+      site: this.wording.site,
+      bodyOf: this.bodyOf(ctx),
     });
     node.outputContract = this.resultContract(ctx);
     const wiring = this.sinkWiring();

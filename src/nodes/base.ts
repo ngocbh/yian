@@ -46,6 +46,7 @@ import type { Skill } from "../skills/catalog.ts";
 import type { BackgroundLabels, RecordedBackground } from "../tools/background.ts";
 import type { ListedBackgroundCall } from "../tools/context.ts";
 import { toolModuleCode } from "../tools/errors.ts";
+import type { StepToolSource } from "../tools/gate.ts";
 import type { MemoryGrant, NodeScope, ToolGrant } from "../tools/grants.ts";
 import type { ListedTools } from "../tools/mcp.ts";
 import type { ToolModuleRef } from "../tools/modules.ts";
@@ -398,6 +399,16 @@ export function retainFailure(failure: Failure): Failure {
   const retained = new Failure({ ...checked, trace });
   Object.freeze(retained.trace);
   return Object.freeze(retained);
+}
+
+/** What a node calls itself, without a model (`Node.stepCall`). */
+export interface StepCall {
+  /** Where the tool or flow comes from. */
+  readonly source: StepToolSource;
+  /** The site of a tool's lifted `call(...)`, `node 'n' input 'x' call(gret)`; else `null`. */
+  readonly site: string | null;
+  /** The map or loop whose generated body the node is, `map node 'fetch'`; else `null`. */
+  readonly bodyOf: string | null;
 }
 
 /** The requests one accepted invocation sent, rebuilt from its recorded steps. */
@@ -1601,6 +1612,14 @@ export abstract class Node {
    * against the run's tools before any record is written. The base makes none.
    */
   hostToolCall(): HostToolCall | null {
+    return null;
+  }
+
+  /**
+   * Return the tool or flow this node calls itself, without a model, for a host that reads what a
+   * flow's steps call (`stepTools`). The base calls none.
+   */
+  stepCall(): StepCall | null {
     return null;
   }
 

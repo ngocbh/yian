@@ -3,7 +3,8 @@
  * `beforeToolCall` option of `runFlow` and `advance`): the call it sees, where the call's tool
  * comes from (`ToolSource`), what the call acts on as its tool says (`GatedCall.target`), the
  * decisions it may give, and the bound on the texts a decision carries. A run with a hook records
- * that it is gated, and a resume of it needs one.
+ * that it is gated, and a resume of it needs one. `StepToolSource` is where a call that the hook
+ * never sees comes from, one a step makes itself.
  *
  * Knows about: tools/context, llm/messages (the JSON check and copy) and typesys.
  */
@@ -12,11 +13,12 @@ import { checkJsonValue, copyJson, MessageFormatError } from "../llm/messages.ts
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import { freezeParsed, type JsonObject } from "../typesys/json.ts";
 import { isRecord, jsTypeName } from "../typesys/values.ts";
-import { isPending, type PendingMarker } from "./context.ts";
+import { type BuiltinToolId, isPending, type PendingMarker } from "./context.ts";
 
 /**
  * Where a gated call's tool comes from:
- * - `host`: a host tool, by its own name in its `group` (`null` for a top-level or registry tool);
+ * - `host`: a host tool, by its own name in its `group` (`null` for a top-level or registry tool): of
+ *   a tool two groups share, the one its grant names, or the first that has it for a bare name;
  * - `mcp`: an MCP server's tool, by the server's key in the run's tools and its name there;
  * - `module`: a tool module's `export`, by its `uses:` alias and the alias's `ref` as written;
  * - `memory`: a memory's tool, by the agent's memory `input` and the tool's name;
@@ -29,6 +31,24 @@ export type ToolSource =
   | { readonly kind: "module"; readonly alias: string; readonly ref: string; readonly export: string }
   | { readonly kind: "memory"; readonly input: string; readonly tool: string }
   | { readonly kind: "flow"; readonly flow: string; readonly library: string | null };
+
+/**
+ * Where a tool or a flow that a step calls itself comes from (`stepTools`):
+ * - `run`: **yian can't tell yet**. The step calls a host tool or an MCP server's, and only the run's
+ *   `tools` say which. Match it by its `tool`: in any group and any server when `group` is `null`,
+ *   else in the group or the server of that name. Code that reads only `host`, `mcp` and `module`
+ *   lets this call pass unseen, so a host that fails closed refuses each `run` it can't rule out;
+ * - `host`, `mcp` and `memory`: as in `ToolSource`, a memory's `input` being the step's own flow's;
+ * - `module`: as in `ToolSource`, with the real `path` of the module's file, its own for a tool it
+ *   re-exports. Each file names its aliases itself, so `path` and `export` say which tool it is;
+ * - `flow`: a flow by the name the step calls it by, as in `ToolSource`;
+ * - `builtin`: yian's own `ask`, `sleep` or `take`.
+ */
+export type StepToolSource =
+  | Exclude<ToolSource, { readonly kind: "module" }>
+  | (Extract<ToolSource, { readonly kind: "module" }> & { readonly path: string })
+  | { readonly kind: "builtin"; readonly tool: BuiltinToolId }
+  | { readonly kind: "run"; readonly group: string | null; readonly tool: string };
 
 /** A flow call enclosing the calling agent: its scope `<agent>/<flow>#<k>` and its call id. */
 export interface FlowCallScope {

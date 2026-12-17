@@ -12,7 +12,7 @@ runs on disk, move messages and answers into them, and watch what they do. Insta
 | Import | What it's for |
 |---|---|
 | `@ngocbh/yian` | Load and run flows: `loadFlow`, `runFlow`, `advance`; `inputSchema`, `checkInputs`, `signInputs` and its error `SigningRefused`, and `memoryUses` (see [Check inputs before a run](#check-inputs-before-a-run)); the host calls `send`, `withdraw`, `close`, `complete`, `release`, `interrupt`, `cancel`, `pendingCalls` and their errors `DeliveryRefused` and `RunBusyError`; `RebindRefused` (see [Rebind a connection](#rebind-a-connection)); `nodeView`, which reads one node of a run log (see [Inspect runs](#inspect-runs)); the types of the [`beforeToolCall`](#gate-tool-calls) hook (`BeforeToolCall`, `GatedCall`, `GateContext`, `GateDecision`, `ToolSource`, `FlowCallScope`); host tools (`tool`, `ToolContext`, `pending`, the tool errors) and `toolGroups` (see [Tool sets](#tool-sets)); memories (`FileMemory`, `VectorDBMemory`, `MemoryBase`, `MemoryBusyError`, `ChangeIdReusedError`); `LoadError`, `Failure`, `Diagnostic`, and `FLOW_TEMPLATE`, the code of a load refused because the flow is a [flow template](/flows/#flow-templates) (`compose.flow_template`); `inspectTemplate`, which lists a flow template's holes (see [Inspect a flow template](#inspect-a-flow-template)); `authoredText` and `escapeAuthorTags` (see [Label speakers for an outside agent](#label-speakers-for-an-outside-agent)) |
-| `@ngocbh/yian/run` | Everything about runs: `runFlow`, `advance`, `inputSchema`, `checkInputs`, `signInputs` and `SigningRefused`, `memoryUses`, the host calls and their errors, `RebindRefused`, `holdNotes` and its `NoteHold`, `cancelBackground` and its `CancelBackgroundOptions`, `disposeBackground`, `backgroundCalls`, `owedNotes`, `endedByInterrupt` (see [Tell whether an interrupt ended a turn](#tell-whether-an-interrupt-ended-a-turn)), plus `RunResult`, `runLogPath`, `writeRunMedia`, `copyRunMedia`, `readRunMedia`, `inspectRun`, `loadRecordedFlow`, the types `RunFlowOptions`, `AdvanceOptions`, `BackgroundRunOptions`, `ReleaseOptions`, `MemoryDrift`, `EventHook`, `StreamHook` and the `beforeToolCall` types; for hosts that show runs, `LiveChannel`, `iterRunRecords`, `iterRunRecordsBackwards`, `runRecordAt`, `foldRunLog`, `agentCalls`, `agentCall`, `actionText`, `nodeView`, `nodeViews`, `updateRunIndex` and `readRunIndex`; `takeInboxes`, which reads a wait's `inbox` (one name, or the list a take of several reads) as a list; for runs that start flows of their own, `ChildFlows` and `childFlows`, and the checks they make of labels, `labelRefusal`, `labelsAlike` and `labelClashes` (see [Child flows](#child-flows)) |
+| `@ngocbh/yian/run` | Everything about runs: `runFlow`, `advance`, `inputSchema`, `checkInputs`, `signInputs` and `SigningRefused`, `memoryUses`, the host calls and their errors, `RebindRefused`, `holdNotes` and its `NoteHold`, `cancelBackground` and its `CancelBackgroundOptions`, `disposeBackground`, `backgroundCalls`, `owedNotes`, `endedByInterrupt` (see [Tell whether an interrupt ended a turn](#tell-whether-an-interrupt-ended-a-turn)), `stepTools` and its `StepTool` and `StepToolSource` (see [List what a flow's steps call](#list-what-a-flows-steps-call)), plus `RunResult`, `runLogPath`, `writeRunMedia`, `copyRunMedia`, `readRunMedia`, `inspectRun`, `loadRecordedFlow`, the types `RunFlowOptions`, `AdvanceOptions`, `BackgroundRunOptions`, `ReleaseOptions`, `MemoryDrift`, `EventHook`, `StreamHook` and the `beforeToolCall` types; for hosts that show runs, `LiveChannel`, `iterRunRecords`, `iterRunRecordsBackwards`, `runRecordAt`, `foldRunLog`, `agentCalls`, `agentCall`, `actionText`, `nodeView`, `nodeViews`, `updateRunIndex` and `readRunIndex`; `takeInboxes`, which reads a wait's `inbox` (one name, or the list a take of several reads) as a list; for runs that start flows of their own, `ChildFlows` and `childFlows`, and the checks they make of labels, `labelRefusal`, `labelsAlike` and `labelClashes` (see [Child flows](#child-flows)) |
 | `@ngocbh/yian/tools` | Tools without the run API: `registerTool`, `registeredTools`, `invokeTool`, `mcpServer` and the `Mcp*` errors, `toolGroups`, `pending`, `isPending`, the ask handler types `AskHandler` and `AskRequest`, and the `beforeToolCall` types |
 | `@ngocbh/yian/skills` | `loadSkills`, `loadSkillDir`, `defaultSkillRoots`, `Skill`, `SkillError` |
 | `@ngocbh/yian/platform` | yian's file lock and SQLite wrapper, for hosts that lock files the same way: `lockFile`, `waitForLock`, `isLocked`, `FileLockError`, `openSqlite`, `sqliteErrorCode`; and `syncFolder`, which makes a folder's new entries durable |
@@ -1149,7 +1149,8 @@ Pass `beforeToolCall` to `runFlow` and `advance` to check, before it runs, every
 agent's model makes, in any flow of the run: a permission check, for example. It never sees
 `ask_user`, `load_skill`, the background built-ins (`background_list`, `background_wait`,
 `background_cancel`), a call refused before its tool (see [Agents](/agents/#tools)), or the
-calls TOOL, `call`, `map` and `loop` nodes make themselves.
+calls TOOL, `call`, `map` and `loop` nodes make themselves, which `stepTools` lists (see
+[List what a flow's steps call](#list-what-a-flows-steps-call)).
 
 ```ts check=fragment
 import { pending, runFlow, type BeforeToolCall } from "@ngocbh/yian";
@@ -1190,6 +1191,8 @@ or the node stops (a failing sibling, the end of a flow call's scope), or the ag
 
 - The hook runs after the call's schema, validators and `isConcurrencySafe` (see
   [Host tools](/agents/#host-tools)), and reads the model's arguments.
+- A tool that two groups share needs a rule for each group: `source` names the group in the agent's
+  grant, and for a grant by the tool's bare name, the first group that has it.
 - Calls that run together (see [Agents](/agents/#tools)) are all decided before any of them starts.
   A call is never started if its agent is interrupted while the hook decides.
 - The hook may return a Promise; yian sets no timeout. A stop or crash before the calls start loses
@@ -1264,6 +1267,65 @@ the hook throws a `RangeError` before it appends anything: `run log <log> is gat
 its tool calls with beforeToolCall; resume it with one (advance({ log, beforeToolCall }))`.
 `yian run --resume` passes no hook, so it refuses an unfinished gated run and leaves its log as it was.
 `inspectRun`, `pendingCalls`, `agentCalls`, `agentCall` and `yian status` read any log.
+
+### List what a flow's steps call
+
+When an agent calls a flow, the hook is asked about that call, but not about the tools the flow's
+steps then call themselves. `stepTools` lists those, with nothing run, so the hook can decide about
+the flow by what it would call:
+
+```ts check=fragment
+import type { BeforeToolCall } from "@ngocbh/yian";
+import { stepTools, type StepToolSource } from "@ngocbh/yian/run";
+
+const denied = { group: "github", tool: "delete_repo" };                 // an array in `tools`, or a server
+
+/** Whether a step may be calling the denied tool. */
+function mayReach(source: StepToolSource): boolean {
+  if (source.kind === "mcp") return source.server === denied.group && source.tool === denied.tool;
+  if (source.kind === "host") return source.group === denied.group && source.tool === denied.tool;
+  // yian can't tell yet: a bare name (`group` is null) may be a tool of any group or server.
+  if (source.kind === "run") return source.tool === denied.tool && (source.group ?? denied.group) === denied.group;
+  return false;
+}
+
+const beforeToolCall: BeforeToolCall = (call) => {
+  if (call.source.kind !== "flow") return checkTool(call);               // your rules for a tool
+  const step = stepTools(flow, { grant: call, tools }).find(({ source }) => mayReach(source));
+  if (step !== undefined) return { refuse: `Its step ${step.node} needs a person.` };
+};
+```
+
+`grant` takes the hook's call, or any `{node, tool}` of an agent's node id and the name its model
+sees a flow under; one that names no flow the agent grants throws a `RangeError`. Without it, you get
+the steps of the whole flow, which may be a library, one from `loadRecordedFlow`, or one built in
+code. Each entry holds `node`, the step's path; `site`, the words that name an inline `call(...)` of a
+tool, or the map or loop that calls one (`null` for any other step); and `source`, what it calls:
+
+| `source.kind` | The step calls |
+|---|---|
+| `run` | A host tool or an MCP server's, `{group, tool}`: **yian can't tell yet which** |
+| `host`, `mcp`, `memory` | A tool, as in the hook's `call.source`. A memory's `input` is the name that the step's own flow gives it |
+| `module` | A tool module's, as in `call.source`, with the file's real `path`. Match it by `path` and `export`, as each file names its own aliases. A module that re-exports another's tool has its own `path` |
+| `flow` | A flow, `{flow, library}`. The entries after it under its path are that flow's own steps |
+| `builtin` | yian's `ask`, `sleep` or `take` |
+
+- **Don't pass over `run`.** It is a real call, and code that matches only `host`, `mcp` and
+  `module` lets it through. Match it by tool name: in any group and any server when `group` is
+  `null`, else in the group or server of that name. A check that must fail closed refuses each one
+  it can't rule out.
+- Pass the `tools` you gave `runFlow` or `advance`, and a `run` entry becomes `host` or `mcp`; no
+  server is opened for it. It stays `run` when `tools` has no such tool, and when a bare name could
+  be in a second place: in two groups (a set's group counts, and so does one tool in both), or in a
+  group while it is also a server's key. If your program changes that `tools` object after the run
+  started, the list follows the change and the run doesn't.
+- A tool that two groups share needs a rule for each group, as a step may name either one.
+- **Code isn't listed.** yian doesn't read what a CODE node's code does, so a step that imports a
+  module and calls its tool isn't listed, nor is what a listed tool, a memory's included, does when
+  it runs. A list with no tools in it doesn't mean the flow has no effects.
+- Agents aren't listed, nor the flows they grant: the hook is asked about each call their models
+  make, inside the granted flow too.
+- Prompts, conditions and a steer's `render:` call only yian's own functions, so they add nothing.
 
 ## Child flows
 
@@ -1914,7 +1976,8 @@ Whatever a flow, a model or a server says:
 Three things are yours to guard:
 
 - A TOOL node's call isn't checked, as the flow's author wrote it: a flow that calls
-  `{github: merge}` from a TOOL node runs it without asking `beforeToolCall`.
+  `{github: merge}` from a TOOL node runs it without asking `beforeToolCall`. `stepTools` lists such
+  calls (see [List what a flow's steps call](#list-what-a-flows-steps-call)).
 - What a server lists and answers reaches the model and the log as it is, so it may hold a secret or
   instructions of its own.
 - A stdio server runs as your program's user, outside any sandbox.

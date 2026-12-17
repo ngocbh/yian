@@ -1,17 +1,24 @@
 /**
  * Typedefs that name others more than once, level after level: few types, with a path to the
  * innermost one for each way down. A load looks at each type, not at each path, wherever the type
- * stands, and a message names such a type cut short.
+ * stands; a message names such a type cut short; and a JSON Schema or an `ask`'s answer fields,
+ * which do write a type out at each place, are refused past `YIAN_MAX_YAML_NODES` types.
  *
  * The steps of a load are counted, not timed: how often it reads a `Map`, as a record's fields are.
  */
 
 import { describe, expect, test } from "bun:test";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { flowFingerprint } from "../../src/compile/manifest.ts";
 import type { ComposedFlow } from "../../src/compose/build/pipeline.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
-import { BUILTIN } from "../../src/defaults.ts";
+import { BUILTIN, type Env } from "../../src/defaults.ts";
+import { checkInputs, inputSchema } from "../../src/flow_inputs.ts";
+import { VectorDBMemory } from "../../src/memory/vectordb.ts";
+import type { AgentNode } from "../../src/nodes/agent/node.ts";
+import { runFlow } from "../../src/run.ts";
 import { loadErrorAsync } from "../helpers/declarations.ts";
 import { NO_ENV } from "../helpers/run_state_fixtures.ts";
 
@@ -30,7 +37,7 @@ function flowOf(shape: string, levels: number, body: string): string {
   return `id: f\nname: f\ntypedefs:\n${nested("X", "int")}${nested("Y", "str")}  T: X${levels}\n  V: Y${levels}\n${body}`;
 }
 
-const load = (text: string): Promise<ComposedFlow> => loadFlow(text, { env: NO_ENV });
+const load = (text: string, env: Env = NO_ENV): Promise<ComposedFlow> => loadFlow(text, { env });
 
 /** How many times `run` reads a `Map`: a key, or all its entries. */
 async function mapReads(run: () => Promise<unknown>): Promise<number> {
@@ -135,5 +142,70 @@ describe.each(Object.keys(SHAPES))("typedefs that name others more than once: %s
     // At most two types, each cut as any other text of a failure.
     expect(message.length).toBeLessThan(2 * BUILTIN.maxFailureChars + 1000);
     expect(message).toMatch(/… \(\d+(\.\d+e\+\d+)? more characters\)/);
+  });
+});
+
+describe("a JSON Schema and an ask's answer fields write a type out at each place", () => {
+  const granted = (types: string) =>
+    `defs:\n  look:\n    description: Look.\n    input: ${types}\n    nodes: {}\n    output: !int 1\n` +
+    "nodes:\n  a: {kind: agent, prompt: Hi, tools: [look]}\noutput: ${a.output}\n";
+  const reply = "nodes:\n  a: {kind: agent, prompt: Hi, output: !T }\noutput: ${a.output}\n";
+  const asked = "nodes:\n  q: {kind: call, call: ask, input: {prompt: Hi}, output: !T }\noutput: ${q.output}\n";
+  /** The typedefs of `levels` records that name the one below twice; `T` is the last. */
+  const records = (levels: number, body: string, innermost = "{p: int, q: int}") =>
+    `id: f\nname: f\ntypedefs:\n  X0: ${innermost}\n` +
+    Array.from({ length: levels }, (_, i) => `  X${i + 1}: {p: X${i}, q: X${i}}\n`).join("") +
+    `  T: X${levels}\n${body}`;
+  const limited = (most: number): Env => (name) => (name === "YIAN_MAX_YAML_NODES" ? String(most) : NO_ENV(name));
+  const past = (most: number, what = "a JSON Schema") =>
+    `too many types for ${what}: more than ${most}, counting each value of a Literal, and each use of a typedef as a copy ` +
+    "(YIAN_MAX_YAML_NODES); type a part of it as `object`";
+
+  test("the largest schema within the limit is written out whole, each place under its own name", async () => {
+    // 14 levels are 2^16 - 1 types; 15 are past the limit.
+    const flow = await load(records(14, granted("{x: !T }")));
+    const { $defs } = (flow.compiled.nodes.get("a") as AgentNode).flowTools[0]!.parameters;
+    expect(Object.keys($defs as object)).toHaveLength(2 ** 15 - 1);
+    expect(Object.keys($defs as object)).toContain(`x${"_q".repeat(14)}`);
+  });
+
+  test.each([
+    ["one input", "{x: !T }", 15],
+    ["two inputs, each within it", "{x: !T , y: !T }", 14],
+    ["an input deeper than any schema could be written", "{x: !T }", 90],
+  ])("a flow whose inputs' schema is past the limit isn't granted: %s", async (_, inputs, levels) => {
+    const { message } = await loadErrorAsync(load(records(levels, granted(inputs))));
+    expect(message).toBe(`node 'a': flow \`look\` can't be a tool: ${past(100_000)}`);
+  });
+
+  test("an agent's reply and an ask's answer past the limit are refused at `output:`", async () => {
+    for (const [body, message] of [
+      [reply, `node 'a': this AGENT's \`output:\` holds ${past(254)}`],
+      [asked, `node 'q': this ask's \`output:\` holds ${past(254, "an answer schema")}`],
+    ] as const) {
+      const text = records(6, body); // 2^8 - 1 types
+      await load(text, limited(255));
+      const error = await loadErrorAsync(load(text, limited(254)));
+      expect(error.message).toBe(message);
+      expect(error.diagnostic.frames[0]!.range.startLine).toBe(text.split("\n").findIndex((line) => line.includes("output: !T")) + 1);
+      // X0 is 10: itself, `p` and its 3 values, `q`, its item and its 3 values.
+      const values = records(5, body, '{p: "Literal(a, b, c)", q: "list(Literal(a, b, c))"}');
+      await load(values, limited(2 ** 5 * 10 + 31));
+      expect((await loadErrorAsync(load(values, limited(2 ** 5 * 10 + 30)))).message).toContain("holds too many types for");
+    }
+  });
+
+  test("inputSchema names the input past the limit", async () => {
+    const flow = await load(records(90, "input: {n: !int , x: !T }\nnodes: {}\noutput: !int 1\n"));
+    expect(() => inputSchema(flow)).toThrow(`input 'x' has no JSON Schema: ${past(100_000)}`);
+  });
+
+  test("a memory whose items' schema is past the limit is refused before it opens", async () => {
+    const flow = await load(records(90, "input: {m: !VectorDBMemory(T) }\nnodes: {}\noutput: !int 1\n"));
+    const embedding = { provider: "openai", model: "small" };
+    const m = new VectorDBMemory({ path: join(tmpdir(), "never-opened.db"), embedding, embed: async () => [] });
+    const message = `memory \`m\`: its item type has no JSON Schema: ${past(100_000)}`;
+    expect(await checkInputs(flow, { m })).toEqual({ ok: false, errors: [{ input: "m", message }] });
+    await expect(runFlow(flow, { m }, { env: NO_ENV })).rejects.toThrow(message);
   });
 });

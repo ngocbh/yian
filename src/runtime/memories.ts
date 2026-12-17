@@ -251,6 +251,8 @@ async function openSessions(
  * @internal Return the memory inputs `inputs` binds to `MemoryBase` instances, in declaration
  * order, each with its input's memory type and item type. A run's intake (`hostInputs`) checked
  * them first, so each is a data property.
+ *
+ * @throws RangeError naming the input when its item type has no JSON Schema.
  */
 export function memoryBindings(params: readonly Parameter[], inputs: Readonly<Record<string, unknown>>): MemoryBinding[] {
   const bindings: MemoryBinding[] = [];
@@ -261,7 +263,14 @@ export function memoryBindings(params: readonly Parameter[], inputs: Readonly<Re
     if (!isMemory(instance)) continue;
     // A VectorDB store compares its item schema byte for byte, so a dict field keeps the open
     // schema stores already hold, and a dict of files, which an item may hold, isn't refused.
-    const itemType = typ.element === undefined ? null : typeToSchema(typ.element, { openDicts: true });
+    let itemType: JsonObject | null = null;
+    try {
+      if (typ.element !== undefined) itemType = typeToSchema(typ.element, { openDicts: true });
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+      const message = `memory \`${param.name}\`: its item type has no JSON Schema: ${error.message}`;
+      throw new YianRangeError(message, { cause: error });
+    }
     bindings.push({ input: param.name, instance, type: typ.memory, itemType });
   }
   return bindings;

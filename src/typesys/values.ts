@@ -1588,6 +1588,44 @@ export function isDictType(typ: Type | null | undefined): typ is Type & { readon
   return typ != null && typ.kind === ValueKind.OBJECT && typ.element !== undefined;
 }
 
+/** The types that stand right inside `typ`: its fields', its element and its members. */
+export function typeParts(typ: Type): readonly Type[] {
+  return [
+    ...(typ.fields?.values() ?? []),
+    ...(typ.element !== undefined ? [typ.element] : []),
+    ...(typ.members ?? []),
+  ];
+}
+
+/**
+ * Return why `types` can't be written out in `what`, such as `a JSON Schema`, or `null`: they hold
+ * more than `YIAN_MAX_YAML_NODES` types and `Literal` values, when a type counts at each place it
+ * stands, as a typedef named twice does. It looks at each type once.
+ *
+ * @param partsOf The types `what` writes inside one; by default all of them.
+ */
+export function tooManyTypes(
+  types: readonly Type[],
+  what: string,
+  partsOf: (typ: Type) => readonly Type[] = typeParts,
+): string | null {
+  const counts = new Map<Type, number>();
+  const count = (typ: Type): number => {
+    let found = counts.get(typ);
+    if (found === undefined) {
+      found = partsOf(typ).reduce((sum, part) => sum + count(part), 1 + (typ.tags?.size ?? 0));
+      counts.set(typ, found);
+    }
+    return found;
+  };
+  const limit = current().maxYamlNodes;
+  if (types.reduce((sum, typ) => sum + count(typ), 0) <= limit) return null;
+  return (
+    `too many types for ${what}: more than ${limit}, counting each value of a Literal, and each use ` +
+    "of a typedef as a copy (YIAN_MAX_YAML_NODES); type a part of it as `object`"
+  );
+}
+
 /**
  * Return how many record, dict and list levels a type nests.
  *
@@ -1604,11 +1642,7 @@ export function typeLevels(typ: Type): number {
   while (stack.length > 0) {
     const [node, expanded] = stack.pop()!;
     if (levels.has(node)) continue;
-    const children = [
-      ...(node.fields?.values() ?? []),
-      ...(node.element !== undefined ? [node.element] : []),
-      ...(node.members ?? []),
-    ];
+    const children = typeParts(node);
     if (!expanded) {
       stack.push([node, true]);
       for (const child of children) if (!levels.has(child)) stack.push([child, false]);

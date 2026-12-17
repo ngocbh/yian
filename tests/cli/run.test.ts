@@ -1374,6 +1374,31 @@ test("a piped line answers an ask with options", async () => {
   }
 });
 
+/** `ASK_FLOW` whose answer must fit `type`. */
+const typedAskFlow = (type: string) => ASK_FLOW.replace("output: !str", `output: !${type}`);
+
+test("an ask's typed answer is a choice or a value of its type, asked for again when it doesn't fit", async () => {
+  // Typed ahead, then Enter.
+  for (const keys of ["\r\rrevise\r", "\x1b[A\r"]) {
+    const choice = await typeOnTty(typedAskFlow("Literal(approve;revise)"), keys, "\r");
+    expect([choice.code, choice.stdout]).toEqual([0, "revise\n"]);
+    rmSync(join(tmp, "run.jsonl"));
+  }
+  const number = await typeOnTty(typedAskFlow("int"), "five", "\r", "\x155", "\r");
+  expect([number.code, number.stdout]).toEqual([0, "5\n"]);
+});
+
+test("a piped line that doesn't fit an ask's type stops the run, and a resume asks again", async () => {
+  const flow = file("flow.yaml", typedAskFlow("Literal(approve;revise)"));
+  const log = join(tmp, "run.jsonl");
+  const stopped = await runPiped([flow, "-q", "--log", log], "Approve\napprove\n");
+  expect(stopped.drawn).toEndWith("That line isn't a choice's text or number\n");
+  expect(stopped.stderr).toEndWith("\nrun cancelled\n");
+  expect([stopped.code, stopped.stdout]).toEqual([1, ""]);
+  const resumed = await runPiped(["--resume", log, "-q"], "approve\n");
+  expect([resumed.code, resumed.stdout]).toEqual([0, "approve\n"]);
+});
+
 test("a value for an inbox input is a usage error, as in chat", async () => {
   const flow =
     "id: f\nname: f\ninput:\n  messages: !Inbox(str)\nnodes:\n" +

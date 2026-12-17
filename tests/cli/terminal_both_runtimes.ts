@@ -23,8 +23,9 @@ import {
 } from "../../src/cli/terminal.ts";
 import { Parameter, ValueContract } from "../../src/nodes/contracts.ts";
 import { parseQuestions } from "../../src/nodes/tool/questions.ts";
-import { ToolContext } from "../../src/tools/context.ts";
+import { answering, ToolContext } from "../../src/tools/context.ts";
 import type { AskUserRequest } from "../../src/tools/registry.ts";
+import { builtinType } from "../../src/typesys/types.ts";
 import { inboxType, Type, ValueKind } from "../../src/typesys/values.ts";
 
 export const UP = "\x1b[A";
@@ -3846,6 +3847,394 @@ async function otherAndTextQuestionsFillARecordKeyedByHeader(): Promise<void> {
   ]);
 }
 
+/** The context of an `ask` whose answer must fit `type`. */
+function typed(type: Type): ToolContext {
+  return answering(toolContext(), type);
+}
+
+/** `type`, an `object` record whose fields, all required, are `fields`. */
+function record(fields: Readonly<Record<string, Type>>): Type {
+  return new Type({ kind: ValueKind.OBJECT, fields: new Map(Object.entries(fields)), required: new Set(Object.keys(fields)) });
+}
+
+const INT = Type.scalar(ValueKind.INTEGER);
+
+async function aLiteralAnswerIsAChoiceAmongItsTags(): Promise<void> {
+  const { input, output, terminal, view, exitHooks } = setup();
+  const answer = terminal.askUser(request({ question: "Approve?" }), typed(literal(["revise", "approve"])));
+  await tick();
+  assert.deepEqual(view().rows, [`? Approve? ${MENU_HELP}`, "   approve", "   revise"]);
+  input.write("yes" + ENTER);
+  await tick();
+  assert.deepEqual(view().rows, ["? Approve? yes", "   approve", "   revise", UNSELECTED]);
+  input.write(CTRL_U + "revise" + ENTER);
+  assert.equal(await answer, "revise");
+  assert.deepEqual(view().rows, ["? Approve? revise"]);
+  assertRestored(input, output, exitHooks);
+}
+
+async function anEnterAloneNeverAnswersALiteral(): Promise<void> {
+  let clock = 0;
+  const { input, terminal, view } = setup({ now: () => clock });
+  const asked = request({ question: "Approve?" });
+  const approval = typed(literal(["revise", "approve"]));
+  input.write(ENTER);
+  let answer = terminal.askUser(asked, approval);
+  await tick();
+  assert.deepEqual(view().rows, [`? Approve? ${MENU_HELP}`, "   approve", "   revise", UNSELECTED]);
+  clock += 1000;
+  input.write(ENTER);
+  await tick();
+  assert.equal(view().rows.at(-1), UNSELECTED);
+  input.write(UP + ENTER);
+  assert.equal(await answer, "revise");
+  // Typed ahead, a tag is selected, for an Enter pressed once it shows.
+  input.write("approve" + ENTER);
+  answer = terminal.askUser(asked, approval);
+  await tick();
+  assert.deepEqual(view().rows.slice(-4), ["? Approve? approve", " » approve", "   revise", ENTER_AGAIN]);
+  clock += 1000;
+  input.write(ENTER);
+  assert.equal(await answer, "approve");
+}
+
+async function aTypedAnswerThatDoesntFitShowsWhyAndIsAskedForAgain(): Promise<void> {
+  const small = new Type({ kind: ValueKind.INTEGER, bounds: [1n, 5n] });
+  for (const [type, label, wrong, error, right, value] of [
+    [INT, "(int)", "five", '"five" does not match declared type int', "5", 5n],
+    [small, "(int(1..5))", "9", "9 is outside inclusive int bounds (1, 5)", " 3 ", 3n],
+    [Type.scalar(ValueKind.NUMBER), "(float)", "", '"" does not match declared type float', "2.5", 2.5],
+    [BOOL, "(bool) yes or no", "maybe", '"maybe" does not match declared type bool', "yes", true],
+    [
+      Type.scalar(ValueKind.DATE),
+      "(date) e.g. 2026-05-21",
+      "May 21",
+      '"May 21" does not match declared type date: date must look like 2026-05-21',
+      "2026-05-21",
+      "2026-05-21",
+    ],
+    [LIST_STR, "(list(str)) Enter a JSON array", "a", "Invalid JSON at line 1, column 1: Expecting value", '["a"]', ["a"]],
+    [
+      COUNT_RECORD,
+      '({"count":int}) Enter a JSON object',
+      "{}",
+      '$["count"]: record missing required fields: ["count"]',
+      '{"count": 2}',
+      { count: 2n },
+    ],
+  ] as const) {
+    const { input, terminal, view } = setup();
+    const answer = terminal.askUser(request({ question: "Q?" }), typed(type));
+    input.write(wrong + ENTER);
+    await tick();
+    assert.deepEqual(view().rows, [`? Q? ${label} ${wrong}`.trimEnd(), error]);
+    input.write(CTRL_U + right + ENTER);
+    assert.deepEqual(await answer, value);
+    // Answered, it shows no hint of what to enter.
+    assert.deepEqual(view().rows, [`? Q? ${label.replace(/ Enter a JSON .*/, "")} ${right}`.trimEnd()]);
+  }
+}
+
+async function aTextAnswerIsAskedForAsAnUntypedOneIs(): Promise<void> {
+  for (const type of [STR, Type.scalar(ValueKind.ANY)]) {
+    const { input, terminal, view } = setup();
+    const answer = terminal.askUser(request({ question: "Q?" }), typed(type));
+    input.write("5" + ENTER);
+    assert.equal(await answer, "5");
+    assert.deepEqual(view().rows, ["? Q? 5"]);
+  }
+}
+
+async function eachQuestionsAnswerIsCheckedAgainstItsField(): Promise<void> {
+  const { input, terminal, view } = setup();
+  const rows = async (count: number) => (await tick(), view().rows.slice(-count));
+  const trip = record({
+    city: STR,
+    pace: literal(["slow", "fast"], { nullable: true }),
+    back: nullable(ValueKind.DATE),
+  });
+  const questions = parseQuestions([
+    { question: "Where?", header: "city" },
+    { question: "Pace?", header: "pace" },
+    { question: "Back on?", header: "back" },
+    { question: "Extra?", header: "extra" },
+  ]);
+  const answer = terminal.askUser(request({ questions }), typed(trip));
+  input.write("Rome" + ENTER);
+  assert.deepEqual(await rows(4), [`? Pace? ${MENU_HELP}`, "   fast", "   slow", "   Set null"]);
+  input.write(UP + ENTER);
+  assert.deepEqual(await rows(1), ["? Back on? (Optional(date)) e.g. 2026-05-21 or blank for null"]);
+  input.write("soon" + ENTER);
+  assert.deepEqual(await rows(1), ['"soon" does not match declared type date: date must look like 2026-05-21']);
+  input.write(CTRL_U + ENTER);
+  // A question the type has no field for is asked as an untyped one is.
+  assert.deepEqual(await rows(1), ["? Extra?"]);
+  input.write("no" + ENTER);
+  assert.deepEqual(await answer, { city: "Rome", pace: null, back: null, extra: "no" });
+}
+
+async function anOptionOrAnOwnAnswerThatDoesntFitItsFieldIsAskedForAgain(): Promise<void> {
+  const { input, terminal, view } = setup();
+  const rows = async (count: number) => (await tick(), view().rows.slice(-count));
+  const stay = record({ nights: INT, rooms: new Type({ kind: ValueKind.LIST_INTEGER, element: INT }) });
+  const questions = parseQuestions([
+    { question: "Nights?", header: "nights", options: [{ label: "2" }, { label: "a week" }] },
+    { question: "Rooms?", header: "rooms", options: [{ label: "1" }, { label: "2" }], multi_select: true },
+  ]);
+  const answer = terminal.askUser(request({ questions }), typed(stay));
+  const nights = [`? Nights? ${MENU_HELP}`, "   ○ 2", "   ○ a week", `   ○ ${OTHER}`];
+  input.write("a" + ENTER);
+  assert.deepEqual(await rows(6), ["? Nights? a week", '"a week" does not match declared type int', ...nights]);
+  input.write(UP + ENTER + "ten" + ENTER);
+  const refused = [`? Nights? ${OTHER}`, "✎ Your answer ten", '"ten" does not match declared type int'];
+  assert.deepEqual(await rows(7), [...refused, ...nights]);
+  input.write("2" + ENTER);
+  await tick();
+  const rooms = "1" + ENTER + "2" + ENTER + "other" + ENTER + ENTER;
+  input.write(rooms + "3x" + ENTER);
+  assert.ok((await rows(6))[0]!.startsWith('"3x" does not match declared type int'), view().rows.join("\n"));
+  input.write(rooms + "3" + ENTER);
+  assert.deepEqual(await answer, { nights: 2n, rooms: [1n, 2n, 3n] });
+}
+
+async function aQuestionsTypeSaysWhetherItTakesSeveralOptions(): Promise<void> {
+  const options = [{ label: "red" }, { label: "blue" }];
+  const any = Type.scalar(ValueKind.ANY);
+  const list = new Type({ kind: ValueKind.LIST_STRING, element: STR, nullable: true });
+  for (const [multi_select, type, keys, line, value] of [
+    // Each was asked again for ever: a text for a list, and a list for a text.
+    [false, LIST_STR, "blue" + ENTER + ENTER, "blue", ["blue"]],
+    [true, STR, "blue" + ENTER, "blue", "blue"],
+    // Without a type, the question says.
+    [true, any, "red" + ENTER + "blue" + ENTER + ENTER, "red,blue", ["red", "blue"]],
+    [false, any, "blue" + ENTER, "red,blue", "blue"],
+    [true, list, "set null" + ENTER + ENTER, "set null", null],
+  ] as const) {
+    const questions = parseQuestions([{ question: "Which?", header: "h", options, multi_select }]);
+    const at = setup();
+    const answer = at.terminal.askUser(request({ questions }), typed(record({ h: type })));
+    at.input.write(keys);
+    assert.deepEqual(await answer, { h: value });
+    const { terminal } = piped(`${line.replace("set", "Set")}\n`);
+    const own = type === any && !multi_select ? line : value;
+    assert.deepEqual(await terminal.askUser(request({ questions }), typed(record({ h: type }))), { h: own });
+  }
+}
+
+async function anOptionNamedAsTheRowForNullIsItsText(): Promise<void> {
+  const options = [{ label: "Set null" }, { label: "x" }];
+  const questions = parseQuestions([{ question: "Q?", header: "q", options }]);
+  const row = "Set null (leave empty)";
+  const tags = literal(["Set null", "x"], { nullable: true });
+  for (const [asked, type, at] of [
+    [questions, STR.replace({ nullable: true }), ["   ○ Set null", "   ○ x", `   ○ ${row}`, `   ○ ${OTHER}`]],
+    [parseQuestions([{ question: "Q?", header: "q" }]), tags, ["   Set null", "   x", `   ${row}`]],
+  ] as const) {
+    const ask = (terminal: Terminal) => terminal.askUser(request({ questions: asked }), typed(record({ q: type })));
+    for (const [keys, line, value] of [["set null", "Set null", "Set null"], ["set null (", row, null], [DOWN.repeat(3), "3", null]] as const) {
+      const { input, terminal, view } = setup();
+      const answer = ask(terminal);
+      await tick();
+      assert.deepEqual(view().rows.slice(-at.length), at);
+      input.write(keys + ENTER);
+      assert.deepEqual(await answer, { q: value }, keys);
+      assert.deepEqual(await ask(piped(`${line}\n`).terminal), { q: value }, line);
+    }
+  }
+  // What is written under Other is the text it is.
+  const { input, terminal } = setup();
+  const nullable = record({ q: STR.replace({ nullable: true }) });
+  const own = parseQuestions([{ question: "Q?", header: "q", options: [{ label: "x" }] }]);
+  const answer = terminal.askUser(request({ questions: own }), typed(nullable));
+  input.write("other" + ENTER + "Set null" + ENTER);
+  assert.deepEqual(await answer, { q: "Set null" });
+}
+
+async function noneOfTheOptionsIsAnEmptyList(): Promise<void> {
+  const questions = parseQuestions([{ question: "Rooms?", header: "r", options: [{ label: "one" }] }]);
+  const type = typed(record({ r: new Type({ kind: ValueKind.LIST_INTEGER, element: INT, nullable: true }) }));
+  const { input, terminal, view } = setup();
+  const answer = terminal.askUser(request({ questions }), type);
+  await tick();
+  assert.deepEqual(view().rows.slice(-4), ["   ○ one", "   ○ Set null", `   ○ ${OTHER}`, "   ○ None of these"]);
+  input.write("none" + ENTER + ENTER);
+  assert.deepEqual(await answer, { r: [] });
+  for (const line of ["None of these", "3"]) {
+    const { output, terminal } = piped(`${line}\n`);
+    assert.deepEqual(await terminal.askUser(request({ questions }), type), { r: [] });
+    assert.ok(output.text.includes("\n  1. one\n  2. Set null\n  3. None of these\nOptions by"), output.text);
+  }
+}
+
+const SIZES = [{ question: "Size?", header: "size" }, { question: "Count?", header: "count" }];
+/** Records of a small size and of a big one, and one with a field that SIZES doesn't ask for. */
+const SIZE_UNION = new Type({
+  kind: ValueKind.OBJECT,
+  members: [
+    record({ size: literal(["small"]), count: literal(["one"]) }),
+    record({ size: literal(["big"]), count: literal(["two"]) }),
+    record({ size: literal(["none"]), count: literal(["three"]), why: STR }),
+  ],
+});
+const pay = (kind: string, ref: Type) => record({ kind: literal([kind]), amount: INT, ref });
+/** Payments whose `ref` is a text in one record and a bool in the other, and one without. */
+const PAY_UNION = new Type({
+  kind: ValueKind.OBJECT,
+  members: [pay("refund", STR), pay("swap", BOOL), record({ kind: literal(["none"]) })],
+});
+const payForm = (...headers: string[]) => parseQuestions(headers.map((header) => ({ question: `${header}?`, header })));
+
+async function aFormsAnswersThatFitNoRecordOfAUnionAreAskedForAgain(): Promise<void> {
+  const { input, terminal, view } = setup();
+  // Asked before its record is known, a field whose types differ is a text.
+  const questions = payForm("ref", "kind", "amount");
+  const answer = terminal.askUser(request({ questions }), typed(PAY_UNION));
+  input.write("yes" + ENTER + "swap" + ENTER + "5" + ENTER);
+  await tick();
+  await tick();
+  const rows = view().rows;
+  assert.deepEqual(rows.slice(-3), ["", rule("Question 1 of 3 · ref"), "? ref?"]);
+  assert.equal(rows.at(-4), `These answers don't go together: "yes" does not match declared type bool`);
+  input.write("A1" + ENTER + "refund" + ENTER + "5" + ENTER);
+  assert.deepEqual(await answer, { ref: "A1", kind: "refund", amount: 5n });
+
+  // Where no record has the form's fields, no answer fits: the node says so, rather than a form without end.
+  const { terminal: odd } = piped("a\nb\n");
+  const both = new Type({ kind: ValueKind.OBJECT, members: [record({ a: STR }), record({ b: STR })] });
+  const given = await odd.askUser(request({ questions: parseQuestions(SIZES) }), typed(both));
+  assert.deepEqual(given, { size: "a", count: "b" });
+}
+
+async function eachAnswerOfAFormNarrowsTheRecordsOfItsUnion(): Promise<void> {
+  const { input, terminal, view } = setup();
+  const sized = terminal.askUser(request({ questions: parseQuestions(SIZES) }), typed(SIZE_UNION));
+  await tick();
+  // The third record has a field that the form doesn't ask for.
+  assert.deepEqual(view().rows.slice(-3), [`? Size? ${MENU_HELP}`, "   big", "   small"]);
+  input.write("small" + ENTER);
+  await tick();
+  assert.deepEqual(view().rows.slice(-2), [`? Count? ${MENU_HELP}`, "   one"]);
+  input.write("one" + ENTER);
+  assert.deepEqual(await sized, { size: "small", count: "one" });
+  for (const [line, value] of [["refund", "yes"], ["swap", true]] as const) {
+    const { terminal } = piped(`${line}\n5\nyes\n`);
+    const paid = await terminal.askUser(request({ questions: payForm("kind", "amount", "ref") }), typed(PAY_UNION));
+    assert.deepEqual(paid, { kind: line, amount: 5n, ref: value });
+  }
+  // A null that no record takes there leaves them all.
+  const loose = (kind: string, n: Type) =>
+    new Type({ kind: ValueKind.OBJECT, fields: new Map([["kind", literal([kind])], ["n", n]]), required: new Set(["kind"]) });
+  const union = new Type({ kind: ValueKind.OBJECT, members: [loose("a", INT), loose("b", INT)] });
+  const { terminal: odd, output } = piped("\na\n");
+  await assert.rejects(odd.askUser(request({ questions: payForm("n", "kind") }), typed(union)));
+  assert.ok(output.text.includes("These answers don't go together: "), output.text);
+}
+
+async function aMessageIsAskedForByItsName(): Promise<void> {
+  const message = builtinType("Message")!;
+  const { input, terminal, view } = setup();
+  const answer = terminal.askUser(request({ question: "Q?" }), typed(message));
+  await tick();
+  assert.deepEqual(view().rows, ["? Q? (Message) Enter a JSON object"]);
+  input.write('{"role": "user", "parts": [{"type": "text", "text": "hi"}]}' + ENTER);
+  assert.equal(((await answer) as { role: string }).role, "user");
+  const list = terminal.promptInputs([decl("log", new Type({ kind: ValueKind.LIST_OBJECT, element: message }))], {});
+  await tick();
+  assert.deepEqual(view().rows.slice(-1), ["? log (list(Message)) [optional] Enter a JSON array"]);
+  input.write(ENTER);
+  assert.deepEqual(await list, {});
+}
+
+async function optionsOfAFieldThatMayBeNullOfferNull(): Promise<void> {
+  const questions = parseQuestions([{ question: "Nights?", header: "n", options: [{ label: "2" }, { label: "4" }] }]);
+  const type = typed(record({ n: nullable(ValueKind.INTEGER) }));
+  const { input, terminal, view } = setup();
+  const ask = (): Promise<unknown> => terminal.askUser(request({ questions }), type);
+  let answer = ask();
+  await tick();
+  assert.deepEqual(view().rows.slice(-4), ["   ○ 2", "   ○ 4", "   ○ Set null", `   ○ ${OTHER}`]);
+  input.write("set null" + ENTER);
+  assert.deepEqual(await answer, { n: null });
+  answer = ask();
+  input.write("other" + ENTER + "7" + ENTER);
+  assert.deepEqual(await answer, { n: 7n });
+  for (const [line, value] of [["Set null", null], ["4", 4n], ["3", 3n]] as const) {
+    const { output, terminal } = piped(`${line}\n`);
+    assert.deepEqual(await terminal.askUser(request({ questions }), type), { n: value });
+    assert.ok(output.text.endsWith("\n  2\n  4\n  Set null\nAn option's text, or your own answer: \n"), output.text);
+  }
+}
+
+async function anOwnAnswerToARecordIsJson(): Promise<void> {
+  const questions = parseQuestions([{ question: "Who?", header: "who", options: [{ label: "me" }] }]);
+  const { input, terminal } = setup();
+  const answer = terminal.askUser(request({ questions }), typed(record({ who: COUNT_RECORD })));
+  input.write("me" + ENTER + "other" + ENTER + '{"count": 2}' + ENTER);
+  assert.deepEqual(await answer, { who: { count: 2n } });
+}
+
+async function eachQuestionsAnswerIsCheckedAgainstADictsValues(): Promise<void> {
+  const { input, terminal } = setup();
+  const questions = parseQuestions([{ question: "Tea?", header: "tea" }, { question: "Milk?", header: "milk" }]);
+  const answer = terminal.askUser(request({ questions }), typed(new Type({ kind: ValueKind.OBJECT, element: INT })));
+  input.write("x" + BACKSPACE + "2" + ENTER + "x" + ENTER + BACKSPACE + "3" + ENTER);
+  assert.deepEqual(await answer, { tea: 2n, milk: 3n });
+}
+
+async function aPipedLineAnswersATypedAsk(): Promise<void> {
+  const tags = literal(["revise", "approve"]);
+  for (const [type, line, value] of [
+    [tags, "approve ", "approve"],
+    [tags, "2", "revise"],
+    [INT, "5", 5n],
+    [BOOL, "yes", true],
+    [LIST_STR, '["a"]', ["a"]],
+    [LIST_STR, '["a",\t"b"]', ["a", "b"]],
+  ] as const) {
+    const { terminal } = piped(`${line}\nnext\n`);
+    assert.deepEqual(await terminal.askUser(request({ question: "Q?" }), typed(type)), value);
+    assert.equal(await terminal.askUser(request({ question: "And?" }), toolContext()), "next");
+  }
+  const questions = parseQuestions([
+    { question: "Nights?", header: "nights", options: [{ label: "2" }, { label: "4" }, { label: "6" }] },
+    { question: "Rooms?", header: "rooms", options: [{ label: "4" }], multi_select: true },
+  ]);
+  const type = record({ nights: INT, rooms: new Type({ kind: ValueKind.LIST_INTEGER, element: INT }) });
+  // Options that are numbers have none of their own: `3` is 3, not the third.
+  const { terminal } = piped("3\n4, 1\n2\n10\n");
+  assert.deepEqual(await terminal.askUser(request({ questions }), typed(type)), { nights: 3n, rooms: [4n, 1n] });
+  assert.equal(await terminal.askUser(request({ question: "Q?", options: ["8", "6"] }), typed(INT)), 2n);
+  assert.equal(await terminal.askUser(request({ question: "Q?" }), typed(literal(["2", "10"]))), "10");
+}
+
+async function aPipedLineThatDoesntFitStopsWithTheQuestionOpen(): Promise<void> {
+  const nights = { question: "Nights?", header: "n", options: [{ label: "2" }] };
+  const choices = "Q?\n  1. approve\n  2. revise\nA choice's text or number: \n";
+  for (const [asked, type, line, drawn] of [
+    [{ question: "Q?" }, literal(["revise", "approve"]), "Approve", `${choices}That line isn't a choice's text or number\n`],
+    [{ question: "Q?" }, literal(["2", "4", "6"]), "3", "A choice's text: \nThat line isn't a choice's text\n"],
+    [{ question: "Q?" }, INT, "five", 'Q? (int) \n"five" does not match declared type int\n'],
+    [{ question: "Q?" }, LIST_STR, "a", "Enter a JSON array \nInvalid JSON at line 1, column 1: Expecting value\n"],
+    [{ questions: parseQuestions([nights]) }, record({ n: INT }), "ten", 'own answer: \n"ten" does not match declared type int\n'],
+    [
+      { questions: parseQuestions([{ ...nights, multi_select: true }]) },
+      record({ n: new Type({ kind: ValueKind.LIST_INTEGER, element: INT }) }),
+      "2, ten",
+      'by commas: \n"ten" does not match declared type int\n',
+    ],
+    [{ question: "Q?" }, INT, `5${DOWN}`, "(int) \nThat line holds a key that isn't text\n"],
+    // Two answers that fit their questions, but no record of the union together.
+    [{ questions: payForm("ref", "kind", "amount") }, PAY_UNION, "yes\nswap\n5\nA1", `These answers don't go together: "yes" does not match declared type bool\n`],
+  ] as const) {
+    // The line after the wrong one would fit.
+    const { output, terminal, stops } = piped(`${line}\n5\n`);
+    assertStopped(await thrown(terminal.askUser(request(asked), typed(type))), "eof");
+    assert.ok(output.text.endsWith(drawn), output.text);
+    assert.deepEqual(stops, ["eof"]);
+    assertStopped(await thrown(terminal.askUser(request({ question: "And?" }), toolContext())), "closed");
+  }
+}
+
 async function aCheckboxTicksWhatIsTypedOrMovedToAndReturnsChoiceOrder(): Promise<void> {
   const { input, terminal, view } = setup({ columns: 120 });
   const ask = (...labels: string[]): Promise<unknown> => {
@@ -5234,6 +5623,26 @@ export const SCENARIOS: Readonly<Record<string, () => Promise<void>>> = {
   "a question set shows the panel and a rule per question": aQuestionSetShowsThePanelAndARulePerQuestion,
   "a single select shows descriptions and returns the bare label": aSingleSelectShowsDescriptionsAndReturnsTheBareLabel,
   "Other and text questions fill a record keyed by header": otherAndTextQuestionsFillARecordKeyedByHeader,
+  "a Literal answer is a choice among its tags": aLiteralAnswerIsAChoiceAmongItsTags,
+  "an Enter alone never answers a Literal": anEnterAloneNeverAnswersALiteral,
+  "a typed answer that doesn't fit shows why and is asked for again":
+    aTypedAnswerThatDoesntFitShowsWhyAndIsAskedForAgain,
+  "a text answer is asked for as an untyped one is": aTextAnswerIsAskedForAsAnUntypedOneIs,
+  "each question's answer is checked against its field": eachQuestionsAnswerIsCheckedAgainstItsField,
+  "an option or an own answer that doesn't fit its field is asked for again":
+    anOptionOrAnOwnAnswerThatDoesntFitItsFieldIsAskedForAgain,
+  "a question's type says whether it takes several options": aQuestionsTypeSaysWhetherItTakesSeveralOptions,
+  "options of a field that may be null offer null": optionsOfAFieldThatMayBeNullOfferNull,
+  "an option named as the row for null is its text": anOptionNamedAsTheRowForNullIsItsText,
+  "none of the options is an empty list": noneOfTheOptionsIsAnEmptyList,
+  "each answer of a form narrows the records of its union": eachAnswerOfAFormNarrowsTheRecordsOfItsUnion,
+  "a form's answers that fit no record of a union are asked for again":
+    aFormsAnswersThatFitNoRecordOfAUnionAreAskedForAgain,
+  "a Message is asked for by its name": aMessageIsAskedForByItsName,
+  "an own answer to a record is JSON": anOwnAnswerToARecordIsJson,
+  "each question's answer is checked against a dict's values": eachQuestionsAnswerIsCheckedAgainstADictsValues,
+  "a piped line answers a typed ask": aPipedLineAnswersATypedAsk,
+  "a piped line that doesn't fit stops with the question open": aPipedLineThatDoesntFitStopsWithTheQuestionOpen,
   "a checkbox ticks what is typed or moved to and returns choice order":
     aCheckboxTicksWhatIsTypedOrMovedToAndReturnsChoiceOrder,
   "a checkbox never answers with what isn't ticked": aCheckboxNeverAnswersWithWhatIsntTicked,

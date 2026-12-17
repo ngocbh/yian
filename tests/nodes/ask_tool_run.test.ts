@@ -16,11 +16,13 @@ import { loadFlow } from "../../src/compose/loader.ts";
 import { ScriptedModel } from "../../src/llm/testing.ts";
 import { virtualScheduler } from "../../src/platform.ts";
 import { advance, type RunFlowOptions, runFlow } from "../../src/run.ts";
-import { pending } from "../../src/tools/context.ts";
+import { answerTypeOf, pending, type ToolContext } from "../../src/tools/context.ts";
+import { FunctionTool } from "../../src/tools/function_tools.ts";
 import type { AskRequest } from "../../src/tools/registry.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import { rejected, serving, textReply } from "../helpers/run_state_fixtures.ts";
 import { YianRangeError } from "../../src/typesys/errors.ts";
+import { canonicalTypeLabel } from "../../src/typesys/values.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "yian-ask-tool-run-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -185,6 +187,37 @@ output: \${approve.output}
       extra: {},
     },
   ]);
+});
+
+test("an ask's call has the type its answer must fit, null apart, off the context that its handler gets", async () => {
+  const seen: [string, string | null][] = [];
+  const note = (ctx: ToolContext) => {
+    const type = answerTypeOf(ctx);
+    seen.push([ctx.node, type === null ? null : canonicalTypeLabel(type)]);
+    // A host may log its context: a bound is a BigInt, which JSON has no form for.
+    expect(JSON.stringify(ctx)).not.toContain("nswer");
+    return ctx.node === "typed" ? 3 : "x";
+  };
+  const flow = `
+id: gate
+name: gate
+nodes:
+  typed: {kind: call, call: ask, input: {prompt: How many?}, output: !Optional(int(1..5))}
+  free: {kind: call, call: ask, depends_on: [typed], input: {prompt: Anything?}}
+  other: {kind: call, call: other, depends_on: [free], output: !str}
+output: \${typed.output}
+`;
+  const other = new FunctionTool({
+    name: "other",
+    description: "Another tool.",
+    parametersJsonSchema: { type: "object", properties: {} },
+    execute: (_args, ctx) => note(ctx),
+  });
+  const ask = (_request: AskRequest, ctx: ToolContext) => note(ctx);
+  const result = await run(flow, { log: freshLog(), tools: { ask, other } });
+
+  expect(result.status).toBe("succeeded");
+  expect(seen).toEqual([["typed", "int(1..5)"], ["free", null], ["other", null]]);
 });
 
 test("an inline null answer is an ordinary output", async () => {

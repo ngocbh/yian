@@ -33,6 +33,7 @@ import {
   quoteAsJson,
   renderValuePath,
   toHost,
+  type Type,
   TypeCheckError,
   type Value,
   type ValueRecord,
@@ -40,6 +41,7 @@ import {
 } from "../typesys/values.ts";
 import { BACKGROUND_TOOL_NAMES } from "./background.ts";
 import {
+  answering,
   ASK,
   ASK_USER,
   type BackgroundCallsContext,
@@ -169,6 +171,8 @@ export interface InvokeOptions {
   background?: BackgroundContext | null;
   /** The agent's background calls, `ToolContext.backgroundCalls`. Absent, `null`. */
   backgroundCalls?: BackgroundCallsContext | null;
+  /** @internal The type a TOOL `ask`'s answer must fit, `answerTypeOf` of its context. Absent, `null`. */
+  answerType?: Type | null;
 }
 
 /** A tool by name: a top-level tool (`group: null`), or the tool `name` of group `group`. */
@@ -1459,7 +1463,7 @@ export class ToolSet {
   /** The context of a call of the tool named `toolId` with `options`, as `invoke` describes it. */
   private contextOf(toolId: string, options: InvokeOptions = {}): ToolContext {
     const node = options.node ?? "";
-    return new ToolContext({
+    const ctx = new ToolContext({
       // Without a run and a node nothing makes two calls the same call, so each gets its own id.
       callId: options.callId ?? (this.boundRunId && node ? toolCallId(this.boundRunId, node) : defaultRunId()),
       attempt: options.attempt ?? 1,
@@ -1473,6 +1477,7 @@ export class ToolSet {
       background: options.background,
       backgroundCalls: options.backgroundCalls,
     });
+    return answering(ctx, options.answerType ?? null);
   }
 
   /**

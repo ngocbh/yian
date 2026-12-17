@@ -273,6 +273,10 @@ output: ${plan.output}
 waits for them there, so `timeout:` has no effect in it. A host's handler may hold the question
 instead; then the run waits until the host answers it (see [Embedding yian](/embedding/)).
 
+At the terminal you answer by the type in `output:`. A `Literal` is a choice among its tags, a list
+or a record is typed as JSON, and a number, a `bool` (`yes` or `no`) or a date as text. An answer
+that doesn't fit prints why, and you are asked again.
+
 An agent can also ask a person, only when its model chooses to, through the `ask_user` tool (see
 [Agents](/agents/)).
 

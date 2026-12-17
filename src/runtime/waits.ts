@@ -172,9 +172,15 @@ export class WaitsState {
   readonly stops = new Map<string, StopState>();
   /**
    * The seq of the last pickup: a take waits, a waiting take is answered or times out, an inline
-   * take commits, or a withdraw reopens a take. It ends a turn; `null` before any.
+   * take commits, or a withdraw reopens a take. It ends a turn; `null` before any. An inline take's
+   * is the first send it took since the last reply, as if the take had been waiting for it.
    */
   lastPickup: number | null = null;
+  /**
+   * The seq at which the last reply ended: the last settled node that had called a model or was cut.
+   * `null` once a take has read something, until a reply ends: a turn is at work. 0 before any turn.
+   */
+  lastReply: number | null = 0;
   /**
    * The wire kind of the last frontier record (start, wake, wait, resume, stop, run_waiting,
    * outcome); `null` before any.
@@ -205,6 +211,7 @@ export class WaitsState {
       interrupts: [...this.interrupts],
       stops: [...this.stops],
       lastPickup: this.lastPickup,
+      lastReply: this.lastReply,
       lastFrontier: this.lastFrontier,
       inputsCommitted: this._inputsCommitted,
       lastWoken: [...this._lastWoken],
@@ -226,7 +233,7 @@ export class WaitsState {
     const keys = Object.keys(json);
     if (keys.length !== WAITS_JSON_KEYS.length || !WAITS_JSON_KEYS.every((key) => json[key] !== undefined)) {
       throw new YianRangeError(
-        "waits JSON must hold exactly waiting, calls, inboxes, interrupts, stops, lastPickup, lastFrontier, inputsCommitted, lastWoken, pendingTakes, replies, honored and interruptInboxes",
+        "waits JSON must hold exactly waiting, calls, inboxes, interrupts, stops, lastPickup, lastReply, lastFrontier, inputsCommitted, lastWoken, pendingTakes, replies, honored and interruptInboxes",
       );
     }
     const w = new WaitsState();
@@ -235,9 +242,8 @@ export class WaitsState {
     for (const [name, inbox] of entries(json, "inboxes")) w.inboxes.set(name, inboxFromJson(inbox, `inboxes ${reprText(name)}`));
     for (const [node, seq] of entries(json, "interrupts")) w.interrupts.set(node, int(seq, `interrupts ${reprText(node)}`));
     for (const [name, stop] of entries(json, "stops")) w.stops.set(name, stopFromJson(stop, `stops ${reprText(name)}`));
-    const lastPickup = json.lastPickup === null ? null : intOrNull(json.lastPickup);
-    if (lastPickup === null && json.lastPickup !== null) throw new YianRangeError("waits JSON lastPickup must be an integer or null");
-    w.lastPickup = lastPickup;
+    w.lastPickup = seqOrNull(json.lastPickup, "lastPickup");
+    w.lastReply = seqOrNull(json.lastReply, "lastReply");
     if (json.lastFrontier !== null && typeof json.lastFrontier !== "string") {
       throw new YianRangeError("waits JSON lastFrontier must be a string or null");
     }
@@ -268,6 +274,7 @@ const WAITS_JSON_KEYS = [
   "interrupts",
   "stops",
   "lastPickup",
+  "lastReply",
   "lastFrontier",
   "inputsCommitted",
   "lastWoken",
@@ -292,6 +299,13 @@ export function intOrNull(value: unknown): number | null {
 function int(value: unknown, label: string): number {
   const n = intOrNull(value);
   if (n === null) throw new YianRangeError(`waits JSON ${label} must be an integer`);
+  return n;
+}
+
+/** Return the int or null `value` as a number or null. @throws RangeError naming `label` when it is neither. */
+function seqOrNull(value: unknown, label: string): number | null {
+  const n = intOrNull(value);
+  if (n === null && value !== null) throw new YianRangeError(`waits JSON ${label} must be an integer or null`);
   return n;
 }
 
@@ -425,6 +439,7 @@ export interface WaitsJson {
   readonly interrupts: readonly (readonly [string, number])[];
   readonly stops: readonly (readonly [string, StopState])[];
   readonly lastPickup: number | null;
+  readonly lastReply: number | null;
   readonly lastFrontier: string | null;
   readonly inputsCommitted: boolean;
   readonly lastWoken: readonly (readonly [string, number])[];
@@ -584,7 +599,12 @@ function applyCommit(w: WaitsState, seq: number, record: PoolCommitRecord): void
     const waited = nodeCalls(w, record.nodeId).find((call) => call.tool === "take");
     if (waited !== undefined) giveBack(w, waited, record.take.events);
     // An inline take is a pickup from the inbox; a waited take's commit isn't (its wait or answer was).
-    else if (!again) pickup(w, seq);
+    else if (!again) {
+      const { events } = record.take;
+      const since = w.lastReply ?? seq;
+      pickup(w, events.find((event) => event > since) ?? seq);
+      if (events.length > 0) w.lastReply = null;
+    }
     return;
   }
   if (!record.key.startsWith(SEND_PREFIX)) return;
@@ -603,7 +623,10 @@ function assign(w: WaitsState, name: string, seq: number, at: number, standing?:
   const take = takeId === undefined ? undefined : w.calls.get(takeId);
   if (take === undefined) return false;
   // Answering a waiting take is a pickup; a second event for an answered `take: all` isn't.
-  if (take.state === "open") pickup(w, at, standing ?? stopsOver(w, [seq], takeInboxes(take.inbox!)).names);
+  if (take.state === "open") {
+    pickup(w, at, standing ?? stopsOver(w, [seq], takeInboxes(take.inbox!)).names);
+    w.lastReply = null;
+  }
   hold(take, seq, name);
   take.state = "answered";
   if (take.mode === "one") stopAbsorbing(w, take);
@@ -981,6 +1004,7 @@ function settle(w: WaitsState, nodeId: string, seq: number): void {
   }
   w.waiting.delete(nodeId);
   w._lastWoken.delete(nodeId);
+  if (w._replies.has(nodeId) || w._honored.has(nodeId)) w.lastReply = seq;
   const take = w._pendingTakes.get(nodeId);
   w._pendingTakes.delete(nodeId);
   if (take !== undefined) reoffer(w, takeInboxes(take.inbox), seq);

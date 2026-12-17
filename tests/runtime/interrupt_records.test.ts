@@ -685,6 +685,38 @@ describe("stops", () => {
     expect([w.stops.has("msgs"), w.lastPickup]).toEqual([false, records.length - 1]);
   });
 
+  // 2 reply starts, 3 its model call, 4 x, 5 reply succeeds, then the sends of the case, and t's take reads them all
+  test.each<[string, number, number]>([
+    ["what waited behind the reply counts from the commit", 0, 7],
+    ["the first send since the reply ended", 1, 6],
+    ["the first of several", 2, 6],
+  ])("an inline take's pickup: %s", (_, sends, pickup) => {
+    const behind = [new NodeStartedRecord("reply"), modelCall("reply", 1), send("msgs", "x"), new NodeSucceededRecord("reply", 1)];
+    const since = Array.from({ length: sends }, () => send("msgs", "y"));
+    const events = [4, ...since.map((_, index) => 6 + index)];
+    const w = fold(...START, ...behind, ...since, new NodeStartedRecord("t"), takeCommit("t", events));
+    expect(w.lastPickup).toBe(pickup);
+  });
+
+  // 2 heard starts, 3 its take reads x (assigned at 2 when it waits), then the case's records
+  test.each<[string, RunRecord[], number | null]>([
+    ["0 before any turn", [], 0],
+    ["0 once a take read nothing", [new NodeStartedRecord("heard"), takeCommit("heard", [])], 0],
+    ["null once an inline take read a send", [send("msgs", "x"), new NodeStartedRecord("heard"), takeCommit("heard", [2])], null],
+    ["null once a send answered a waiting take", [takeWait("heard", "all"), send("msgs", "x")], null],
+    ["where an agent that called a model ended", [new NodeStartedRecord("reply"), modelCall("reply", 1), new NodeSucceededRecord("reply", 1)], 4],
+    ["where one cut before that ended", [new NodeStartedRecord("reply"), stop("msgs", ["reply"]), honor("reply", 1, 3), new NodeSucceededRecord("reply", 1)], 5],
+    ["not where another node ended", [new NodeStartedRecord("code"), new NodeSucceededRecord("code", 1)], 0],
+  ])("the last reply's end: %s", (_, records, lastReply) => {
+    expect(fold(...START, ...records).lastReply).toBe(lastReply);
+  });
+
+  test("an inline take's pickup is never before the last one", () => {
+    // 2 x, 3 heard waits on another inbox: a pickup; then t reads x
+    const w = fold(...START, send("msgs", "x"), takeWait("heard", "one", "other"), new NodeStartedRecord("t"), takeCommit("t", [2]));
+    expect(w.lastPickup).toBe(3);
+  });
+
   test.each<[string, RunRecord[], RunRecord[]]>([
     // 2 take, 3 x -> heard, 4 woken, 5 Stop, 6 heard's take commit
     ["a waited take's own commit", [takeWait("heard", "one"), send("msgs", "x"), new NodeWokenRecord("heard")], [takeCommit("heard", [3])]],
@@ -735,6 +767,7 @@ describe("stops", () => {
       expect(() => WaitsState.fromJSON({ ...w.toJSON(), stops: [["msgs", entry]] } as never)).toThrow(/stops 'msgs' must be a stop/);
     }
     expect(() => WaitsState.fromJSON({ ...w.toJSON(), lastPickup: "2" } as never)).toThrow(/lastPickup must be an integer or null/);
+    expect(() => WaitsState.fromJSON({ ...w.toJSON(), lastReply: "2" } as never)).toThrow(/lastReply must be an integer or null/);
   });
 });
 

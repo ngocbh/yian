@@ -1852,7 +1852,7 @@ export interface PrepareInterruptOptions {
  * interrupt, or running after honoring one). With no reader it names none and only records the
  * Stop, which the first reader to open the inbox before the next pickup honors. With `until:
  * "now"` it cuts only the readers it names, and with none to name nothing is recorded. With
- * `seen`, a pickup recorded after that seq means the turn the host meant is over: it cuts only
+ * `seen`, a pickup after that seq (`pickedUpSince`) means the turn the host meant is over: it cuts only
  * that turn's readers (started by `seen`), as `until: "now"` does, and with none nothing is
  * recorded. The record closes the named nodes' open calls, and a waiting node's released calls (`interrupted`, `interruptedCalls`); a closed inbox can still be interrupted,
  * since a reply may still run on what it already read. With `cancelBackground` it also cancels
@@ -1922,7 +1922,7 @@ function runningReaders(state: RunState, running: readonly string[] | null): rea
   return running ?? [...state.inFlight].filter((nodeId) => state.flow.nodes.get(nodeId)?.readsSteerInbox === true);
 }
 
-/** Whether a pickup was recorded after `seen`, the seq the host had seen: the turn it meant is over. */
+/** Whether a pickup came after `seen` (`WaitsState.lastPickup`), the seq the host had seen: the turn it meant is over. */
 export function pickedUpSince(state: RunState, seen: number | null): boolean {
   const last = state.waits.lastPickup;
   return seen !== null && last !== null && last > seen;

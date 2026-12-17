@@ -1045,11 +1045,12 @@ your view hasn't shown yet and `seen` is before. A message sent after the interr
 its own, so a host that holds such messages sends them after it.
 
 Pass `seen`, the seq of the last record your view showed when the person pressed Stop. When a take
-was recorded after it, the turn they meant is over: only its agents still reading the inbox (those
-started by `seen`) are cut, and with none, nothing is, and `turnOver` is `true`. A turn the person's
-own message started counts as seen: pass a `seen` at or after that send. Without `seen`,
-`interrupt` stops the turn current when it lands, which may already be the next one, answering a
-message the person queued.
+picked messages up after it, the turn they meant is over: only its agents still reading the inbox
+(those started by `seen`) are cut, and with none, nothing is, and `turnOver` is `true`. A turn the
+person's own message started counts as seen: pass a `seen` at or after that send. A message that
+waited behind a reply, or behind a turn with none, is picked up by the take that reads it, any other
+as it is sent. Without `seen`, `interrupt` stops the turn current when it lands, which may already be
+the next one, answering a message the person queued.
 
 With `until: "now"`, `interrupt` stops only the agents reading the inbox now. An agent that
 starts reading it later isn't stopped, and with none reading it, nothing is appended. When your

@@ -34,6 +34,7 @@ import {
   decodeRecord,
   InterruptedRecord,
   JsonlRunLog,
+  NodeStartedRecord,
   NodeStepRecord,
   NodeSucceededRecord,
   PoolCommitRecord,
@@ -1628,4 +1629,99 @@ test("a log an older yian wrote, whose take read past the Stop, goes on as it di
   expect((await advance(options)).status).toBe("waiting");
   expect(turnsAt(log)).toBe("[uno tres] cut");
   expectFoldIsReplay(flow, log);
+});
+
+const starts = (id: string) => (record: RunRecord) => record instanceof NodeStartedRecord && record.nodeId === id;
+const ends = (id: string) => (record: RunRecord) => record instanceof NodeSucceededRecord && record.nodeId === id;
+const replied = ends("chat#0/reply");
+const took = (record: RunRecord) => record instanceof PoolCommitRecord && record.take !== null && record.nodeId === "chat#1/heard";
+
+test.each<[string, number, boolean, string]>([
+  ["at the person's own send, it stops the turn that send started", 0, false, "[uno] answered, [dos] cut"],
+  ["before it, the turn is over", -1, true, "[uno] answered, [dos] answered"],
+])("an interrupt after a take read a message already there, with `seen` %s", async (_, before, turnOver, turns) => {
+  const { log, options } = await atTake(turnsFlow());
+  await act(log, "uno");
+  await crashAt(log, replied, () => advance(options));
+  const dos = await send(log, "m", "dos", { env });
+  await crashAt(log, took, () => advance(options));
+  expect((await interrupt(log, "m", { env, seen: dos + before })).turnOver).toBe(turnOver);
+  expect((await advance(options)).status).toBe("waiting");
+  expect(turnsAt(log)).toBe(turns);
+});
+
+/** `turnsFlow(["m", "q"])` with the nodes `first`, then the `reply`. */
+const turnsAfter = (first: string, reply: string) => turnsFlow(["m", "q"]).replace("\n      reply:", `${first}\n      reply:${reply}`);
+const UNNAMED = turnsAfter(
+  `
+      name:
+        kind: agent
+        prompt: "name \${got}"
+        input: {got: "\${[e.event for e in heard.output.events]}"}`,
+  `
+        depends_on: [name]`,
+);
+const UNANSWERED = turnsAfter(
+  `
+      route:
+        kind: case
+        cases:
+          - when: \${[e.event for e in heard.output.events] != ["uno"]}
+            then: reply`,
+  "",
+);
+
+/** What "dos" waits behind: the flow, the record of the turn of "uno" after which the steps are done, and what becomes of "uno". */
+const QUEUED_BEHIND: [string, string, (record: RunRecord) => boolean, string, string][] = [
+  ["a reply", turnsFlow(["m", "q"]), (record) => record instanceof NodeStepRecord && record.nodeId === "chat#0/reply", "q:dos", "answered"],
+  ["a reply cut before it called a model", turnsFlow(["m", "q"]), starts("chat#0/reply"), "Esc q:dos", "cut"],
+  ["such a reply, after another agent of its turn ended", UNNAMED, ends("chat#0/name"), "Esc q:dos", "cut"],
+  ["a turn with no agent", UNANSWERED, ends("chat#0/heard"), "q:dos", "-"],
+];
+
+test.each(QUEUED_BEHIND)("an interrupt whose `seen` is a message queued behind %s doesn't stop the turn it starts", async (_, text, at, steps, uno) => {
+  const { log, options } = await atTake(text);
+  await act(log, "uno");
+  await crashAt(log, at, () => advance(options));
+  for (const step of steps.split(" ")) await act(log, step);
+  await crashAt(log, took, () => advance(options));
+  expect((await interrupt(log, "m", { env, seen: said(log).at(-1)!.seq })).turnOver).toBe(true);
+  expect((await advance(options)).status).toBe("waiting");
+  expect(turnsAt(log)).toBe(`[uno] ${uno}, [dos] answered`);
+});
+
+/**
+ * Run a turn for `uno`, live; send `dos` as its reply ends, before the next take; and call `press`
+ * `point` records after the one `from` is true for. Returns the log and the record pressed at.
+ */
+async function pressBetween(from: (record: RunRecord) => boolean, point: number, press: (log: string) => Promise<unknown>) {
+  const { log, options, model } = await atTake(turnsFlow());
+  await act(log, "uno");
+  const live = new LiveChannel();
+  const acts: Promise<unknown>[] = [];
+  let at = Infinity;
+  let pressed = "";
+  live.subscribe((frame) => {
+    if (frame.type !== "record") return;
+    const { kind, record } = decodeRecord(frame.line);
+    if (replied(record)) acts.push(act(log, "dos"));
+    if (at === Infinity && from(record)) at = frame.seq + point;
+    if (frame.seq !== at) return;
+    pressed = `${kind}${"nodeId" in record ? `:${record.nodeId}` : ""}`;
+    acts.push(press(log));
+  });
+  expect((await advance({ ...options, live })).status).toBe("waiting");
+  await Promise.all(acts);
+  return { log, pressed, model };
+}
+
+test("live, an interrupt with `seen` at the person's own send stops its turn, at any record from the take's commit to the reply's start", async () => {
+  const pressed: string[] = [];
+  for (let point = 0; point < 3; point++) {
+    const run = await pressBetween(took, point, (log) => interrupt(log, "m", { env, seen: said(log).at(-1)!.seq }));
+    expect(turnsAt(run.log), run.pressed).toBe("[uno] answered, [dos] cut");
+    expect(run.model.requests).toHaveLength(1);
+    pressed.push(run.pressed);
+  }
+  expect(pressed).toEqual(["pool_commit:chat#1/heard", "node_succeeded:chat#1/heard", "node_started:chat#1/reply"]);
 });

@@ -565,7 +565,7 @@ test("a run says the stop it is at, not an earlier one, and none once it ended",
     expect(inspectRun(rig.log).stop).toEqual({ reason: "callback", connection: null, code: null, memory: null });
     await lostAtStart(rig, options);
     expect(inspectRun(rig.log).stop).toEqual({ reason: "connection", connection: "work", code: "provider.connection_missing", memory: null });
-    await (how === "cancelled" ? cancel(rig.log, { env: rig.env }) : advance(options));
+    await (how === "cancelled" ? cancel(rig.log) : advance(options));
     expect(inspectRun(rig.log)).toMatchObject({ status: how, stop: null });
   }
 });

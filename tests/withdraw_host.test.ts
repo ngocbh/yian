@@ -124,7 +124,7 @@ test("refusals: ended, unknown_inbox; TypeError for a non-string inbox; RunBusyE
   } finally {
     holder.release();
   }
-  await cancel(log, { env });
+  await cancel(log);
   const ended = (await rejected(withdraw(log, "m", { env }))) as DeliveryRefused;
   expect(ended.reason).toBe("ended");
 });

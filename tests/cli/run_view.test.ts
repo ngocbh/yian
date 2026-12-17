@@ -193,7 +193,7 @@ describe("a run's progress", () => {
     await send(log, "said", action, { env, by: { kind: "user", name: "the user" } });
     await interrupt(log, "m", { env, by: { kind: "user", name: "the user", run: "3a9151970cde41b29fe8899b7b857563" } });
     await close(log, "m", { env, by: { kind: "run", name: "review r1", run: "chat-r1" } });
-    await cancel(log, { env, by: { kind: "host", name: "daemon" } });
+    await cancel(log, { by: { kind: "host", name: "daemon" } });
     const progress = new RunProgress(log, () => 60, COLOR, NO_ENV);
     const { lines } = progress.rows(0);
     expect(shown(lines)).toEqual([

@@ -1450,15 +1450,13 @@ function refuseRemovedOptions(options: object, takesMemory = false): void {
 }
 
 /**
- * Refuse `env` given to a function that only reads a run's log: it reads the log under the `YIAN_*`
- * values the run recorded, and nothing else of an environment.
+ * Refuse `env` given to a function that takes none, as `why` says. One that only reads a run's log reads it
+ * under the `YIAN_*` values the run recorded, and nothing else of an environment.
  *
  * @throws RangeError when `options` holds it.
  */
-function refuseEnv(options: object): void {
-  if (Object.hasOwn(options, "env")) {
-    throw new YianRangeError("env was removed here: a log is read under the YIAN_* values its run recorded; drop the option");
-  }
+function refuseEnv(options: object, why = "a log is read under the YIAN_* values its run recorded"): void {
+  if (Object.hasOwn(options, "env")) throw new YianRangeError(`env was removed here: ${why}; drop the option`);
 }
 
 /**
@@ -2916,7 +2914,7 @@ export interface DeliveryOptions {
   by?: Author | null;
   /**
    * As `advance`'s `env`: the environment the call reads `YIAN_*` values from, which must be the
-   * ones the run recorded (default `processEnv`).
+   * ones the run recorded (default `processEnv`). `cancel` takes none (`CancelOptions`).
    */
   env?: Env | null;
   /**
@@ -2927,6 +2925,15 @@ export interface DeliveryOptions {
   codeRoot?: string | null;
   /** The flow of a run built in code (`RunStarted` recorded no flow files), as `advance`'s. */
   flow?: ComposedFlow | null;
+}
+
+/** The options of `cancel`: `DeliveryOptions` without `env`. */
+export interface CancelOptions extends Omit<DeliveryOptions, "env"> {
+  /**
+   * Refused: a run is cancelled whatever the `YIAN_*` values are. It is named so that another call's
+   * options, passed on whole, don't compile.
+   */
+  env?: never;
 }
 
 /** The options of `send`: `DeliveryOptions`, and the send's idempotency key. */
@@ -2954,7 +2961,10 @@ interface Delivered {
 interface DeliverHow {
   /** Sees the state just before the delivery, synchronously, when there is one. */
   before?: (state: RunState) => void;
-  /** Delivers from the opened log alone, when no state of the run is kept. */
+  /**
+   * Delivers from the opened log alone, when no state of the run is kept. Such a delivery needs neither the
+   * run's flow nor its `YIAN_*` values, and takes no `env`.
+   */
   fromRecords?: (authority: JsonlRunLog, by: Author | null) => Delivered;
   /** Try a busy lock once, for a caller that waits and tries the whole delivery again itself. */
   tryOnce?: boolean;
@@ -2970,7 +2980,8 @@ interface DeliverHow {
  * the log replayed, as `advance` does. A refused delivery keeps the entry. `options.by` is checked
  * first and goes with `op`, and to `how.fromRecords`.
  *
- * @throws RangeError when `options` holds `apiKey` or `headers` (`refuseCredentials`).
+ * @throws RangeError when `options` holds `apiKey` or `headers` (`refuseCredentials`), or, with
+ *   `how.fromRecords`, `env`.
  * @throws TypeError, RangeError when `options.by` isn't an author or null (`validatedBy`).
  */
 async function deliverTo(
@@ -2980,6 +2991,7 @@ async function deliverTo(
   { before = () => {}, fromRecords, tryOnce = false }: DeliverHow = {},
 ): Promise<Delivered> {
   refuseCredentials(options);
+  if (fromRecords !== undefined) refuseEnv(options, "a run is cancelled whatever the YIAN_* values are");
   const by = validatedBy(options.by, "a host call's by");
   const op: DeliveryOp = { ...bare, by };
   const env = options.env ?? processEnv;
@@ -3017,7 +3029,7 @@ async function deliverTo(
       authority = tryOnce ? open() : await retryBusy(open);
       const opened = authority;
       const start = startRecord(authority.first());
-      checkRecorded(start.defaults);
+      if (fromRecords === undefined) checkRecorded(start.defaults);
       // Again under the lock: the log may have been replaced while this call waited for it.
       checkCodeRoot(log, start, root);
       const kept = reusable(runHold.idle, authority, hostFlow);
@@ -3330,22 +3342,23 @@ export async function withdraw(
  * engine aborts its running nodes and publishes `CallClosed {reason: "cancelled"}` for each open
  * host call. Delivered as `send` is, except that offline, with no state of this process to reuse,
  * the log's records alone decide it: the flow isn't compiled, so a run whose flow no longer loads
- * (a CODE file gone) can still be ended, and `options.flow` isn't needed. Either way the cancel
- * records `options.by`.
+ * (a CODE file gone) can still be ended, and `options.flow` isn't needed. A cancel starts nothing, so no
+ * `YIAN_*` value matters, the host's or a recorded one this version doesn't know or accept. Either way the
+ * cancel records `options.by`.
  *
  * @param log The run's JSONL log.
- * @param options See `DeliveryOptions`; `flow` is read only by a live or reused run.
+ * @param options See `CancelOptions`; `flow` is read only by a reused run.
  * @returns The open host calls the cancel closed, as `pendingCalls` listed them.
  * @throws TypeError when `options.by` isn't an author or `null`, or `options.flow` isn't a
  *   `ComposedFlow` or `null`.
  * @throws DeliveryRefused (nothing appended) with reason `ended` once the run has a terminal
  *   result (a second cancel among them), as `inspectRun` reads it from the records offline, or
  *   `not_started` when the log ends inside its run start.
- * @throws RunBusyError, DefaultsMismatchError and `ENOENT`, as `send`; RangeError when a field of
- *   `options.by` is empty, the log is empty or doesn't start with `RunStarted`, `options.codeRoot`
- *   isn't the recorded code root, or a removed option (`apiKey`, `headers`) is given.
+ * @throws RunBusyError and `ENOENT`, as `send`; RangeError when a field of `options.by` is empty, the
+ *   log is empty or doesn't start with `RunStarted`, `options.codeRoot` isn't the recorded code root,
+ *   or a removed option (`apiKey`, `headers`, `env`) is given.
  */
-export async function cancel(log: string, options: DeliveryOptions = {}): Promise<readonly PendingCall[]> {
+export async function cancel(log: string, options: CancelOptions = {}): Promise<readonly PendingCall[]> {
   let open: readonly PendingCall[] = [];
   const fromRecords = (authority: JsonlRunLog, by: Author | null): Delivered => {
     const scan = emptyRunScan();

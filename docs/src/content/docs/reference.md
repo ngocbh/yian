@@ -56,7 +56,8 @@ A log that recorded a variable this version doesn't know, or a value outside its
 resumed.
 
 Reading a run needs no such match: it is read under the values it recorded. So you can look at a run, or
-go on from an earlier chat in a new one, after you change a value.
+go on from an earlier chat in a new one, after you change a value. A host can also
+[cancel](/embedding/#interrupt-and-cancel) a run whatever the values are.
 
 ### All defaults and limits
 

@@ -32,7 +32,7 @@ async function waiting(text: string, extra: Omit<RunFlowOptions, "log" | "runId"
 
 /** Cancel the run `options` advance, and return its result's `unread`. */
 async function unreadOnceCancelled(options: { log: string; env: typeof env }) {
-  await cancel(options.log, { env });
+  await cancel(options.log);
   const ended = await advance(options);
   expect(ended.status).toBe("cancelled");
   return ended.unread;

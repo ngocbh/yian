@@ -736,7 +736,7 @@ output: \${add.output.path}
       await until(() => stdout().includes("echo: hi"));
       // The second prompt is up once the turn's `advance` has returned, so the cancel lands offline.
       await until(() => (io.stderrStream as FakeOutput).text === "> You: \n".repeat(2));
-      await cancel(join(tmp, "run.jsonl"), { env: io.env });
+      await cancel(join(tmp, "run.jsonl"));
       stdin.write("there\n/exit\n");
       const { code, log } = await chatting;
       expect(code).toBe(130);

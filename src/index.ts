@@ -30,8 +30,8 @@
  *   its `ToolGroups` and `isToolGroups` (`tools/registry`);
  * - the host calls on a run log, `send`, `withdraw` (with `WithdrawOptions`, `Withdrawal` and
  *   `WithdrawnEvent`), `complete`, `release` (with `ReleaseOptions`), `close`, `interrupt` (with
- *   `InterruptOptions`), `cancel` and `pendingCalls`, their `DeliveryOptions`, and their errors
- *   `RunBusyError` and `DeliveryRefused` (`run`);
+ *   `InterruptOptions`), `cancel` (with `CancelOptions`) and `pendingCalls`, their
+ *   `DeliveryOptions`, and their errors `RunBusyError` and `DeliveryRefused` (`run`);
  * - `nodeView` (`run`), which reads one node attempt of a run log, with its types `NodeView`,
  *   `NodeValue` and `NodeStatus`;
  * - memory: `MemoryBase`, `isMemory`, the session's errors `MemoryBusyError`,
@@ -109,6 +109,7 @@ export { ToolAttemptsFailed } from "./nodes/tool/node.ts";
 export {
   advance,
   cancel,
+  type CancelOptions,
   close,
   complete,
   type DeliveryOptions,

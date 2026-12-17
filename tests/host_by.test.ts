@@ -139,8 +139,8 @@ test("send, withdraw and close record their by; a waiting run's cancel and a can
   // A copy has no state in this process, so its cancel reads only the records.
   const copy = freshLog();
   copyFileSync(log, copy);
-  await cancel(log, { env, by: HOST });
-  await cancel(copy, { env, by: ADA });
+  await cancel(log, { by: HOST });
+  await cancel(copy, { by: ADA });
   expect([(last(log) as RunCancelledRecord).by, (last(copy) as RunCancelledRecord).by]).toEqual([HOST, ADA]);
   // A call that passes none records none.
   const plain = freshLog();

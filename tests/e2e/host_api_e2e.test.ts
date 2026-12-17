@@ -313,7 +313,7 @@ test("YAML: cancel closes the open ask and ends the run", async () => {
   const tools = { ask: () => pending() };
   expect((await runFlow(await loadFlow(ASK), {}, { log, env, tools, scheduler: handClock(T0) })).status).toBe("waiting");
   const open = pendingCalls(log);
-  expect(await cancel(log, { env })).toEqual(open);
+  expect(await cancel(log)).toEqual(open);
   expect(readRunLog(log).at(-1)!.record).toBeInstanceOf(RunCancelledRecord);
   expect(pendingCalls(log)).toEqual([]);
   expect((await advance({ log, env, tools })).status).toBe("cancelled");

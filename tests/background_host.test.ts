@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 import { loadFlow } from "../src/compose/loader.ts";
+import { withEnv } from "../src/defaults.ts";
 import { NodeSucceeded, type RunEvent, ToolCallStarted } from "../src/events.ts";
 import type { ChatModel } from "../src/llm/events.ts";
 import { type ScriptedReply, ScriptedModel } from "../src/llm/testing.ts";
@@ -376,13 +377,13 @@ test("the run's end cancels a background call still running, and aborts it", asy
   expect(sendsOf(log).filter((sent) => sent.key?.startsWith("background:"))).toEqual([]); // refused ended, dropped
 });
 
-test("cancel(log) from this process ends the run and aborts its calls", async () => {
+test("cancel(log) from this process ends the run and aborts its calls, whatever the YIAN_* values are", async () => {
   const build = slowTool({ wait: 0 });
   const model = new ScriptedModel([callReply(["build", {}, "c1"]), textReply("started")], CONFIG);
   const { log, env, result } = await chat(chatLoop({ times: 2 }), { tools: { build: build.tool }, models: serving(model) }, "go");
   expect(result.status).toBe("waiting");
   expect(build.calls[0]!.ctx.signal.aborted).toBe(false);
-  await cancel(log, { env });
+  await withEnv((name) => (name === "YIAN_AGENT_RETRIES" ? "4" : env(name)), () => cancel(log));
   expect((build.calls[0]!.ctx.signal.reason as BackgroundCancelled).why).toBe("run_end");
 });
 
@@ -1907,7 +1908,7 @@ test("a run that ends lists the background calls its end cancelled, and inspectR
 test("a cancelled run lists the background calls its end cancelled; a waiting run's open calls read live", async () => {
   const { log, env, drive, H } = await movedCallWithNotes();
   expect(inspectRun(log).background.map((call) => [call.state, call.live])).toEqual([["open", true]]);
-  await cancel(log, { env });
+  await cancel(log);
   const result = await advance(drive);
   expect([result.status, result.background.map((call) => [call.handle, call.outcome, call.live])]).toEqual(["cancelled", [[H, "cancelled", false]]]);
 });
@@ -2063,7 +2064,7 @@ describe.each([
   test("the same once the run ended", async () => {
     const { log, env, hold } = await owing(long);
     const owed = owedNotes(log);
-    await cancel(log, { env });
+    await cancel(log);
     await hold.release();
     expect(owedNotes(log, { ended: true })).toEqual(owed);
     expect([textOf(owed[0]!.message).endsWith("… cut at 20 characters"), owed[0]!.whole]).toEqual([true, long]);
@@ -2150,14 +2151,14 @@ test("owedNotes reads a run another writer holds, and gives none for an open cal
   }
   await close(log, "m", { env }); // it takes no note any more: a resume settles the call refused
   expect([backgroundCalls(log).map((call) => call.state), owedNotes(log)]).toEqual([["owed"], []]);
-  await cancel(log, { env });
+  await cancel(log);
   expect(owedNotes(log)).toEqual([]);
   await hold.release();
   const second = await movedCallWithNotes();
   const held = await holdNotes(second.log);
   second.build.finish("done");
   await until(() => settled(second.log, second.H));
-  await cancel(second.log, { env });
+  await cancel(second.log);
   expect([inspectRun(second.log).background.map((call) => call.state), owedNotes(second.log)]).toEqual([["held"], []]);
   await held.release();
 });
@@ -2195,7 +2196,7 @@ async function owingChat(last: ScriptedReply) {
 const ENDINGS: readonly [RunStatus, ScriptedReply, (chat: Awaited<ReturnType<typeof owingChat>>) => Promise<unknown>][] = [
   ["succeeded", textReply("bye"), ({ drive }) => advance(drive)],
   ["failed", new Error("no answer"), ({ drive }) => advance(drive)],
-  ["cancelled", textReply("unread"), ({ log, env }) => cancel(log, { env })],
+  ["cancelled", textReply("unread"), ({ log }) => cancel(log)],
 ];
 
 test.each(ENDINGS)("owedNotes lists what a run that %s still owed when asked, wherever the process died around the end", async (status, last, end) => {
@@ -2250,7 +2251,7 @@ test("an ended run's owed notes are those of its held calls, a closed inbox's to
   const [note] = owedNotes(closed.log);
   await close(closed.log, "m", { env: closed.env });
   expect(owedNotes(closed.log, { ended: true })).toEqual([]);
-  await cancel(closed.log, { env: closed.env });
+  await cancel(closed.log);
   expect([inspectRun(closed.log).background.map((call) => call.state), owedNotes(closed.log, { ended: true })]).toEqual([["held"], [note!]]);
   await hold.release();
 
@@ -2259,7 +2260,7 @@ test("an ended run's owed notes are those of its held calls, a closed inbox's to
   await close(refused.log, "m", { env: refused.env });
   refused.build.finish("late");
   await until(() => settled(refused.log, refused.H));
-  await cancel(refused.log, { env: refused.env });
+  await cancel(refused.log);
   expect([inspectRun(refused.log).background.map((call) => call.state), owedNotes(refused.log, { ended: true })]).toEqual([["settled"], []]);
 
   // One that was sent isn't owed, though nothing read it: an end, and a held end that went once released.
@@ -2270,7 +2271,7 @@ test("an ended run's owed notes are those of its held calls, a closed inbox's to
     await until(() => settled(sent.log, sent.H));
     await hold?.release();
     expect(inspectRun(sent.log).unread).toHaveLength(1);
-    await cancel(sent.log, { env: sent.env });
+    await cancel(sent.log);
     expect([inspectRun(sent.log).background.map((call) => call.state), owedNotes(sent.log, { ended: true })]).toEqual([[state], []]);
   }
 });
@@ -2285,7 +2286,7 @@ test("a run ended before its take woke lists each background note once: unread w
     if (released) await hold!.release();
     const sent = inspectRun(log).unread.map(({ seq }) => seq);
     const said = await send(log, "m", userText("and you?"), { env });
-    await cancel(log, { env });
+    await cancel(log);
     const { unread } = await advance(drive);
     expect([held, released, sent.length, unread]).toEqual([held, released, held && !released ? 0 : 1, new Map([["m", [...sent, said]]])]);
     expect(owedNotes(log, { ended: true }).map(({ handle }) => handle)).toEqual(sent.length === 0 ? [H] : []);

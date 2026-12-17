@@ -603,7 +603,7 @@ test("a waiting run gives what it did so far, the same once the host cancels it"
   const { log } = await ran(agentFlow(["wait"]), [callReply(["wait", {}, "c1"])]);
   const messages = await unfinished(log);
   expect(results(messages)).toEqual([UNKNOWN]);
-  await cancel(log, { env });
+  await cancel(log);
   expect(await unfinishedMessages(log, "reply")).toEqual(messages);
 });
 

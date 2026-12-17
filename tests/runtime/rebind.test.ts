@@ -994,7 +994,7 @@ describe("an agent whose provider a value gives, or its flow writes beside the c
     expect((await advance(options)).status).toBe("waiting");
     expect(sentTo(models)).toEqual([["api.openai.com", "sk-e"]]);
     const other = await stopped["the run never bound"]!(config);
-    await cancel(other.rig.log, { env: other.rig.env });
+    await cancel(other.rig.log);
     expect((await advance(other.options)).status).toBe("cancelled");
     expect(other.models.requests).toEqual([]);
   });
@@ -1730,7 +1730,7 @@ test.each([
 test("a finished run has nothing to rebind: it gives its result, however it ended", async () => {
   for (const end of ["succeeded", "cancelled"] as const) {
     const { rig, options } = await answered([asking("a", "{connection: work}")]);
-    if (end === "cancelled") await cancel(rig.log, { env: rig.env });
+    if (end === "cancelled") await cancel(rig.log);
     else await advance(options);
     const before = rig.text();
     for (const rebind of [{ work: "work" }, { work: "nope" }] as Record<string, string>[]) {

@@ -86,6 +86,7 @@ export {
   cancel,
   cancelBackground,
   type CancelBackgroundOptions,
+  type CancelOptions,
   checkConversation,
   checkMessage,
   checkRecordedLlmFields,

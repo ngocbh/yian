@@ -1625,15 +1625,16 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
      record that can't be signed, as Who sent it says. Then
      [`checkInputs`](#check-inputs-before-a-run) checks the signed inputs as the run will, with the
      driver's `env` and `memoriesBoundLater`. An approved start can't fail at START on the inputs
-     given, except on an `llm_config` value that reads an input.
+     given, except on an `llm_config` value that reads an input. A flow `runFlow` would refuse as
+     [loaded under other settings](/reference/#runs-keep-the-values-they-started-with) is refused here.
   4. `approve` returns `null` to let it start, or why not.
   5. The owner starts it.
 
-  A library, a refused approval, a check that can't be made (a bad `YIAN_*` value, say) or a start
-  that fails returns `not started: <why>`. Bad inputs are an error the model reads,
-  `bad inputs: <why>` with each reason the run gives, one per line when there are several. What
-  `resolve` throws is an error the model reads too. `description` begins the tool's description, so
-  say there what `flow` names. A crash-cut start isn't sent again, since it may have started.
+  A library, a flow loaded under other settings, a refused approval, a check that can't be made (a bad
+  `YIAN_*` value, say) or a start that fails returns `not started: <why>`. Bad inputs are an error
+  the model reads, `bad inputs: <why>` with each reason the run gives, one per line when there are
+  several. What `resolve` throws is an error the model reads too. `description` begins the tool's
+  description, so say there what `flow` names. A crash-cut start isn't sent again, since it may have started.
 - **Approve.** `<group>_approve` takes `run`, `call` (a call in the status's `held`), `decision`
   (`approve` or `refuse`) and an optional `reason`: at most 1000 characters, with no control
   characters but line breaks and tabs. `approve` releases the call with the reason as its note.
@@ -2333,7 +2334,8 @@ for (let done = false; !done; ) {
 - `env` is a function `(name) => string | undefined`. `loadFlow`, `runFlow`, `advance`
   and the host calls, except `cancel`, read through it instead of `process.env`:
   provider keys, `HOME`, and every `YIAN_*` setting. Runs with different `env`s don't share
-  settings. A resume refuses `YIAN_*` values that differ from the recorded ones.
+  settings. A resume refuses `YIAN_*` values that differ from the recorded ones. Load a flow under the `env` you
+  run it with, as some values [become part of it](/reference/#runs-keep-the-values-they-started-with).
 - `signal` stops `runFlow` or `advance`. An already-aborted signal rejects before anything is
   created.
 

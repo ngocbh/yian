@@ -56,6 +56,7 @@ import {
   reprText,
   SourceRange,
 } from "../../diagnostics.ts";
+import { current, type Defaults } from "../../defaults.ts";
 import type { Node } from "../../nodes/base.ts";
 import {
   asBinding,
@@ -473,10 +474,15 @@ export class ComposedFlow {
    * an `originResolver` for every def's origins, and doesn't run.
    */
   readonly library: ReadonlyMap<string, ComposedFlow> | null;
+  /**
+   * The `YIAN_*` values the flow was loaded or built under, then those of each flow a `childResolver` gave it that
+   * was loaded under others. Some, such as the retries, are part of its nodes.
+   */
+  readonly settings: readonly Defaults[];
 
   /**
    * Wrap `compiled`; the metadata, resolver, source and library default to `null`, `importDepth`
-   * to 0, and `memoryTypes` to none.
+   * to 0, `memoryTypes` to none, and `settings` to the values in effect.
    */
   constructor(
     compiled: CompiledFlow,
@@ -489,6 +495,7 @@ export class ComposedFlow {
       source?: FlowSource | null;
       memoryTypes?: readonly MemoryClass[];
       library?: ReadonlyMap<string, ComposedFlow> | null;
+      settings?: readonly Defaults[];
     } = {},
   ) {
     const {
@@ -500,6 +507,7 @@ export class ComposedFlow {
       source = null,
       memoryTypes = [],
       library = null,
+      settings = [current()],
     } = options;
     this.compiled = compiled;
     this.version = version;
@@ -510,6 +518,7 @@ export class ComposedFlow {
     this.source = source;
     this.memoryTypes = memoryTypes;
     this.library = library;
+    this.settings = settings;
     Object.freeze(this);
   }
 

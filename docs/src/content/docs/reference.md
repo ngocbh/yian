@@ -59,6 +59,17 @@ Reading a run needs no such match: it is read under the values it recorded. So y
 go on from an earlier chat in a new one, after you change a value. A host can also
 [cancel](/embedding/#interrupt-and-cancel) a run whatever the values are.
 
+Some values, such as the retries, become part of a flow when it is loaded. `runFlow` refuses a flow loaded
+under others than its `env` sets when nothing could read or resume its log, before it makes one:
+
+```text
+this flow was loaded under other YIAN_* values, so nothing could read or resume a log of its run: YIAN_AGENT_RETRIES was 4 and is 2 here; load the flow under this env, or run it under the one it was loaded with
+```
+
+A flow from `loadRecordedFlow` was loaded under its run's values, so to start a new run of it after a change, run
+it under those, or load its files again. A flow your `childResolver` returns counts too: load it under the same
+`env`, or without one, which takes the caller's.
+
 ### All defaults and limits
 
 An entry whose valid values say "can only be lowered" has its default as its maximum.

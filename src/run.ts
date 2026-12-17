@@ -84,7 +84,7 @@ import { LoadError } from "./compose/helpers/errors.ts";
 import { filledRoot } from "./compose/host_layer.ts";
 import { CLOSE_MATCH_CUTOFF } from "./compose/helpers/tags.ts";
 import { memoryGrantTools, memoryTypeTools } from "./compose/helpers/memory.ts";
-import { loadFlowSource } from "./compose/loader.ts";
+import { checkFlowSettings, loadFlowSource } from "./compose/loader.ts";
 import { childSignature } from "./compose/nodes/resolver.ts";
 import {
   BUILTIN,
@@ -1343,6 +1343,8 @@ export interface BackgroundRunOptions {
  *   outlasts `YIAN_TOOL_MODULE_START_TIMEOUT_SECONDS`, or an export it is used by is refused.
  * @throws AuthError when the credential store can't be read.
  * @throws DefaultsError when a `YIAN_<NAME>` variable in `env` holds a value its entry doesn't accept.
+ * @throws DefaultsMismatchError when `flow` was loaded under other `YIAN_*` values, and its files give another
+ *   flow under `env`'s, so nothing could read or resume the new `log` (`checkFlowSettings`).
  * @throws MemoryBusyError when a memory's lock stays held past its timeout as it is opened.
  * @throws RangeError naming the input when a memory refuses to open or snapshot, or an Error with
  *   the OS error's code when that failed (`RunMemories.open`).
@@ -1371,7 +1373,8 @@ export async function runFlow(
     checkStartOptions(options);
     const skills = checkFlowBeforeServers(flow.compiled, options.skills ?? null);
     const given = { ...options, ...connectionsOption(connections), allowConnections, skills };
-    return await startRun(flow, inputs, given, split, runDefaults, env);
+    const fingerprint = (options.log ?? null) === null ? null : await checkFlowSettings(flow);
+    return await startRun(flow, fingerprint, inputs, given, split, runDefaults, env);
   });
 }
 
@@ -1870,10 +1873,11 @@ export function runStartLlm(
 /**
  * Start the run's tool modules, check the tools, then record and drive a fresh run, which opens its
  * unopened MCP servers on first use. What this opened closes before the run is released, whatever
- * fails.
+ * fails. `fingerprint` is the flow's, or `null` when it isn't known yet.
  */
 async function startRun(
   flow: ComposedFlow,
+  fingerprint: string | null,
   inputs: Readonly<Record<string, unknown>>,
   options: RunFlowOptions,
   split: SplitTools,
@@ -1910,7 +1914,7 @@ async function startRun(
 
     // Identity belongs to the authored program, before cascade resolution or any per-run copy can
     // change object topology.
-    const authoredFingerprint = flowFingerprint(flow.compiled);
+    const authoredFingerprint = fingerprint ?? flowFingerprint(flow.compiled);
     const privateFlow = copyGraph(flow.compiled);
 
     // Convert supplied boundary values before RunStarted persists its input. This is the only

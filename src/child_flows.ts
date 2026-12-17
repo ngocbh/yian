@@ -59,6 +59,7 @@ import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import type { ComposedFlow } from "./compose/build/pipeline.ts";
+import { checkFlowSettings } from "./compose/loader.ts";
 import { current, type Env, processEnv, withEnv } from "./defaults.ts";
 import { reprText } from "./diagnostics.ts";
 import {
@@ -3406,11 +3407,12 @@ function interruptText(group: string, inbox: string, done: ChildInterrupt): stri
  * With `options.start`, the group has `start` too, first. A call names a flow and its inputs; the
  * host's `resolve` finds the flow, a library is refused, the inputs (which give no memory input,
  * sign no message and hold none that only a run makes, such as an assistant turn) are checked as
- * the run will check them (`checkInputs`), the host's `approve` is asked, and only then does the
- * owner start it. A library, a refused approval, a check that can't be made (a bad `YIAN_*` value)
- * or a start that fails returns `not started: <why>`; bad inputs are a `ReportedToolError`, `bad
- * inputs: <why>`, with every reason the run would give, its unknown inputs in one. A crash-cut start
- * isn't sent again, since it may have started.
+ * the run will check them (`checkInputs`), the flow's settings against the children's
+ * (`checkFlowSettings`), the host's `approve` is asked, and only then does the owner start it. A
+ * library, a flow loaded under other settings, a refused approval, a check that can't be made (a bad
+ * `YIAN_*` value) or a start that fails returns `not started: <why>`; bad inputs are a
+ * `ReportedToolError`, `bad inputs: <why>`, with every reason the run would give, its unknown inputs
+ * in one. A crash-cut start isn't sent again, since it may have started.
  * No text names another tool of the group, since a host may pass only some of them.
  *
  * Each returns the run's status as `shownStatus` does; once the owner showed them, its replies and
@@ -3668,6 +3670,7 @@ export function childFlows<T extends ChildFlowTarget>(
         let inputs: Readonly<Record<string, unknown>>;
         try {
           inputs = await checkStartInputs(owner, flow, args["inputs"]);
+          await withEnv(owner.childEnv(), () => checkFlowSettings(flow));
         } catch (error) {
           // A check that can't be made, under a bad `YIAN_*` value say, fails the start as the run would.
           if (error instanceof ReportedToolError) throw error;

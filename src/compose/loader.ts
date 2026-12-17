@@ -46,9 +46,20 @@ import fsp from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath } from "node:path";
 
 import { fieldLabel, findInheritedLlmValue, inheritedValueFix } from "../compile/llm_cascade.ts";
+import { flowFingerprint } from "../compile/manifest.ts";
 import { type CompiledFlow, type Flow, nodeChildren } from "../compile/model.ts";
 import { iterFlowOrigins, rebaseFlowOrigins } from "../compile/origins.ts";
-import { current, type Env, processEnv, withEnv } from "../defaults.ts";
+import {
+  changedFrom,
+  current,
+  type Defaults,
+  DefaultsMismatchError,
+  type Env,
+  nonDefaults,
+  processEnv,
+  recordedEnv,
+  withEnv,
+} from "../defaults.ts";
 import {
   compareCodeUnits,
   DiagnosticFrame,
@@ -165,6 +176,7 @@ function replaceFlow(
     source?: FlowSource | null;
     memoryTypes?: readonly MemoryClass[];
     library?: ReadonlyMap<string, ComposedFlow> | null;
+    settings?: readonly Defaults[];
   },
 ): ComposedFlow {
   return new ComposedFlow(changes.compiled ?? flow.compiled, {
@@ -176,6 +188,7 @@ function replaceFlow(
     source: changes.source === undefined ? flow.source : changes.source,
     memoryTypes: changes.memoryTypes ?? flow.memoryTypes,
     library: changes.library === undefined ? flow.library : changes.library,
+    settings: changes.settings ?? flow.settings,
   });
 }
 
@@ -1074,9 +1087,14 @@ async function loadText(text: string, options: Omit<LoadOptions, "env">): Promis
     checkHostedIncludes(hosted, ctx.codeRoot);
   }
   const hostLayer = host === null ? null : { text: outer.text, ref: chain!.fillings[0]!.filling.ref.written };
+  const given = [...hosted.values()].flatMap((child) => (child instanceof ComposedFlow ? child.settings : []));
+  // By what differs, so each set of values is kept once, and one equal to this load's not at all.
+  const others = new Map(given.map((each) => [changedFrom(each).join(), each]));
+  others.delete("");
   const flow = replaceFlow(loaded, {
     source: await flowSource(ctx, root.file, hosted, sourceLabel, root.dir, base === root ? null : base.key, hostLayer),
     memoryTypes: Object.freeze([...memoryTypes]),
+    settings: Object.freeze([current(), ...others.values()]),
   });
   return checkRoot(flow);
 }
@@ -1559,6 +1577,46 @@ export async function loadFlowSource(
     const loaded = await loadSourceFile(source, source.root, ctx);
     return checkRoot(replaceFlow(loaded, { source }));
   });
+}
+
+/**
+ * @internal Check that the log of a run of the flow under the `YIAN_*` values in effect could be read and resumed.
+ * The log records those values and the flow's files, and what reads it compiles the files again under the values:
+ * that must give the flow, and doesn't when a value that is part of a flow, such as the retries, was another as it,
+ * or a flow its `childResolver` gave, was loaded. A flow built in code passes, as what reads its run's log is given
+ * the flow. So does one that doesn't load under its own values either, for the same reason, as when a CODE file is
+ * gone for now.
+ *
+ * @returns The flow's fingerprint, or `null` when no value differs and so none was needed.
+ * @throws DefaultsMismatchError naming each value that differs.
+ */
+export async function checkFlowSettings({ compiled, source, settings }: ComposedFlow): Promise<string | null> {
+  const changed = [...new Set(settings.flatMap(changedFrom))];
+  if (source === null || changed.length === 0) return null;
+  const compile = async (env: Env): Promise<ComposedFlow | LoadError> => {
+    try {
+      return await loadFlowSource(source, { env });
+    } catch (error) {
+      if (!(error instanceof LoadError)) throw error;
+      return error;
+    }
+  };
+  const fingerprint = flowFingerprint(compiled);
+  const here = await compile(processEnv);
+  if (here instanceof LoadError) {
+    const own = await Promise.all(settings.map((each) => compile(recordedEnv(nonDefaults(each)))));
+    if (own.every((each) => each instanceof LoadError && each.message === here.message)) return fingerprint;
+  } else if (flowFingerprint(here.compiled) === fingerprint) return fingerprint;
+  const [flow, ways] =
+    settings.length === 1
+      ? ["this flow", "load the flow under this env, or run it under the one it was loaded with"]
+      : ["this flow, or one its childResolver gave,", "load each of them under this env"];
+  const why = here instanceof LoadError ? `, where it doesn't load (${here.message})` : "";
+  throw new DefaultsMismatchError(
+    `${flow} was loaded under other YIAN_* values, so nothing could read or resume a log of its run: ` +
+      `${changed.join(", ")}${why}; ${ways}`,
+    here instanceof LoadError ? { cause: here } : undefined,
+  );
 }
 
 /**

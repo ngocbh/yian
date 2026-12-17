@@ -3398,11 +3398,12 @@ function interruptText(group: string, inbox: string, done: ChildInterrupt): stri
  * the owner's run. That hook sees the held call itself as the call's `target`, read from the run's
  * log, beside the run's id and label and, apart from the call, the model's decision and reason:
  * `{run, label, call: {callId, node, tool, source, arguments, target}, decision, reason}`, where a
- * held approve's own `target` shows the call it would release. A call naming no held call is refused
- * before the hook is asked, and its target throws, which refuses it too, should the call stop being
- * held meanwhile. Without the hook, and from a TOOL node, it never runs (`refuseUngated`). When it
- * runs, it decides the call its target named, if the log still holds it. A crash-cut approve isn't
- * sent again: the run's status says whether it landed.
+ * held approve's own `target` shows the call it would release. The log holds no `path` for a held
+ * flow call's `source`: only the hook that held it saw which flow it runs. A call naming no held
+ * call is refused before the hook is asked, and its target throws, which refuses it too, should the
+ * call stop being held meanwhile. Without the hook, and from a TOOL node, it never runs
+ * (`refuseUngated`). When it runs, it decides the call its target named, if the log still holds it.
+ * A crash-cut approve isn't sent again: the run's status says whether it landed.
  *
  * With `options.start`, the group has `start` too, first. A call names a flow and its inputs; the
  * host's `resolve` finds the flow, a library is refused, the inputs (which give no memory input,

@@ -258,7 +258,7 @@ test(
         "The tools of MCP server 'background' aren't offered: their names can't be used here.",
       ]);
       expect(asked).toEqual([
-        ["reply", "triage", { kind: "flow", flow: "triage", library: null }],
+        ["reply", "triage", { kind: "flow", flow: "triage", library: null, path: null, def: "triage", fillings: [] }],
         ["sort", "github_echo", mcp("github", "echo")],
         ["sort", "notes_read", { kind: "host", group: "notes", tool: "read" }],
         ["reply", "github_echo", mcp("github", "echo")],

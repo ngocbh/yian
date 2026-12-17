@@ -32,7 +32,7 @@ import { renderRecall } from "../../memory/render.ts";
 import { grantedMemorySpecs, memoryTools } from "../../memory/tools.ts";
 import { builtinSpecs } from "../../tools/background.ts";
 import type { FunctionTool } from "../../tools/function_tools.ts";
-import type { ToolSource } from "../../tools/gate.ts";
+import type { GatedSource } from "../../tools/gate.ts";
 import { asToolGrant, grantName, type MemoryGrant, nodeScopeKey, type SourcedNodeScope, type ToolGrant, visibleToolName } from "../../tools/grants.ts";
 import { checkedToolModule, moduleScope, type ToolModuleRef } from "../../tools/modules.ts";
 import { ToolSet } from "../../tools/registry.ts";
@@ -1013,7 +1013,7 @@ export class AgentNode extends Node {
    */
   private ownScope(memories: ReadonlyMap<string, MemoryRef>, caps: NodeCaps, run: ToolSet): SourcedNodeScope<FunctionTool> {
     const groups = new Map<string, FunctionTool[]>();
-    const sources = new Map<string, ToolSource>();
+    const sources = new Map<string, GatedSource>();
     const author = { kind: "agent" as const, name: staticPathOf(this.id) };
     for (const [input, value] of memories) {
       const session = memorySession(caps, value.identity, input);

@@ -9,8 +9,8 @@
  *   who filled each;
  * - running: `runFlow` and `advance` (`run`), `RebindRefused`, with `RebindRefusal`, why a run's
  *   connection can't be rebound (`runtime/rebind`), and the types of their `beforeToolCall` hook,
- *   `BeforeToolCall`, `GatedCall`, `GateContext`, `GateDecision`, `ToolSource` and `FlowCallScope`
- *   (`tools/gate`);
+ *   `BeforeToolCall`, `GatedCall`, `GateContext`, `GateDecision`, `GatedSource`, `ToolSource` and
+ *   `FlowCallScope` (`tools/gate`);
  * - a flow's inputs before a run: `inputSchema` and `checkInputs`, with `CheckInputsOptions`,
  *   `InputCheck` and `InputError`; `signInputs`, with `SignInputsOptions`, and its error
  *   `SigningRefused`, with `SigningRefusal`; and `memoryUses`, with `MemoryUse` (`flow_inputs`);
@@ -162,6 +162,7 @@ export type {
   GateContext,
   GatedCall,
   GateDecision,
+  GatedSource,
   ToolSource,
 } from "./tools/gate.ts";
 export { isToolGroups, toolGroups, ToolGroups } from "./tools/registry.ts";

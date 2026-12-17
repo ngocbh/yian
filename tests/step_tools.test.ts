@@ -6,12 +6,12 @@
  */
 
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { ComposedFlow } from "../src/compose/build/pipeline.ts";
-import { loadFlow } from "../src/compose/loader.ts";
+import { loadFlow, loadFlowSource, type LoadOptions } from "../src/compose/loader.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
 import { AgentNode } from "../src/nodes/agent/node.ts";
 import type { Node } from "../src/nodes/base.ts";
@@ -78,7 +78,7 @@ defs:
     output: \${t.output}
 nodes:
 ${nodes}`;
-  return loadFlow(text, { searchPaths: [tmp], baseDir: tmp });
+  return loadFlow(text, { searchPaths: [tmp], baseDir: tmp, sourceLabel: "app.yaml" });
 }
 
 /** A host tool, which takes anything. */
@@ -87,7 +87,18 @@ const host = (name: string) => tool({ name, description: name, parameters: { typ
 const run = (group: string | null, name: string): StepToolSource => ({ kind: "run", group, tool: name });
 const module = (alias: string, ref: string, name: string): StepToolSource => ({ kind: "module", alias, ref, export: name, path: join(tmp, "tools.ts") });
 const memory: StepToolSource = { kind: "memory", input: "lessons", tool: "list" };
-const flow = (name: string, library: string | null = null): StepToolSource => ({ kind: "flow", flow: name, library });
+/** The path of `file` in `tmp`; `null` for none. */
+const at = (file: string | null) => (file === null ? null : join(tmp, file));
+/** The flow called `name`, written in `file` (`null` for none), as its def `def` (`null` for all of it), filled by `fillings`. */
+const flow = (
+  name: string,
+  file: string | null,
+  def: string | null,
+  library: string | null = null,
+  fillings: readonly (string | null)[] = [],
+): StepToolSource => ({ kind: "flow", flow: name, library, path: at(file), def, fillings: fillings.map(at) });
+/** The def `name` of the file `load` gives. */
+const own = (name: string) => flow(name, "app.yaml", name);
 
 /** Each entry as `[node, source]`, its site after them when it has one. */
 const shown = (entries: readonly StepTool[]): unknown[] =>
@@ -102,16 +113,16 @@ test.each<[string, string, () => unknown[]]>([
   ["an included module ref", "  n: {kind: call, call: kept}\n", () => [["n", module("kept", "./tools.ts:refund\n", "refund")]]],
   ["a memory's tool", "  n: {kind: call, call: {lessons: list}}\n", () => [["n", memory]]],
   ["a built-in", "  n: {kind: call, call: sleep, input: {for: 1s}}\n", () => [["n", { kind: "builtin", tool: "sleep" }]]],
-  ["a def", "  n: {kind: call, call: local}\n", () => [["n", flow("local")], ["n/t", run(null, "search")]]],
+  ["a def", "  n: {kind: call, call: local}\n", () => [["n", own("local")], ["n/t", run(null, "search")]]],
   [
     "a flow of another file, under its alias",
     "  n: {kind: call, call: kid}\n",
-    () => [["n", flow("kid")], ["n/s", module("price", "./tools.ts:quote", "quote")], ["n/t", run("github", "merge")]],
+    () => [["n", flow("kid", "kid.yaml", null)], ["n/s", module("price", "./tools.ts:quote", "quote")], ["n/t", run("github", "merge")]],
   ],
   [
     "a library's def",
     "  n: {kind: call, call: {shelf: greet}}\n",
-    () => [["n", flow("greet", "shelf")], ["n/g", module("shop", "./tools.ts", "quote")]],
+    () => [["n", flow("greet", "shelf.yaml", "greet", "shelf")], ["n/g", module("shop", "./tools.ts", "quote")]],
   ],
   [
     "a map over a tool",
@@ -124,11 +135,11 @@ test.each<[string, string, () => unknown[]]>([
     "  n: {kind: loop, max: 2, on_max_exceeded: output, call: search, input: {q: a}, until: \"true\"}\n",
     () => [["n", run(null, "search"), "loop node 'n'"]],
   ],
-  ["a map over a flow", "  n: {kind: map, over: \"${['a']}\", call: local}\n", () => [["n", flow("local")], ["n/t", run(null, "search")]]],
+  ["a map over a flow", "  n: {kind: map, over: \"${['a']}\", call: local}\n", () => [["n", own("local")], ["n/t", run(null, "search")]]],
   [
     "a map's own nodes",
     "  n:\n    kind: map\n    over: \"${['a']}\"\n    nodes:\n      x: {kind: call, call: search}\n      y: {kind: call, call: local}\n    output: ${x.output}\n",
-    () => [["n/x", run(null, "search")], ["n/y", flow("local")], ["n/y/t", run(null, "search")]],
+    () => [["n/x", run(null, "search")], ["n/y", own("local")], ["n/y/t", run(null, "search")]],
   ],
   [
     "inline calls",
@@ -138,7 +149,7 @@ test.each<[string, string, () => unknown[]]>([
       ["__call_0", run("github", "merge"), "node 'n' input 'a' call(github.merge)"],
       ["__call_1", module("crm", "./tools.ts", "quote"), "node 'n' input 'b' call(crm.quote)"],
       ["__call_2", memory, "node 'n' input 'c' call(lessons.list)"],
-      ["__call_3", flow("local")],
+      ["__call_3", own("local")],
       ["__call_3/t", run(null, "search")],
     ],
   ],
@@ -162,7 +173,7 @@ test("a library on its own lists each def's steps under the def, and a flow with
     "  greet: {nodes: {g: {kind: call, call: {shop: quote}}}, output: \"${g.output}\"}\n" +
     "  part: {nodes: {p: {kind: call, call: greet}}, output: \"${p.output}\"}\n", { searchPaths: [tmp], baseDir: tmp });
   const quote = module("shop", "./tools.ts", "quote");
-  expect(shown(stepTools(library))).toEqual([["greet/g", quote], ["part/p", flow("greet")], ["part/p/g", quote]]);
+  expect(shown(stepTools(library))).toEqual([["greet/g", quote], ["part/p", flow("greet", null, "greet")], ["part/p/g", quote]]);
   expect(stepTools(await load("  n: !str hi\n"))).toEqual([]);
 });
 
@@ -170,7 +181,7 @@ test("a flow built in code lists its TOOL and CALL nodes", () => {
   const inner = graph([new ToolNode("t", { toolId: { group: "github", name: "merge" } })], [["__start__", "t"], ["t", "__end__"]]);
   const nodes = [new ToolNode("first", { toolId: "search" }), new CallNode("second", { flowId: "inner", child: inner })];
   const built = new ComposedFlow(graph(nodes, [["__start__", "first"], ["first", "second"], ["second", "__end__"]]));
-  const entries = [["first", run(null, "search")], ["second", flow("inner")], ["second/t", run("github", "merge")]];
+  const entries = [["first", run(null, "search")], ["second", flow("inner", null, null)], ["second/t", run("github", "merge")]];
   expect(shown(stepTools(built))).toEqual(entries);
   expect(stepTools(built.compiled)).toEqual(stepTools(built));
 });
@@ -347,7 +358,7 @@ test("stepTools takes the hook's call as the grant, wherever the agent is, and r
 
 test("what is inside an agent is left out of the whole flow's list and of a granted flow's", async () => {
   const read = await loadFlow(GRANTS, { searchPaths: [tmp], baseDir: tmp });
-  expect(shown(stepTools(read))).toEqual([["again", flow("turn")], ["plain", flow("turn")]]);
+  expect(shown(stepTools(read))).toEqual([["again", flow("turn", null, "turn")], ["plain", flow("turn", null, "turn")]]);
   // `help`'s own step only: its agent `asks` grants `deep`, whose step calls `{github: merge}`.
   expect(shown(stepTools(read, { grant: { node: "a", tool: "help" } }))).toEqual([["a/help/t", run(null, "search")]]);
 });
@@ -411,5 +422,176 @@ test("runStartTools lists only what the run supplies, under agents too", async (
     { node: "each/b/deep/d", ...merge },
     { node: "again/c/deep/d", ...merge },
     { node: "plain/c/deep/d", ...merge },
+  ]);
+});
+
+/** The files the next tests call flows of, by their path below `written`. */
+const WRITTEN: Readonly<Record<string, string>> = {
+  "deploy.yaml": "id: deploy_id\nname: deploy\ndescription: Deploy.\nnodes: {d: {kind: call, call: search}}\noutput: ${d.output}\n",
+  "ops.yaml":
+    "id: ops_id\nname: ops\ndefs:\n" +
+    "  deploy: {description: Deploy., nodes: {d: {kind: call, call: search}}, output: \"${d.output}\"}\n" +
+    "  release: {description: Release., nodes: {r: {kind: call, call: deploy}}, output: \"${r.output}\"}\n",
+  // A def that only calls another library's is a flow of its own.
+  "wrap.yaml": "id: wrap_id\nname: wrap\nuses: {base: ./ops}\ndefs:\n  ship: {description: Ship., kind: call, call: {base: deploy}}\n",
+  // A flow template, a filling that leaves a hole open, and two that fill every hole.
+  "blank.yaml":
+    "id: blank_id\nname: blank\ndefs:\n  step: {nodes: {s: {kind: call, call: \"{{tool}}\"}}, output: \"${s.output}\"}\n" +
+    "nodes: {b: {kind: call, call: step}, i: !str \"{{note}}\"}\noutput: ${b.output}\n",
+  "filled.yaml": "id: filled_id\ntemplate: ./blank\nfill: {tool: search, note: hi}\n",
+  "half.yaml": "id: half_id\ntemplate: ./blank\nfill: {tool: search}\n",
+  "whole.yaml": "id: whole_id\ntemplate: ./half\nfill: {note: hi}\n",
+  "deep/up.yaml": "id: up_id\nname: up\nuses: {ship: ../deploy}\nnodes: {u: {kind: call, call: ship}}\noutput: ${u.output}\n",
+};
+
+beforeAll(() => {
+  const written = join(tmp, "written");
+  mkdirSync(join(written, "deep"), { recursive: true });
+  for (const [name, text] of Object.entries(WRITTEN)) writeFileSync(join(written, name), text);
+  symlinkSync("deploy.yaml", join(written, "linked.yaml"));
+  symlinkSync("written", join(tmp, "other"));
+});
+
+/** The flow sources that the steps of `flow` call, by node. */
+const flowsOf = (flow: ComposedFlow) => shown(stepTools(flow).filter(({ source }) => source.kind === "flow"));
+
+/** A flow with `uses` and one step, which calls `call`. */
+const calling = (uses: string, call: string) => `id: top\nname: top\nuses: {${uses}}\nnodes: {n: {kind: call, call: ${call}}}\noutput: \${n.output}\n`;
+
+const DEPLOY = ["written/deploy.yaml", null] as const;
+const IN_OPS = ["written/ops.yaml", "deploy"] as const;
+
+// Each row: how a flow reaches the flows it calls, its text, and each flow's source.
+test.each<[string, string, () => unknown[]]>([
+  ["another alias", calling("ship: ./written/deploy", "ship"), () => [["n", flow("ship", ...DEPLOY)]]],
+  ["a symlink to the file", calling("ship: ./written/linked", "ship"), () => [["n", flow("ship", ...DEPLOY)]]],
+  ["a symlinked folder and `..`", calling("ship: ./other/deep/../deploy", "ship"), () => [["n", flow("ship", ...DEPLOY)]]],
+  [
+    "a file that imports it from another folder",
+    calling("up: ./other/deep/up", "up"),
+    () => [["n", flow("up", "written/deep/up.yaml", null)], ["n/u", flow("ship", ...DEPLOY)]],
+  ],
+  ["a library's alias", calling("tools: ./written/ops", "{tools: deploy}"), () => [["n", flow("deploy", ...IN_OPS, "tools")]]],
+  [
+    "a sibling in its library",
+    calling("tools: ./written/ops", "{tools: release}"),
+    () => [["n", flow("release", "written/ops.yaml", "release", "tools")], ["n/r", flow("deploy", ...IN_OPS)]],
+  ],
+  [
+    "a library's def that wraps it, which is another flow",
+    calling("w: ./written/wrap", "{w: ship}"),
+    () => [["n", flow("ship", "written/wrap.yaml", "ship", "w")], ["n/ship", flow("deploy", ...IN_OPS, "base")]],
+  ],
+  [
+    "a filling, as is the template's own def",
+    calling("f: ./other/filled", "f"),
+    () => [
+      ["n", flow("f", "written/blank.yaml", null, null, ["written/filled.yaml"])],
+      ["n/b", flow("step", "written/blank.yaml", "step", null, ["written/filled.yaml"])],
+    ],
+  ],
+  [
+    "a filling of a filling",
+    calling("f: ./written/whole", "f"),
+    () => [
+      ["n", flow("f", "written/blank.yaml", null, null, ["written/whole.yaml", "written/half.yaml"])],
+      ["n/b", flow("step", "written/blank.yaml", "step", null, ["written/whole.yaml", "written/half.yaml"])],
+    ],
+  ],
+  [
+    "a def of the file itself, which a map's own nodes call",
+    "id: top\nname: top\ndefs: {go: {nodes: {g: {kind: call, call: search}}, output: \"${g.output}\"}}\n" +
+      "nodes: {n: {kind: map, over: \"${['a']}\", nodes: {i: {kind: call, call: go}}, output: \"${i.output}\"}}\noutput: ${n.output}\n",
+    () => [["n/i", flow("go", "top.yaml", "go")]],
+  ],
+])("a flow reached through %s says where it is written, as it does read back from the recorded files", async (_how, text, sources) => {
+  const read = await loadFlow(text, { searchPaths: [tmp], baseDir: tmp, sourceLabel: "flows/top.yaml" });
+  expect(flowsOf(read)).toEqual(sources());
+  expect(flowsOf(await loadFlowSource(read.source!))).toEqual(sources());
+});
+
+// Each row: a root, its text and label, what the host fills, and the fillings its template's def shows.
+test.each<[string, string, LoadOptions, (string | null)[]]>([
+  ["a filling", WRITTEN["filled.yaml"]!, { sourceLabel: "filled.yaml" }, ["written/filled.yaml"]],
+  ["a filling without a name", WRITTEN["filled.yaml"]!, {}, [null]],
+  [
+    "a flow template the host fills",
+    WRITTEN["blank.yaml"]!,
+    { sourceLabel: "blank.yaml", fillText: { text: "{tool: search, note: hi}", label: "fills" } },
+    [null],
+  ],
+  ["a filling whose last hole the host fills", WRITTEN["half.yaml"]!, { sourceLabel: "half.yaml", fill: { note: "hi" } }, [null, "written/half.yaml"]],
+])("%s says what fills it, with null for a filling that is no file", async (_what, text, options, fillings) => {
+  const step = (name: string) => [name, flow("step", "written/blank.yaml", "step", null, fillings)];
+  const read = await loadFlow(text, { searchPaths: [join(tmp, "written")], ...options });
+  expect(flowsOf(read)).toEqual([step("b")]);
+  expect(flowsOf(await loadFlowSource(read.source!))).toEqual([step("b")]);
+
+  const hosted = await loadFlow(calling("f: f", "f"), { baseDir: tmp, childResolver: () => read });
+  const called = [["n", flow("f", "written/blank.yaml", null, null, fillings)], step("n/b")];
+  expect(flowsOf(hosted)).toEqual(called);
+  expect(flowsOf(await loadFlowSource(hosted.source!))).toEqual(called);
+});
+
+test("a text the host names no file for has no path, and two texts of one name have one, which only the first keeps in the record", async () => {
+  const one = (call: string) => `id: one\nname: one\ndefs: {go: {nodes: {g: {kind: call, call: ${call}}}, output: "\${g.output}"}}\nnodes: {o: {kind: call, call: go}}\noutput: \${o.output}\n`;
+  const top =
+    "id: top\nname: top\nuses: {a: a, b: b, c: c, d: d}\nnodes:\n" +
+    ["a", "b", "c", "d"].map((name) => `  ${name}_: {kind: call, call: ${name}}\n`).join("") +
+    "output: ${a_.output}\n";
+  const childResolver = (name: string) =>
+    loadFlow(one(name), { baseDir: tmp, ...(name === "a" || name === "b" ? { sourceLabel: "host/one.yaml" } : {}) });
+  const read = await loadFlow(top, { baseDir: tmp, childResolver });
+  const entries = (named: string) =>
+    ["a", "b", "c", "d"].flatMap((name) => {
+      const file = named.includes(name) ? "one.yaml" : null;
+      return [[`${name}_`, flow(name, file, null)], [`${name}_/o`, flow("go", file, "go")]];
+    });
+  expect(flowsOf(read)).toEqual(entries("ab"));
+  expect(Object.keys(read.source!.files).sort()).toEqual(["<flow>", "<flow>~1", "<flow>~2", "one.yaml", "one.yaml~1"]);
+  // The second text's key, `one.yaml~1`, may be a file's own name in an older record.
+  expect(flowsOf(await loadFlowSource(read.source!))).toEqual(entries("a"));
+});
+
+test("a flow template that a host loads for each of two fillings keeps its path in the record", async () => {
+  const dir = join(tmp, "written");
+  const blank = "id: t\nname: t\nuses: {step: \"{{which}}\"}\nnodes: {s: {kind: call, call: step}}\noutput: ${s.output}\n";
+  writeFileSync(join(dir, "pick.yaml"), blank);
+  const childResolver = (which: string) =>
+    loadFlow(`id: ${which}\ntemplate: ./pick\nfill: {which: ./${which}}\n`, { searchPaths: [dir], sourceLabel: `pick_${which}.yaml` });
+  const top = "id: top\nname: top\nuses: {a: deploy, b: linked}\nnodes: {x: {kind: call, call: a}, y: {kind: call, call: b}}\noutput: ${y.output}\n";
+  const read = await loadFlow(top, { baseDir: dir, childResolver });
+  const picked = (node: string, name: string, which: string) => [
+    [node, flow(name, "written/pick.yaml", null, null, [`written/pick_${which}.yaml`])],
+    [`${node}/s`, flow("step", ...DEPLOY)],
+  ];
+  const sources = [...picked("x", "a", "deploy"), ...picked("y", "b", "linked")];
+  expect(flowsOf(read)).toEqual(sources);
+  expect(Object.keys(read.source!.files)).toContain("pick.yaml~1");
+  expect(flowsOf(await loadFlowSource(read.source!))).toEqual(sources);
+});
+
+test("an older record's file whose own name is one a record keeps has no path, and never another file's", async () => {
+  const calls = (call: string) => `id: one\nname: one\nnodes: {o: {kind: call, call: ${call}}}\noutput: \${o.output}\n`;
+  const filling = "id: mine\ntemplate: ./blank\nfill: {tool: search, note: hi}\n";
+  const top =
+    "id: top\nname: top\nuses: {a: ./a, b: ./b, c: ./c, d: ./d}\nnodes:\n" +
+    ["a", "b", "c", "d"].map((name) => `  ${name}_: {kind: call, call: ${name}}\n`).join("") +
+    "output: ${a_.output}\n";
+  const files = {
+    "top.yaml": { text: top, refs: { "./a": "ok/one.yaml", "./b": "ok/one.yaml~1", "./c": "ok/<flow>", "./d": "ok/<fill>" } },
+    "ok/one.yaml": { text: calls("search"), refs: {} },
+    "ok/one.yaml~1": { text: calls("quote"), refs: {} },
+    "ok/<flow>": { text: calls("search"), refs: {} },
+    "ok/<fill>": { text: filling, refs: { "template:./blank": "ok/blank.yaml" } },
+    "ok/blank.yaml": { text: WRITTEN["blank.yaml"]!, refs: {} },
+  };
+  const read = await loadFlowSource({ root: "top.yaml", dir: tmp, codeRoot: null, files });
+  expect(flowsOf(read)).toEqual([
+    ["a_", flow("a", "ok/one.yaml", null)],
+    ["b_", flow("b", null, null)],
+    ["c_", flow("c", null, null)],
+    ["d_", flow("d", "ok/blank.yaml", null, null, [null])],
+    ["d_/b", flow("step", "ok/blank.yaml", "step", null, [null])],
   ]);
 });

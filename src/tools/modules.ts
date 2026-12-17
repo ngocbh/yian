@@ -19,7 +19,7 @@ import type { ToolBackground, YieldInfo } from "./background.ts";
 import { isPending, type ToolContext } from "./context.ts";
 import { ToolCheckError } from "./errors.ts";
 import { FunctionTool, type StandardSchemaV1 } from "./function_tools.ts";
-import type { ToolSource } from "./gate.ts";
+import type { GatedSource } from "./gate.ts";
 import { type NodeScope, nodeScopeKey, type SourcedNodeScope, visibleToolName } from "./grants.ts";
 import type { ConsoleSink, ToolModuleThread } from "./module_thread.ts";
 import type { ListedTool, ToolModuleListing } from "./module_worker.ts";
@@ -125,7 +125,7 @@ function listedExport(key: string, listing: ToolModuleListing, name: string): Li
  * group under the alias, each by its export name, and a one-export alias's tool under the alias,
  * each a stand-in with its listed spec that calls its tool on the module's thread. Every entry's
  * identity is its file and export, so two aliases of one file bind a tool once; its source is its
- * alias, the alias's ref as written and the export.
+ * alias, the alias's ref as written, the export and the file.
  *
  * @param sink Takes what a module prints while it serves a stand-in; `null` leaves that to this
  *   process's `console`.
@@ -141,7 +141,7 @@ export function moduleScope(
   const groups = new Map<string, FunctionTool[]>();
   const single: FunctionTool[] = [];
   const identities = new Map<string, string>();
-  const sources = new Map<string, ToolSource>();
+  const sources = new Map<string, GatedSource>();
   for (const { alias, ref, path } of refs) {
     const started = tools.toolModule(path);
     if (started === null) {
@@ -154,13 +154,13 @@ export function moduleScope(
       groups.set(alias, listing.tools.map((listed) => standIn(thread, listed, listed.name, shown(listed), host)));
       for (const listed of listing.tools) {
         bindExport(identities, [alias, listed.name], path, listed.name);
-        sources.set(nodeScopeKey(alias, listed.name), { kind: "module", alias, ref, export: listed.name });
+        sources.set(nodeScopeKey(alias, listed.name), { kind: "module", alias, ref, export: listed.name, path });
       }
     } else {
       const listed = listedExport(key, listing, exportName);
       single.push(standIn(thread, listed, alias, alias, host));
       bindExport(identities, [null, alias], path, listed.name);
-      sources.set(nodeScopeKey(null, alias), { kind: "module", alias, ref, export: listed.name });
+      sources.set(nodeScopeKey(null, alias), { kind: "module", alias, ref, export: listed.name, path });
     }
   }
   return { groups, tools: single, identities, sources };

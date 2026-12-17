@@ -1,7 +1,7 @@
 /**
  * The host's check before each tool call an AGENT's model makes (`BeforeToolCall`, the
  * `beforeToolCall` option of `runFlow` and `advance`): the call it sees, where the call's tool
- * comes from (`ToolSource`), what the call acts on as its tool says (`GatedCall.target`), the
+ * comes from (`GatedSource`), what the call acts on as its tool says (`GatedCall.target`), the
  * decisions it may give, and the bound on the texts a decision carries. A run with a hook records
  * that it is gated, and a resume of it needs one. `StepToolSource` is where a call that the hook
  * never sees comes from, one a step makes itself.
@@ -16,7 +16,8 @@ import { isRecord, jsTypeName } from "../typesys/values.ts";
 import { type BuiltinToolId, isPending, type PendingMarker } from "./context.ts";
 
 /**
- * Where a gated call's tool comes from:
+ * Where a gated call's tool comes from, as a held call's record keeps it (`GatedSource` is what the
+ * host's check sees):
  * - `host`: a host tool, by its own name in its `group` (`null` for a top-level or registry tool): of
  *   a tool two groups share, the one its grant names, or the first that has it for a bare name;
  * - `mcp`: an MCP server's tool, by the server's key in the run's tools and its name there;
@@ -32,21 +33,64 @@ export type ToolSource =
   | { readonly kind: "memory"; readonly input: string; readonly tool: string }
   | { readonly kind: "flow"; readonly flow: string; readonly library: string | null };
 
+/** Where a flow is written, whatever alias, symlink or library it is called through. */
+export interface FlowPlace {
+  /**
+   * The real path of the flow's file, as the run recorded it: a library's for its def, and the flow
+   * template's for a filled flow. A text `loadFlow` was given has the file name of its `sourceLabel`
+   * in the real `baseDir`. `null` when no file holds the flow: one built in code, or in a text given
+   * without a name; and when a record can't tell, of two texts loaded under one path.
+   */
+  readonly path: string | null;
+  /** The flow's own name in that file's `defs:`; `null` when it is the whole file, or built in code. */
+  readonly def: string | null;
+  /**
+   * The fillings of that file, outermost first, each by its real path as `path` is, or `null` for one
+   * with no file: the host's own fills, or a text given without a name. Empty when nothing fills it.
+   */
+  readonly fillings: readonly (string | null)[];
+}
+
+/**
+ * A `ToolSource` as the host's check sees it, with what no record holds: the real `path` of a module
+ * tool's file, its own for a tool it re-exports, and where a flow is written (`FlowPlace`).
+ */
+export type GatedSource =
+  | Exclude<ToolSource, { readonly kind: "module" | "flow" }>
+  | (Extract<ToolSource, { readonly kind: "module" }> & { readonly path: string })
+  | (Extract<ToolSource, { readonly kind: "flow" }> & FlowPlace);
+
+/** The place of a flow built in code. */
+const NOWHERE: FlowPlace = Object.freeze({ path: null, def: null, fillings: Object.freeze([]) });
+
+/**
+ * @internal The source of the flow called `flow`, of library `library` when there is one, whose
+ * compiled graph is `child` (`CompiledFlow.writtenIn`).
+ */
+export function flowSourceOf(flow: string, library: string | null, child: unknown): Extract<GatedSource, { readonly kind: "flow" }> {
+  const written = (child as { readonly writtenIn?: FlowPlace | null } | null)?.writtenIn ?? NOWHERE;
+  return Object.freeze({ kind: "flow", flow, library, ...written });
+}
+
+/** @internal `source` as a hold records it: the fields `isToolSource` takes. */
+export function recordedSource(source: GatedSource): ToolSource {
+  const names = ["kind", ...Object.keys(SOURCE_FIELDS[source.kind])];
+  return Object.fromEntries(names.map((name) => [name, source[name as keyof GatedSource]])) as ToolSource;
+}
+
 /**
  * Where a tool or a flow that a step calls itself comes from (`stepTools`):
  * - `run`: **yian can't tell yet**. The step calls a host tool or an MCP server's, and only the run's
  *   `tools` say which. Match it by its `tool`: in any group and any server when `group` is `null`,
  *   else in the group or the server of that name. Code that reads only `host`, `mcp` and `module`
  *   lets this call pass unseen, so a host that fails closed refuses each `run` it can't rule out;
- * - `host`, `mcp` and `memory`: as in `ToolSource`, a memory's `input` being the step's own flow's;
- * - `module`: as in `ToolSource`, with the real `path` of the module's file, its own for a tool it
- *   re-exports. Each file names its aliases itself, so `path` and `export` say which tool it is;
- * - `flow`: a flow by the name the step calls it by, as in `ToolSource`;
+ * - `host`, `mcp`, `memory`, `module` and `flow`: as in `GatedSource`, the names being those of the
+ *   step's own flow. Each file names its aliases itself, so a `module`'s `path` and `export` say which
+ *   tool it is;
  * - `builtin`: yian's own `ask`, `sleep` or `take`.
  */
 export type StepToolSource =
-  | Exclude<ToolSource, { readonly kind: "module" }>
-  | (Extract<ToolSource, { readonly kind: "module" }> & { readonly path: string })
+  | GatedSource
   | { readonly kind: "builtin"; readonly tool: BuiltinToolId }
   | { readonly kind: "run"; readonly group: string | null; readonly tool: string };
 
@@ -64,7 +108,7 @@ export interface GatedCall {
   readonly node: string;
   /** The name the model sees. */
   readonly tool: string;
-  readonly source: ToolSource;
+  readonly source: GatedSource;
   /** The model's parsed arguments, as the recorded reply holds them; never a validator's output. */
   readonly arguments: Readonly<JsonObject>;
   /**

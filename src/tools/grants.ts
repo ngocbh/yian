@@ -13,7 +13,7 @@ import { escapeText, reprText } from "../diagnostics.ts";
 import { ToolSpec } from "../llm/messages.ts";
 import { YianRangeError } from "../typesys/errors.ts";
 import { isRecord } from "../typesys/values.ts";
-import type { ToolSource } from "./gate.ts";
+import type { GatedSource } from "./gate.ts";
 
 /** One authored grant: a tool or a group by name, or some tools of a group. */
 export type ToolGrant =
@@ -171,7 +171,7 @@ export interface NodeScope<T extends { readonly name: string } = { readonly name
    * Where each entry's tool comes from, by `nodeScopeKey`, as the host's check before a model-made
    * call sees it. The scope an agent's calls go through names one for every entry.
    */
-  readonly sources?: ReadonlyMap<string, ToolSource>;
+  readonly sources?: ReadonlyMap<string, GatedSource>;
   /**
    * The entries an agent was offered that this call of the run can't reach, by `nodeScopeKey`: the
    * text the model reads for a call of each, in yian's words.
@@ -181,7 +181,7 @@ export interface NodeScope<T extends { readonly name: string } = { readonly name
 
 /** A node scope that names every entry's source, as one an agent's calls go through does. */
 export type SourcedNodeScope<T extends { readonly name: string }> = NodeScope<T> & {
-  readonly sources: ReadonlyMap<string, ToolSource>;
+  readonly sources: ReadonlyMap<string, GatedSource>;
 };
 
 /** The key a node scope's `identities`, `sources` and `unavailable` name an entry by: `group` is `null` for a top-level tool. */

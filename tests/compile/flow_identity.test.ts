@@ -1790,9 +1790,10 @@ test("a Binding flow layer encodes as a binding", () => {
   });
 });
 
-test("the LLM value types and the adjacency index keep the fingerprint", () => {
+test("the LLM value types, where the flow is written and the adjacency index keep the fingerprint", () => {
   const changed = withLlmConfig({ model: "a" });
   changed.flowLlmValueTypes = [[["model"], Type.scalar(ValueKind.STRING)]];
+  changed.writtenIn = { path: "/flows/app.yaml", def: "step", fillings: [] };
   changed.incomingEdges = new Map();
   changed.outgoingEdges = new Map();
 

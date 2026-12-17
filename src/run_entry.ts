@@ -114,6 +114,7 @@ export {
   type GateContext,
   type GatedCall,
   type GateDecision,
+  type GatedSource,
   hintText,
   holdNotes,
   hostInputs,

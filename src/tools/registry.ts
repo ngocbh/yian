@@ -54,7 +54,7 @@ import {
 } from "./context.ts";
 import { isToolCheckError, ToolCheckError, toolErrorKinds } from "./errors.ts";
 import { FunctionTool, isFunctionTool, type StandardIssue, type StandardResult } from "./function_tools.ts";
-import type { BeforeToolCall, ToolSource } from "./gate.ts";
+import type { BeforeToolCall, GatedSource } from "./gate.ts";
 import { GrantError, type GrantScope, type NodeScope, nodeScope, nodeScopeKey, visibleToolName } from "./grants.ts";
 import { isMcpServer, type McpServer, type RunServers } from "./mcp.ts";
 import type { StartedToolModule } from "./modules.ts";
@@ -929,14 +929,14 @@ export class ToolSet {
    * @throws As `resolve` throws, and RangeError for a node's own tool when its scope names no
    *   sources, as a TOOL node's doesn't (`withNodeScope` refuses a scope that names some, not all).
    */
-  sourceOf(ref: ToolRef): ToolSource {
+  sourceOf(ref: ToolRef): GatedSource {
     const { tool, group, node } = this.locate(ref);
     if (node) {
       const own = this.ownTools?.sources?.get(nodeScopeKey(group, tool.name));
       if (own === undefined) throw new YianRangeError(`this node's tool ${reprText(visibleToolName(group, tool.name))} has no source`);
       return Object.freeze({ ...own });
     }
-    const source: ToolSource =
+    const source: GatedSource =
       group !== null && this.serverKeys.has(group)
         ? { kind: "mcp", server: group, tool: tool.name }
         : { kind: "host", group, tool: tool.name };

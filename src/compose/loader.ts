@@ -87,6 +87,7 @@ import {
   writeAsText,
 } from "../typesys/values.ts";
 import type { FlowSource } from "../runtime/log.ts";
+import type { FlowPlace } from "../tools/gate.ts";
 import type { ToolModuleRef } from "../tools/modules.ts";
 import { RESERVED_TOOL_NAMES } from "../tools/registry.ts";
 import { assemble, type AssembleOptions, type CallableScope as AssemblyScope, ComposedFlow } from "./build/pipeline.ts";
@@ -835,6 +836,8 @@ export function makeFileResolver(
         notFiles.push(shown);
         continue;
       }
+      const reserved = reservedName(real);
+      if (reserved !== null) throw UNLOCATED_DIAGNOSTICS.error(`${shown}: ${reserved}`);
       from?.refs.set(usesRef(path, version), real);
       return ctx.loadOnce(real, async () => {
         // Kept as decoded, as an `!include` of the same file keeps it, whichever reads it first.
@@ -850,7 +853,7 @@ export function makeFileResolver(
         // of it in the load shares, so it holds the refs of all its copies.
         const { document, base, chain } = await parseFlowText(layer, diskChain(ctx, own), ctx.memoryTools.keys());
         const identity = chain === null ? null : chainIdentity(chain);
-        return loadFlowFile(document, null, [base.dir], ctx, base.dir, base.file, identity);
+        return loadFlowFile(document, null, [base.dir], ctx, base.dir, base.file, identity, placeOf(base, chain));
       });
     }
     let message = `flow ${reprText(path)} not found on search path ${writeAsText([...searchPaths])} (looked for ${reprText(name)})`;
@@ -993,7 +996,7 @@ interface LiveTop {
  * reading no file: `loadText` and `inspectTemplate` both start here, so an inspect refuses what a
  * load refuses before either compiles.
  *
- * @throws LoadError for a root named as a host layer, or a host layer over the cap.
+ * @throws LoadError for a root of a reserved name (`reservedName`), or a host layer over the cap.
  * @throws TypeError or RangeError for options `hostFills` refuses, or a `sourceLabel` that isn't text.
  */
 export async function liveTop(text: string, options: LoadOptions): Promise<LiveTop> {
@@ -1005,12 +1008,10 @@ export async function liveTop(text: string, options: LoadOptions): Promise<LiveT
   const ownDir = await realOr(resolvePath(baseDir ?? searchPaths?.[0] ?? process.cwd()));
   const ctx = await newLoadCtx(codeRoot, memoryTools);
   const host = hostFills(options);
-  // A recorded root of such a name is read as a host layer, so no other root may take it.
   const name = rootName(sourceLabel);
-  if (isHostLayer(name)) {
-    throw new LoadDiagnostics(sourceLabel, text).error(`${name} is the host layer's name; rename the file`);
-  }
-  const reserved = `${FILL_LAYER} is the host layer's name; rename the file`;
+  // `<flow>` is the label of a text with no name.
+  const reserved = name === UNNAMED ? null : reservedName(name);
+  if (reserved !== null) throw new LoadDiagnostics(sourceLabel, text).error(reserved);
   const rootFile: ReadFile = { text, refs: new Map() };
   const disk = diskIncludes(ownDir, ctx, rootFile);
   // While a host fills, the host layer is keyed `<fill>` beside the root, so no included file may take it.
@@ -1019,7 +1020,7 @@ export async function liveTop(text: string, options: LoadOptions): Promise<LiveT
       ? disk
       : (path, fail, named) =>
           resolvePath(ownDir, path) === join(ownDir, FILL_LAYER)
-            ? Promise.reject(fail(reserved))
+            ? Promise.reject(fail(reservedName(FILL_LAYER)!))
             : disk(path, fail, named);
   const key = join(ownDir, name);
   const root: LiveTop["root"] = { key, label: sourceLabel, text, dir: ownDir, includes, file: rootFile };
@@ -1081,7 +1082,7 @@ async function loadText(text: string, options: Omit<LoadOptions, "env">): Promis
   // search path); the other entries stay.
   const own = searchPaths === null || searchPaths.length === 0 || base === root;
   const paths = own ? searchPaths : [base.dir, ...searchPaths.slice(1)];
-  const loaded = await loadFlowFile(document, resolver, paths, ctx, base.dir, base.file, identity);
+  const loaded = await loadFlowFile(document, resolver, paths, ctx, base.dir, base.file, identity, placeOf(base, chain));
   if (ctx.codeRoot !== null) {
     await checkHostedCode(hosted, document, ctx.codeRoot);
     checkHostedIncludes(hosted, ctx.codeRoot);
@@ -1504,6 +1505,8 @@ export function diskChain(ctx: LoadCtx, rootDir: string): ChainReader {
       const named = templateFile(ref.path);
       const missing = usesRefHint(ref.path, false, "`template:`");
       const { real, read } = await readDiskFile(from.dir, `${ref.path}.yaml`, ctx, fail, named, TEMPLATE, missing);
+      const reserved = reservedName(real);
+      if (reserved !== null) throw fail(`${named}: ${reserved}`);
       from.file?.refs.set(TEMPLATE_REF + ref.written, real);
       const dir = dirname(real);
       const includes = diskIncludes(dir, ctx, read);
@@ -1629,7 +1632,43 @@ async function loadSourceFile(source: FlowSource, key: string, ctx: LoadCtx): Pr
   const root = sourceLayer(source, key, basename(key), isHostLayer(key));
   const { document, base, chain } = await parseFlowText(root, sourceChain(source), ctx.memoryTools.keys());
   const identity = chain === null ? null : chainIdentity(chain);
-  return loadFlowFile(document, sourceResolver(source, base.key, ctx), null, ctx, base.dir, null, identity);
+  const place = placeOf(base, chain, (recorded) => recordedPath(source, recorded));
+  return loadFlowFile(document, sourceResolver(source, base.key, ctx), null, ctx, base.dir, null, identity, place);
+}
+
+/**
+ * Where the flow parsed from `base`, which `chain` fills, is written; `pathOf` gives the path of the
+ * layer at a key. A host layer and a text without a name are no file.
+ */
+function placeOf(base: Layer, chain: Chain | null, pathOf: (key: string) => string | null = (key) => key): FlowPlace {
+  const fileOf = (layer: Layer): string | null => {
+    const path = layer.host === true ? null : pathOf(layer.key);
+    return path === null || basename(path) === UNNAMED ? null : path;
+  };
+  const fillings = Object.freeze((chain?.fillings ?? []).map(({ layer }) => fileOf(layer)));
+  return Object.freeze({ path: fileOf(base), def: null, fillings });
+}
+
+/**
+ * The path that `source`'s file `key` was read from, or `null` when the key doesn't tell. `<key>~1` is another
+ * text of `<key>`'s path, or, in a record older than `reservedName`, a file of that name. With one text for both
+ * keys, as a flow template has that a host loaded twice, the path is `<key>`'s.
+ */
+function recordedPath(source: FlowSource, key: string): string | null {
+  const first = key.replace(/~\d+$/, "");
+  if (first === key || !Object.hasOwn(source.files, first)) return resolvePath(source.dir, key);
+  return source.files[first]!.text === source.files[key]!.text ? recordedPath(source, first) : null;
+}
+
+/**
+ * @internal Return why no flow file may have the name of `path`, or `null`. A run's record keys its files by name, and
+ * keeps `<flow>` and `<fill>` for texts that are no file, and `~1`, ... for a second text of one path: a resume
+ * would take such a file for one of them.
+ */
+export function reservedName(path: string): string | null {
+  const name = basename(path);
+  const reserved = name === UNNAMED || name === FILL_LAYER || /~\d+$/.test(name);
+  return reserved ? `${reprText(name)} is a name yian reserves; rename the file` : null;
 }
 
 /**
@@ -1742,11 +1781,14 @@ async function flowSource(
   return sourceOf({ path: join(dir, FILL_LAYER), text: hostLayer.text, refs }, dir, ctx.codeRoot);
 }
 
+/** What a root is called that has no name: the default `sourceLabel`, and the file name `rootName` gives. */
+const UNNAMED = "<flow>";
+
 /** Return the file name a root labelled `label` is keyed by: `<flow>` for one with none (`""`, `.`, `..`, `/`). */
 function rootName(label: string): string {
   // Such a label would key the root at the folder itself.
   const name = basename(label);
-  return name === "" || name === "." || name === ".." ? "<flow>" : name;
+  return name === "" || name === "." || name === ".." ? UNNAMED : name;
 }
 
 /** Return the graph of `source`'s files, from its root, each at its path below `source.dir`. */
@@ -2016,6 +2058,8 @@ function rejectIncludedTypedefs(root: SourceCursor, diagnostics: LoadDiagnostics
  * @param file The file as read, which records where the local file resolver sent each of its
  *   `uses:` paths; `null` records nothing.
  * @param identity A filled flow's identity, in place of its flow template's (see `parseFile`).
+ * @param place Where the file's flow is written, and so each of its defs (`CompiledFlow.writtenIn`);
+ *   `null` for nowhere.
  *
  * Exported for tests; hosts call `loadFlow`.
  */
@@ -2027,6 +2071,7 @@ export async function loadFlowFile(
   baseDir: string,
   file: ReadFile | null = null,
   identity: FlowIdentity | null = null,
+  place: FlowPlace | null = null,
 ): Promise<ComposedFlow> {
   const root = document.root;
   const diagnostics = LoadDiagnostics.fromDocument(document);
@@ -2074,6 +2119,7 @@ export async function loadFlowFile(
     diagnostics,
     baseDir,
     codeRoot: ctx.codeRoot,
+    place,
   });
   // Read after the typedefs, which its tags resolve against.
   const flowLlmConfig = readAuthoredLlmConfig(f.llmConfig, "flow", {
@@ -2112,6 +2158,7 @@ export async function loadFlowFile(
       }),
     );
   });
+  staged.compiled.writtenIn = place;
   const code: CodeCheckOptions = {
     diagnostics,
     resolveOrigin: (origin) => scope.catalogBuilder.resolveRegistered(origin),
@@ -2217,6 +2264,7 @@ export class CallableScope implements AssemblyScope {
   readonly #catalogBuilder: SourceCatalogBuilder;
   readonly #baseDir: string | null;
   readonly #codeRoot: string | null;
+  readonly #place: FlowPlace | null;
   readonly #memoryTypes: MemoryTypeTable;
   readonly #private = new Map<string, PrivateCallable>();
   readonly #built = new Map<string, ComposedFlow>();
@@ -2242,6 +2290,7 @@ export class CallableScope implements AssemblyScope {
    *   against (default `null`, the current directory).
    * @param options.codeRoot The real path every tool module's file must resolve inside (default
    *   `null`, which confines nothing).
+   * @param options.place Where the file's flow is written, and so each def (default `null`, for nowhere).
    * @param options.memoryTypes How the file's flow inputs read memory types beyond the
    *   built-ins (default: none).
    * @throws LoadError when a name is declared in both `defs:` and `uses:`.
@@ -2258,11 +2307,13 @@ export class CallableScope implements AssemblyScope {
       diagnostics?: LoadDiagnostics | null;
       baseDir?: string | null;
       codeRoot?: string | null;
+      place?: FlowPlace | null;
       memoryTypes?: MemoryTypeTable;
     } = {},
   ) {
     const { defsCursor = null, usesCursor = null, catalogBuilder = null, diagnostics = null, baseDir = null } = options;
     this.#codeRoot = options.codeRoot ?? null;
+    this.#place = options.place ?? null;
     this.#memoryTypes = options.memoryTypes ?? NO_MEMORY_TYPES;
     const ownedDiagnostics = diagnostics ?? LoadDiagnostics.fromCursor(defsCursor ?? usesCursor);
     const both = Object.keys(defsSection)
@@ -2462,9 +2513,11 @@ export class CallableScope implements AssemblyScope {
           { range: defCursor?.range ?? null },
         );
       }
-      return this.#buildOnce(flowId, () =>
-        loadDef(flowId, this.#defsSection[flowId]!, this.#registry, this, defCursor),
-      );
+      return this.#buildOnce(flowId, () => {
+        const def = loadDef(flowId, this.#defsSection[flowId]!, this.#registry, this, defCursor);
+        def.compiled.writtenIn = this.#place === null ? null : Object.freeze({ ...this.#place, def: flowId });
+        return def;
+      });
     }
     if (this.#modules.has(flowId)) {
       throw this.#diagnostics.error(`\`${flowId}\` is a tool module; call its tools from a \`call\` node`);

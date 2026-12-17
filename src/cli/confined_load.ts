@@ -13,7 +13,7 @@ import { dirname, relative, resolve } from "node:path";
 
 import type { ComposedFlow } from "../compose/build/pipeline.ts";
 import { LoadError } from "../compose/helpers/errors.ts";
-import { inspectTemplate, loadFlow, type LoadOptions, type TemplateReport, usesRefHint } from "../compose/loader.ts";
+import { inspectTemplate, loadFlow, type LoadOptions, reservedName, type TemplateReport, usesRefHint } from "../compose/loader.ts";
 import { parseSourceDocument } from "../compose/parse/file.ts";
 import type { Env } from "../defaults.ts";
 import { Diagnostic, reprText } from "../diagnostics.ts";
@@ -112,11 +112,24 @@ export async function inspectConfined(
   fills: RootFills = {},
 ): Promise<TemplateReport> {
   const resolved = resolveFlowPath(path);
-  const sourceLabel = confinedLabel(root, resolved);
+  const sourceLabel = flowLabel(root, resolved);
   const options = { sourceLabel, baseDir: dirname(resolved), codeRoot: root, env, ...fills };
   const report = await inspectTemplate(text.replace(/\r\n?/g, "\n"), options);
   if (setsSystemPaths(report.value)) throw systemPathsError();
   return report;
+}
+
+/**
+ * Return the label of the flow file at `resolved` (`confinedLabel`), refusing a name that a run's record
+ * keeps: `loadFlow` would take a file named `<flow>` for a text without a name.
+ *
+ * @throws {LoadError} `compose.outside_root` for a path outside `root`; `compose.load` for such a name.
+ */
+function flowLabel(root: string, resolved: string): string {
+  const shown = confinedLabel(root, resolved);
+  const reserved = reservedName(resolved);
+  if (reserved !== null) throw new LoadError(new Diagnostic({ code: "compose.load", message: reserved }));
+  return shown;
 }
 
 /**
@@ -162,7 +175,7 @@ async function loadConfinedSource(
 ): Promise<ComposedFlow> {
   // Resolved paths are compared, so a symlinked root (/var -> /private/var on macOS) works.
   const resolved = resolveFlowPath(path);
-  const shown = confinedLabel(root, resolved);
+  const shown = flowLabel(root, resolved);
   if (loading.has(resolved)) throw new Error(`flow-reference cycle at ${shown}`);
   // One flow per file serves every importer, as the default file resolver does: the loader copies
   // a child per alias, and a file reached along several paths (a diamond) would otherwise load

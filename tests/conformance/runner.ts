@@ -25,7 +25,7 @@ import { createServer } from "node:http";
 import type { IncomingHttpHeaders, IncomingMessage, Server, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { constants, tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Document, isCollection, isMap, isNode, isScalar, isSeq, parseDocument, visit } from "yaml";
@@ -141,7 +141,7 @@ import { backgroundOf, emptyRunScan, foldRunScan, unfinishedStatus } from "../..
 import { addCrashedAttempts } from "../../src/runtime/state.ts";
 import { waitInfos, wakeableNodes, wakeAt, withdrawableEvents } from "../../src/runtime/waits.ts";
 import { ASK, pending, type ToolContext } from "../../src/tools/context.ts";
-import type { BeforeToolCall, GateDecision } from "../../src/tools/gate.ts";
+import type { BeforeToolCall, GatedSource, GateDecision } from "../../src/tools/gate.ts";
 import {
   PermanentToolError,
   ReportedToolError,
@@ -2527,6 +2527,14 @@ function onStore(access: ModelAccess, store: ConnectionStore): ModelAccess {
   };
 }
 
+/** Return a checked call's `source` as data, each path of it from the case directory `dir`. */
+function sourceForm(source: GatedSource, dir: string): Case {
+  const from = (path: string | null): string | null => (path === null ? null : relative(dir, path));
+  if (source.kind === "module") return { ...source, path: from(source.path) };
+  if (source.kind === "flow") return { ...source, path: from(source.path), fillings: source.fillings.map(from) };
+  return { ...source };
+}
+
 /**
  * Return the case's host: each stub tool call is recorded and takes its script's next entry, as
  * each ask (a TOOL `ask` or an agent's `ask_user`) takes the next `host.human` answer of its node,
@@ -2783,7 +2791,7 @@ function host(case_: Case, log: string, env: Env, flow: ComposedFlow, memories?:
     return (call) => {
       const { tool: name, callId, node, source, attempt } = call;
       const scopes = call.scopes.map(({ scope, callId: id }) => ({ scope, call_id: ids.uncut(id) }));
-      gateCalls.push({ tool: name, call_id: ids.uncut(callId), node, source: { ...source }, arguments: call.arguments as Case, attempt: BigInt(attempt), scopes });
+      gateCalls.push({ tool: name, call_id: ids.uncut(callId), node, source: sourceForm(source, realpathSync(dirname(log))), arguments: call.arguments as Case, attempt: BigInt(attempt), scopes });
       // The run's ask handler and its skill loader are never checked.
       if (source.kind === "host" && source.group === null && ["ask_user", "load_skill"].includes(name)) {
         problems.push({ text: `the hook was asked about \`${name}\`, which is never checked` });

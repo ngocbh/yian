@@ -142,8 +142,8 @@ interface SignerOptions {
  * since a run takes its messages through `send`. A host binds memories and inboxes itself.
  *
  * @throws TypeError when `flow` isn't a `ComposedFlow`.
- * @throws RangeError when `flow` is a library, or an input's type has no JSON Schema (one holding
- *   `None`), naming the input.
+ * @throws RangeError when `flow` is a library; when an input's type has no JSON Schema (one holding
+ *   `None`, or too many types), naming the input; or when only all of them together are too many.
  */
 export function inputSchema(flow: ComposedFlow): JsonObject {
   checkFlow(flow, "inputSchema");
@@ -404,8 +404,8 @@ function takeInputs(flow: ComposedFlow, inputs: unknown, errors: InputError[]): 
 
 /**
  * Check each memory instance `inputs` gives as a run checks them before it opens them
- * (`checkBindings`), each with the ones before it that passed, so a refusal names its input and
- * goes to `errors`. An input in `refused` isn't checked.
+ * (`memoryBindings`, `checkBindings`), each with the ones before it that passed, so a refusal names
+ * its input and goes to `errors`. An input in `refused` isn't checked.
  *
  * @throws TypeError when a memory's class declares a malformed contract, as `runFlow` throws.
  */
@@ -416,14 +416,16 @@ function checkMemories(
   errors: InputError[],
 ): void {
   const hostTypes = memoryTypeTools(flow.memoryTypes);
-  const passed: MemoryBinding[] = [];
-  for (const binding of memoryBindings(flow.input.filter((param) => !refused.has(param.name)), inputs)) {
+  let passed: MemoryBinding[] = [];
+  for (const param of flow.input) {
+    if (refused.has(param.name)) continue;
     try {
-      checkBindings([...passed, binding], hostTypes);
-      passed.push(binding);
+      const bound = [...passed, ...memoryBindings([param], inputs)];
+      checkBindings(bound, hostTypes);
+      passed = bound;
     } catch (error) {
       if (!(error instanceof RangeError)) throw error;
-      errors.push({ input: binding.input, message: error.message });
+      errors.push({ input: param.name, message: error.message });
     }
   }
 }

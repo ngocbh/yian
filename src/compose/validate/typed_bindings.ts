@@ -34,12 +34,13 @@
  *
  * Knows about: `compile/validation` (the type relation), `compile/output_contracts` (output-contract
  * inference, literals and the `${item}` scope), `compile/model`, `expr` (template scanning),
- * `typesys`, `nodes` (binding carriers, the LOOP node, the AGENT's reserved key), `compose/helpers`
- * (load diagnostics and tag labels), `compose/nodes/base` and the narrowing view.
+ * `typesys`, `defaults`, `nodes` (binding carriers, the LOOP node, the AGENT's reserved key),
+ * `compose/helpers` (load diagnostics and tag labels), `compose/nodes/base` and the narrowing view.
  */
 
 import type { FlowOutput } from "../../compile/model.ts";
 import { typeRelation } from "../../compile/validation.ts";
+import { current } from "../../defaults.ts";
 import { compareCodeUnits, reprText, type SourceRange } from "../../diagnostics.ts";
 import { Tree } from "../../expr/grammar.ts";
 import { LLM_CONFIG_KEY } from "../../nodes/agent/llm_values.ts";
@@ -58,12 +59,14 @@ import type { TypeRegistry } from "../../typesys/types.ts";
 import {
   buildValueAs,
   canonicalTypeLabel,
+  cutText,
   isDictType,
   isList,
   isListKind,
   isRecord,
   type Type,
   TypeCheckError,
+  TypePairs,
 } from "../../typesys/values.ts";
 import { LoadDiagnostics, type LoadError, locatedError, shownLiteral } from "../helpers/errors.ts";
 import {
@@ -414,7 +417,7 @@ function bindingError(
   if (typeRelation(inferred.type, declared) !== "disjoint") return null;
   const shown =
     binding.source instanceof ValueTemplate
-      ? templateLabel(binding.source.value, stringContract)
+      ? cutText(templateLabel(binding.source.value, stringContract), current().maxFailureChars)
       : canonicalTypeLabel(inferred.type);
   let message = `declared ${label()}, but the value is ${shown}`;
   const inTree =
@@ -565,12 +568,20 @@ function missingInTree(
  * Find a record in an inferred type that misses required fields of the declared one.
  *
  * The walk follows record fields that both types have, or a record's fields into a dict's value
- * type, and that can never fit.
+ * type, and that can never fit, each pair of types once.
  *
  * @returns The record's path and its missing required fields, or `null` when no record has that
  *   problem.
  */
-function missingInType(inferred: Type, declared: Type, path: ValuePath): [ValuePath, string[]] | null {
+function missingInType(
+  inferred: Type,
+  declared: Type,
+  path: ValuePath,
+  seen: TypePairs<true> = new TypePairs(),
+): [ValuePath, string[]] | null {
+  // The first problem found ends the walk, so a pair seen before had none.
+  if (seen.get(inferred, declared) !== undefined) return null;
+  seen.set(inferred, declared, true);
   const missing = missingRequiredFields(inferred, declared);
   if (missing.length > 0) return [path, missing];
   if (inferred.fields === undefined) return null;
@@ -581,7 +592,7 @@ function missingInType(inferred: Type, declared: Type, path: ValuePath): [ValueP
   for (const [name, field] of fields) {
     const foundType = inferred.fields.get(name);
     if (foundType === undefined || typeRelation(foundType, field) !== "disjoint") continue;
-    const found = missingInType(foundType, field, [...path, name]);
+    const found = missingInType(foundType, field, [...path, name], seen);
     if (found !== null) return found;
   }
   return null;

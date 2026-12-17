@@ -131,6 +131,9 @@ output: ${input.signal.score}
 - A typedef can't take a built-in name, such as `str`, `Optional`, `Message` or the memory
   types `FileMemory` and `VectorDBMemory`, and can't name a memory type.
 - Every typedef is checked when the flow loads, even one nothing uses.
+- A model's schema writes a typedef out at each place that names it. An agent's `output:`, an `ask`'s
+  `output:` or a granted flow's inputs that come to more than 100,000 types and `Literal` values that
+  way (`YIAN_MAX_YAML_NODES`) are a load error. Type a part of them as `object`.
 
 `Literal` values are text. One `Literal` fits where another is expected when its values are a
 subset.

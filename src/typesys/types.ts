@@ -14,7 +14,6 @@ import {
   type Bounds,
   BUILTIN_CONSTANTS,
   boundText,
-  canonicalTypeLabel,
   canonicalUnionOrder,
   dictType,
   IDENTIFIER_PATTERN,
@@ -27,6 +26,7 @@ import {
   Type,
   TypeCheckError,
   typeEquals,
+  typeLabelNaming,
   typeLevels,
   typesOverlap,
   unionTagFields,
@@ -1026,7 +1026,7 @@ export function builtinType(name: string): Type | null {
  * written by its name rather than field by field.
  */
 export function shownTypeLabel(type: Type): string {
-  return canonicalTypeLabel(type).replaceAll(canonicalTypeLabel(builtinType("Message")!), "Message");
+  return typeLabelNaming(type, { name: "Message", type: builtinType("Message")! });
 }
 
 let messagesType: Type | undefined;

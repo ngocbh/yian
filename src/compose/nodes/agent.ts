@@ -70,6 +70,7 @@ import {
   isList,
   isMemoryType,
   isRecord,
+  tooManyTypes,
   type Type,
   typeLevels,
   ValueKind,
@@ -1072,6 +1073,10 @@ export class AgentDescriptor extends NodeDescriptor {
             "deeper value in a CODE node",
           { range: outputsRange },
         );
+      }
+      const tooMany = tooManyTypes([node.outputContract.type], "a JSON Schema");
+      if (tooMany !== null) {
+        throw ctx.diagnostics.error(`node ${id}: this AGENT's \`output:\` holds ${tooMany}`, { range: outputsRange });
       }
       try {
         typeToSchema(node.outputContract.type);

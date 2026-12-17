@@ -706,14 +706,14 @@ same rules: each file of its chain of fillings must be inside `DIR`, and a flow 
 confine it.
 
 With `--json`, `flows` holds one result per argument, in order. A flow that loads gives its `id`,
-`name`, `description`, `inputs`, each input with its `type`, `required` and `has_default`, and
-`run_start_tools`, each with its `node` path, `site`, `name` and `hint`. `site` names the call when
-it isn't the node at `node`: a `call(...)`'s site, or the `map` or `loop` that runs the tool
-(`map node 'm'`, and `node` is the map's path); otherwise it is `null`. `hint` is `{what, name}`,
-such as `{"what": "def", "name": "greet"}`, or `null` when nothing is close. Every ok result has
-`template` and `holes`: `holes` lists each hole in name order as `{name, filled_by}`, where
-`filled_by` is `{file, line}`, `{"file": "--fill", "line": null}` for a `--fill` value, or `null`
-while the hole is open. A flow template's result is only `path`, `ok`, `template: true` and
+`name`, `description`, `inputs`, each input with its `type` (cut when very long), `required` and
+`has_default`, and `run_start_tools`, each with its `node` path, `site`, `name` and `hint`. `site`
+names the call when it isn't the node at `node`: a `call(...)`'s site, or the `map` or `loop` that
+runs the tool (`map node 'm'`, and `node` is the map's path); otherwise it is `null`. `hint` is
+`{what, name}`, such as `{"what": "def", "name": "greet"}`, or `null` when nothing is close. Every
+ok result has `template` and `holes`: `holes` lists each hole in name order as `{name, filled_by}`,
+where `filled_by` is `{file, line}`, `{"file": "--fill", "line": null}` for a `--fill` value, or
+`null` while the hole is open. A flow template's result is only `path`, `ok`, `template: true` and
 `holes`. A flow that doesn't load gives `diagnostics`:
 
 ```json

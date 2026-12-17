@@ -7,12 +7,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import process from "node:process";
 
+import { tagText } from "../../src/compose/helpers/tags.ts";
 import { loadFlow } from "../../src/compose/loader.ts";
 import { BUILTIN, DefaultsError, forget, install, reload } from "../../src/defaults.ts";
 import type { Failure } from "../../src/diagnostics.ts";
 import { checkInputNames } from "../../src/nodes/binding.ts";
 import { outputContractOrigin, Parameter } from "../../src/nodes/contracts.ts";
 import { runFlow } from "../../src/run.ts";
+import { readTypedefs, shownTypeLabel, typeFor } from "../../src/typesys/types.ts";
 import {
   buildValueAs,
   canonicalTypeLabel,
@@ -449,4 +451,64 @@ test.each([
   const failure = await failureOf(fn);
   expect(failure.nodeId).toBe("b");
   expect(failure.message).toBe(`output at s: ${name} is not a yian value`);
+});
+
+test("a label is whole up to YIAN_MAX_FAILURE_CHARS code points, and cut there as `cutText` cuts it", () => {
+  const typ = typeFor("R", readTypedefs({ R: Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`😀${i}`, "Optional(int(1..9))"])) }));
+  const whole = canonicalTypeLabel(typ);
+  const length = codePointCount(whole);
+  expect(length).toBeGreaterThan(500);
+  for (const cap of [length, length - 1, 7, 1]) {
+    reload((name) => (name === "YIAN_MAX_FAILURE_CHARS" ? String(cap) : undefined));
+    expect(canonicalTypeLabel(typ)).toBe(cutText(whole, cap));
+    expect(shownTypeLabel(typ)).toBe(cutText(whole, cap));
+  }
+});
+
+test("a label of 90 records that each hold the one before twice is cut without writing it out", () => {
+  let reads = 0;
+  class Counted extends Map<string, Type> {
+    override get(name: string): Type | undefined {
+      reads += 1;
+      return super.get(name);
+    }
+  }
+  const pair = (typ: Type) => new Type({ kind: ValueKind.OBJECT, fields: new Counted([["p", typ], ["q", typ]]), required: new Set(["p", "q"]) });
+  let typ = Type.scalar(ValueKind.INTEGER);
+  for (let level = 0; level < 90; level++) typ = pair(typ);
+  const label = canonicalTypeLabel(typ);
+  expect(label).toMatch(/^\{"p":\{"p":.*… \(\d\.\d+e\+\d+ more characters\)$/);
+  expect([...label].length).toBeLessThan(10_050);
+  // Each record's two fields for its length, then those the shown part reaches.
+  expect(reads).toBeLessThan(2 * 90 + 10_000);
+});
+
+test("a tag a message suggests is whole, however short labels are cut", () => {
+  reload((name) => (name === "YIAN_MAX_FAILURE_CHARS" ? "1" : undefined));
+  expect(tagText(typeFor("Optional(list(int(1..12)))", new Map()))).toBe("Optional(list(int(1..12)))");
+});
+
+describe("two types whose labels are cut to the same text are named by their typedefs", () => {
+  const wide = (name: string, last: string) =>
+    `  ${name}: {${Array.from({ length: 900 }, (_, i) => `field_${100 + i}: int`).join(", ")}, zz: ${last}}\n`;
+  const types = wide("A", "int(1..5)") + wide("B", "int(1..9)") + wide("C", "int(6..9)");
+  const load = (body: string) => loadFlow(`id: f\nname: f\ntypedefs:\n${types}${body}`);
+  /** A call of a def, or a loop over one, that is given `x` as an `A`, takes it as `taken` and returns it as `returned`. */
+  const called = (kind: string, taken: string, returned: string) =>
+    `defs:\n  d:\n    input: {x: !${taken} , r: !${returned} }\n    nodes: {}\n    output: {x: "\${input.r}", r: "\${input.r}"}\n` +
+    `input: {x: !A , r: !${returned} }\nnodes:\n  c: {${kind}, call: d, input: {x: "\${input.x}", r: "\${input.r}"}}\noutput: \${c.output}\n`;
+
+  test.each([
+    ["a call's input", called("kind: call", "C", "C"), "child expects 'C', source is 'A'"],
+    ["a loop's seed and what its body returns", called("kind: loop, times: 2", "A", "C"), "body output is 'C', carried source is 'A'"],
+    ["what a loop's body returns and takes", called("kind: loop, times: 2", "A", "B"), "returns 'x' as B, but takes 'x' as A"],
+  ])("%s", async (_, body, message) => {
+    await expect(load(body)).rejects.toThrow(message);
+  });
+
+  test("a list of many such values is cut too", async () => {
+    const list = Array(1000).fill('"${input.x}"').join(", ");
+    const error = await load(`input: {x: !C }\nnodes: {}\noutput: !int [${list}]\n`).catch((each: Error) => each);
+    expect((error as Error).message.length).toBeLessThan(BUILTIN.maxFailureChars + 200);
+  });
 });

@@ -118,10 +118,15 @@ export const ENTRIES = Object.freeze([
     maximum: 200,
   }),
   // Aliases make a document's expanded size exponential in its text, and every later
-  // step, including the run log (JSON has no aliases), costs per expanded node.
+  // step, including the run log (JSON has no aliases), costs per expanded node. A typedef named in
+  // several places does the same to a schema, which holds it at each; one of this many types is
+  // megabytes, past what any model reads.
   entry("MAX_YAML_NODES", {
     default: 100_000,
-    description: "Most nodes a YAML document yian reads may expand to, counting each alias as a copy",
+    description:
+      "Most nodes a YAML document yian reads may expand to, counting each alias as a copy; " +
+      "also the most types and Literal values a JSON Schema or an ask's answer schema may hold, " +
+      "counting each use of a typedef as a copy",
     group: "limit",
     minimum: 1,
   }),
@@ -199,7 +204,9 @@ export const ENTRIES = Object.freeze([
   // as the message and inside the traceback.
   entry("MAX_FAILURE_CHARS", {
     default: 10_000,
-    description: "Longest message or traceback a failure records; a longer one is cut and says how much was cut",
+    description:
+      "Longest message or traceback a failure records, and longest type a message names; " +
+      "a longer one is cut and says how much was cut",
     group: "limit",
     minimum: 1,
   }),

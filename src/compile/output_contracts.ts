@@ -402,22 +402,30 @@ function listContract(items: readonly (OutputContract | null)[]): ValueContract 
   // runtime check covers it) instead of failing the load.
   if (items.length === 0 || !items.every((item) => isExactly(item, ValueContract))) return null;
   const types = items.map((item) => item.type);
-  const element = joinedType(types) ?? joinedType(types.map(widened));
+  const element = joinedType(types) ?? joinedType(types.map((typ) => widened(typ)));
   if (element === null) return null;
   return new ValueContract(new Type({ kind: listKindForElement(element), element }));
 }
 
-/** Return `typ` with literal refinements (tags, bounds) dropped, at every depth. */
-function widened(typ: Type): Type {
-  return typ.replace({
-    tags: undefined,
-    bounds: undefined,
-    fields:
-      typ.fields === undefined
-        ? undefined
-        : new Map([...typ.fields].map(([name, field]) => [name, widened(field)] as const)),
-    element: typ.element === undefined ? undefined : widened(typ.element),
-  });
+/**
+ * Return `typ` with literal refinements (tags, bounds) dropped, at every depth. `made` holds the
+ * copies made so far, so a type that stands in several places is one type in the copy too.
+ */
+function widened(typ: Type, made: Map<Type, Type> = new Map()): Type {
+  let copy = made.get(typ);
+  if (copy === undefined) {
+    copy = typ.replace({
+      tags: undefined,
+      bounds: undefined,
+      fields:
+        typ.fields === undefined
+          ? undefined
+          : new Map([...typ.fields].map(([name, field]) => [name, widened(field, made)] as const)),
+      element: typ.element === undefined ? undefined : widened(typ.element, made),
+    });
+    made.set(typ, copy);
+  }
+  return copy;
 }
 
 /**

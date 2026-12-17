@@ -199,35 +199,38 @@ export function requireProvenType(
   const bindingLabel = options.bindingLabel;
   const bindingRange = options.bindingRange ?? null;
   const diagnostics = options.diagnostics ?? new LoadDiagnostics();
-  const prove = (child: Type) => requireProvenType(child, { bindingLabel, bindingRange, diagnostics });
   const fail = (reason: string) => inferenceError(bindingLabel, bindingRange, reason, diagnostics);
-
-  if (typ.fields !== undefined) {
-    const fields = typ.fields;
-    const required = typ.required ?? new Set<string>();
-    const missing = [...required].filter((name) => !fields.has(name));
-    if (missing.length > 0) {
-      throw fail(`record requires unknown fields ${writeAsText(missing.sort(compareCodeUnits))}`);
-    }
-    for (const [name, fieldType] of fields) {
-      if (!required.has(name) && !fieldType.nullable) {
-        throw fail(`record field ${reprText(name)} is neither required nor nullable`);
+  const proven = new Set<Type>();
+  const prove = (part: Type): void => {
+    if (proven.has(part)) return;
+    if (part.fields !== undefined) {
+      const fields = part.fields;
+      const required = part.required ?? new Set<string>();
+      const missing = [...required].filter((name) => !fields.has(name));
+      if (missing.length > 0) {
+        throw fail(`record requires unknown fields ${writeAsText(missing.sort(compareCodeUnits))}`);
       }
-      prove(fieldType);
+      for (const [name, fieldType] of fields) {
+        if (!required.has(name) && !fieldType.nullable) {
+          throw fail(`record field ${reprText(name)} is neither required nor nullable`);
+        }
+        prove(fieldType);
+      }
     }
-  }
 
-  for (const member of typ.members ?? []) prove(member);
+    for (const member of part.members ?? []) prove(member);
 
-  if (isListKind(typ.kind)) {
-    if (typ.element === undefined) {
-      throw fail(`list type ${reprText(canonicalTypeLabel(typ))} has no proven element type`);
+    if (isListKind(part.kind)) {
+      if (part.element === undefined) {
+        throw fail(`list type ${reprText(canonicalTypeLabel(part))} has no proven element type`);
+      }
+      prove(part.element);
+    } else if (isDictType(part)) {
+      prove(part.element);
     }
-    prove(typ.element);
-  } else if (isDictType(typ)) {
-    prove(typ.element);
-  }
-
+    proven.add(part);
+  };
+  prove(typ);
   return typ;
 }
 
@@ -239,9 +242,12 @@ export function requireProvenType(
  * type metadata is copied without changing its structural meaning.
  *
  * @param typ The already-proven type to canonicalize.
+ * @param made The copies made so far: a type that stands in several places is one in the copy too.
  * @returns A deep canonical copy; `typ` is never mutated.
  */
-export function canonicalizeInlineType(typ: Type): Type {
+export function canonicalizeInlineType(typ: Type, made: Map<Type, Type> = new Map()): Type {
+  const known = made.get(typ);
+  if (known !== undefined) return known;
   let fields: Map<string, Type> | undefined;
   let required: Set<string> | undefined;
   if (typ.fields === undefined) {
@@ -249,17 +255,17 @@ export function canonicalizeInlineType(typ: Type): Type {
   } else {
     const source = typ.fields;
     fields = new Map(
-      [...source.keys()].sort(compareCodeUnits).map((name) => [name, canonicalizeInlineType(source.get(name)!)]),
+      [...source.keys()].sort(compareCodeUnits).map((name) => [name, canonicalizeInlineType(source.get(name)!, made)]),
     );
     const sourceRequired = typ.required ?? new Set<string>();
     required = new Set([...fields.keys()].filter((name) => sourceRequired.has(name)));
   }
 
   const tags = typ.tags === undefined ? undefined : new Set([...typ.tags].sort(compareCodeUnits));
-  const element = typ.element === undefined ? undefined : canonicalizeInlineType(typ.element);
+  const element = typ.element === undefined ? undefined : canonicalizeInlineType(typ.element, made);
   // Union members are already in canonical order; only their contents are copied.
-  const members = typ.members?.map(canonicalizeInlineType);
-  return new Type({
+  const members = typ.members?.map((member) => canonicalizeInlineType(member, made));
+  const copy = new Type({
     kind: typ.kind,
     fields,
     required,
@@ -270,6 +276,8 @@ export function canonicalizeInlineType(typ: Type): Type {
     members,
     memory: typ.memory,
   });
+  made.set(typ, copy);
+  return copy;
 }
 
 /**

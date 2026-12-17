@@ -49,6 +49,7 @@ import {
   isRecord,
   joinedType,
   listKindForElement,
+  tooManyTypes,
   Type,
   ValueKind,
   valueRepr,
@@ -566,6 +567,12 @@ export class ToolDescriptor extends NodeDescriptor {
       }
       // The host answers `T` for `output: !Optional(T)`: null means nobody answered in time.
       const answer = isExactly(node.outputContract, ValueContract) ? node.outputContract.type : null;
+      const tooMany = answer === null ? null : tooManyTypes([answer], "an answer schema", answerParts);
+      if (tooMany !== null) {
+        throw ctx.diagnostics.error(`${this.wording.node()}: this ask's \`output:\` holds ${tooMany}`, {
+          range: this.fieldRanges.get(siteKey("field", "outputs")) ?? this.range,
+        });
+      }
       node.answerSchema = answerSchema(answer === null ? null : answer.replace({ nullable: false }));
     } else {
       node.outputContract = this.resultContract(ctx);
@@ -1158,6 +1165,11 @@ function fieldSchema(name: string, typ: Type, required: boolean): Readonly<Recor
   const fields = recordFieldSchemas(typ);
   if (fields !== null) entry["fields"] = fields;
   return entry;
+}
+
+/** The types an answer schema writes inside the entry for `typ`: a record's fields, and a list's `Literal`. */
+function answerParts({ fields, kind, element }: Type): readonly Type[] {
+  return [...(fields?.values() ?? []), ...(isListKind(kind) && element?.tags !== undefined ? [element] : [])];
 }
 
 /** Return one answer-schema entry per field of a non-empty record type, else `null`. */

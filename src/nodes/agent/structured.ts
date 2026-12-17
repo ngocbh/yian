@@ -66,8 +66,10 @@ import {
   rejectDeepNesting,
   renderValuePath,
   setField,
+  tooManyTypes,
   type Type,
   TypeCheckError,
+  typeParts,
   unionMemberForTag,
   unionTagFields,
   type Value,
@@ -117,22 +119,21 @@ const IDENTIFIER = new RegExp(`^(?:${IDENTIFIER_PATTERN})$`, "u");
 
 /**
  * A nested record's definition, collected while one schema is built: the `$defs` key it wants,
- * its schema (and that schema's text, to find an identical one), and the `$ref`s to it, which
- * get the final key once every definition is known.
+ * its schema, and the `$ref`s to it, which get the final key once every definition is known.
  */
 interface Definition {
   key: string;
   schema: JsonObject;
-  text: string;
   refs: JsonObject[];
 }
 
 /**
  * The definitions of one schema, in the order they are made (a record after those inside it); the
  * schema a `file` slot gets, which `argumentsSchema` may be given (without one a file has none);
- * and whether a dict is an open object, its value type unvisited (`typeToSchema`'s `openDicts`).
+ * whether a dict is an open object, its value type unvisited (`typeToSchema`'s `openDicts`); and
+ * each definition's index, by its key and its text.
  */
-type Defs = Definition[] & { file?: () => JsonObject; openDicts?: boolean };
+type Defs = Definition[] & { file?: () => JsonObject; openDicts?: boolean; readonly indexes: Map<string, number> };
 
 /** Return an open object's schema: any mapping. */
 function openObject(): JsonObject {
@@ -322,8 +323,9 @@ function define(defs: Defs, position: string, schema: JsonObject): JsonObject {
   // Key order doesn't matter; the text sorts keys. An int and a float bound of equal value
   // differ here, which only costs a separate definition.
   const text = logJson(schema);
-  let index = defs.findIndex((definition) => definition.key === key && definition.text === text);
-  if (index < 0) index = defs.push({ key, schema, text, refs: [] }) - 1;
+  const known = `${key} ${text}`;
+  let index = defs.indexes.get(known);
+  if (index === undefined) defs.indexes.set(known, (index = defs.push({ key, schema, refs: [] }) - 1));
   // The index stands in for the key until `definitions` knows every clash; it also keeps the
   // text of records referring to different definitions apart.
   const ref: JsonObject = { $ref: `#/$defs/${index}` };
@@ -385,13 +387,17 @@ function wrapper(title: string, field: string, typ: Type, defs: Defs): JsonObjec
  * @param options.openDicts Give a dict an open object's schema without visiting its value type, so
  *   a `file` or `None` in a dict is let through.
  * @throws RangeError when `typ` holds a kind with no structured mapping (`file`, `None`), inside a
- *   dict too unless `openDicts`, or a scalar with malformed bounds.
+ *   dict too unless `openDicts`, or a scalar with malformed bounds; or, before any of it is built,
+ *   when the schema would hold too many types (`tooManyTypes`), since it describes a record at each
+ *   place it stands.
  */
 export function typeToSchema(typ: Type, options: { openDicts?: boolean } = {}): JsonObject | null {
   if (typ.kind === ValueKind.STRING && (typ.tags === undefined || typ.tags.size === 0)) {
     return null; // unconstrained text stays on the ordinary generation path
   }
-  const defs: Defs = Object.assign([], { openDicts: options.openDicts });
+  const { openDicts } = options;
+  rejectLargeSchema([typ], openDicts === true ? (part) => (isDictType(part) ? [] : typeParts(part)) : typeParts);
+  const defs: Defs = Object.assign([], { openDicts, indexes: new Map() });
   let schema: JsonObject;
   if (isBareRecord(typ)) {
     schema = recordSchema(typ, defs, "");
@@ -412,13 +418,15 @@ export function typeToSchema(typ: Type, options: { openDicts?: boolean } = {}): 
  *
  * @param options.file Returns the schema of a `file` slot; without it a file has no schema.
  * @throws RangeError when a type holds a kind with no structured mapping (`None`, or `file`
- *   without `options.file`) or a scalar with malformed bounds.
+ *   without `options.file`) or a scalar with malformed bounds, or the types are too many, as for
+ *   `typeToSchema`.
  */
 export function argumentsSchema(
   args: readonly { readonly name: string; readonly type: Type; readonly required: boolean }[],
   options: { file?: () => JsonObject } = {},
 ): JsonObject {
-  const defs: Defs = Object.assign([], { file: options.file });
+  rejectLargeSchema(args.map(({ type }) => type), typeParts);
+  const defs: Defs = Object.assign([], { file: options.file, indexes: new Map() });
   const properties: JsonObject = {};
   const required: string[] = [];
   for (const { name, type, required: needed } of args) {
@@ -429,6 +437,12 @@ export function argumentsSchema(
   if (required.length > 0) schema.required = required;
   if (defs.length > 0) schema.$defs = definitions(defs);
   return sortKeys(schema);
+}
+
+/** Throw a RangeError when a JSON Schema of `types`, each with the parts `partsOf` gives, would hold too many. */
+function rejectLargeSchema(types: readonly Type[], partsOf: (typ: Type) => readonly Type[]): void {
+  const why = tooManyTypes(types, "a JSON Schema", partsOf);
+  if (why !== null) throw new YianRangeError(why);
 }
 
 /**

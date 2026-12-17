@@ -38,6 +38,7 @@ import { type JsonObject, type JsonValue, parseJson } from "../../src/typesys/js
 import { readTypedefs, typeFor } from "../../src/typesys/types.ts";
 import {
   buildValueAs,
+  dictType,
   isListKind,
   Type,
   TypeCheckError,
@@ -1408,6 +1409,12 @@ describe("TS-only", () => {
       });
     }
     expect(() => typeToSchema(t("dict(str, file)"))).toThrow("no structured mapping for segment type file");
+    // Nor do its types count towards the most a schema may hold.
+    let pairs = t("int");
+    for (let level = 0; level < 90; level++) pairs = record({ p: pairs, q: pairs }, ["p", "q"]);
+    const dict = record({ d: dictType(pairs) }, ["d"]);
+    expect(typeToSchema(dict, { openDicts: true })!["$defs"]).toBeUndefined();
+    expect(() => typeToSchema(dict)).toThrow("too many types for a JSON Schema: more than 100000");
   });
 
   test("file and None have no structured mapping", () => {

@@ -273,7 +273,7 @@ output: \${reply.output}
     const interrupted = await heldRun();
     const { calls } = await interrupt(interrupted.log, "m", { env: NO_ENV });
     const cancelled = await heldRun();
-    const closed = await cancel(cancelled.log, { env: NO_ENV });
+    const closed = await cancel(cancelled.log);
     for (const [call] of [calls, closed]) {
       expect([call!.held, call!.source, Object.isFrozen(call!.source)]).toEqual([true, SOURCE, true]);
     }

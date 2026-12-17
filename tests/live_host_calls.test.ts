@@ -99,12 +99,12 @@ const CALLS: readonly [name: string, which: "first" | "last", kind: string, call
   ['interrupt until "now"', "last", "node_started", (log) => interrupt(log, "m", { env, until: "now" })],
   ["send", "first", "tool_result", (log) => send(log, "m", "look here", { env })],
   ["close", "first", "tool_result", (log) => close(log, "m", { env })],
-  ["cancel", "first", "tool_result", (log) => cancel(log, { env })],
+  ["cancel", "first", "tool_result", (log) => cancel(log)],
   ["complete", "first", "pending", (log, calls) => complete(log, calls[0]!, { output: "yes" }, { env })],
   ["release", "last", "pending", (log, calls) => release(log, calls[1]!, { env })],
   // The run's loop has ended by the time these land.
   ["complete", "first", "run_waiting", (log, calls) => complete(log, calls[0]!, { output: "yes" }, { env })],
-  ["cancel", "last", "run_waiting", (log) => cancel(log, { env })],
+  ["cancel", "last", "run_waiting", (log) => cancel(log)],
 ];
 
 /**

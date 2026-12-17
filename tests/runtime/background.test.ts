@@ -718,7 +718,7 @@ test("a route that proves END unreachable ends the run and settles its open call
 });
 
 test("a cancel and a top-level node failure end the run too", async () => {
-  const cancelled = await ranToEnd(BRANCH, { waiting: (log, env) => cancel(log, { env }) });
+  const cancelled = await ranToEnd(BRANCH, { waiting: (log) => cancel(log) });
   yieldIntoLog(cancelled.log, CALL, { inbox: "m", label: "build 1" });
   const cancelSeq = seqOf(cancelled.log, (e) => e.kind === "run_cancelled");
   expect(replayLog(cancelled.log, cancelled.flow, { through: cancelSeq - 1 }).background.calls.get(CALL)!.state).toBe("open");

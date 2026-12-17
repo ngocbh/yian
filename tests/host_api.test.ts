@@ -35,7 +35,7 @@ import { ToolNode } from "../src/nodes/tool/node.ts";
 import { FileLockError, lockFile, sqliteErrorCode, withWarnings } from "../src/platform.ts";
 import { LoadError } from "../src/compose/helpers/errors.ts";
 import { loadFlow } from "../src/compose/loader.ts";
-import { DefaultsMismatchError } from "../src/defaults.ts";
+import { DefaultsMismatchError, ENTRIES, withEnv } from "../src/defaults.ts";
 import { CallClosed, NodeStarted, NodeSucceeded, NodeWaiting, type RunEvent, RunStarted, RunWaiting } from "../src/events.ts";
 import * as yian from "../src/index.ts";
 import type { Embed } from "../src/llm/embeddings.ts";
@@ -223,7 +223,7 @@ test("a host call that finds the lock held for a moment, as by another process's
   const advanced = await whileHeld(log, 2, () => advance({ log, flow, env }));
   expect([(advanced.outcome as { output: unknown }).output, advanced.tries]).toEqual([{ events: ["hi"], closed: true }, 3]);
   const other = await waitingChat();
-  expect(await whileHeld(other.log, 1, () => cancel(other.log, { env, flow }))).toEqual({ outcome: [], tries: 2 });
+  expect(await whileHeld(other.log, 1, () => cancel(other.log, { flow }))).toEqual({ outcome: [], tries: 2 });
   const started = freshLog();
   const run = await whileHeld(started, 3, () => runFlow(chatFlow(), {}, { log: started, env }));
   expect([(run.outcome as { status: string }).status, run.tries]).toEqual(["waiting", 4]);
@@ -299,7 +299,7 @@ test("a lock that stays held is reported after four tries, within a second, and 
   const fresh = freshLog();
   for (const [at, call] of [
     [log, () => send(log, "m", "hi", { env, flow })],
-    [log, () => cancel(log, { env, flow })],
+    [log, () => cancel(log, { flow })],
     [log, () => advance({ log, flow, env })],
     [fresh, () => runFlow(flow, {}, { log: fresh, env })],
   ] as const) {
@@ -611,6 +611,30 @@ async function waitingAsk(options: { timeout?: string | null; scheduler?: Return
   return { log, flow, tools, callId: `${result.runId}/ask` };
 }
 
+/** An agent whose tool call waits with nested arguments, which its run holds in the recorded reply, beside a call of `gate`. */
+const AGENT_HOLD = `
+id: agent-hold
+name: agent-hold
+llm_config: {provider: openai, model: test-model}
+nodes:
+  reply: {kind: agent, prompt: go, tools: [hold]}
+  gate: {kind: call, call: gate}
+output: \${reply.output}
+`;
+
+/** `AGENT_HOLD` loaded, with the tools and model its run takes to wait on `hold`. */
+async function agentHold() {
+  const hold = new FunctionTool({
+    name: "hold",
+    description: "holds",
+    parametersJsonSchema: { type: "object", properties: { at: {} } },
+    execute: () => pending(),
+  });
+  const gate = new FunctionTool({ name: "gate", description: "opens", parametersJsonSchema: { type: "object", properties: {} }, execute: () => "open" });
+  const model = new ScriptedModel([callReply(["hold", { at: [[["deep"]]] }, "c1"])], { provider: "openai", model: "test-model" });
+  return { flow: await loadFlow(AGENT_HOLD, { env }), tools: { hold, gate }, models: serving(model) };
+}
+
 test("pendingCalls lists an open ask; complete answers it and it leaves the list", async () => {
   const { log, flow, tools, callId } = await waitingAsk();
   const pendingSeq = readRunLog(log).findIndex((envelope) => envelope.kind === "node_step");
@@ -668,7 +692,7 @@ output: \${pick.output}
   const [call] = pendingCalls(log);
   expect(call!.ask).toEqual({ question, questions, answerSchema, title });
   // The calls cancel closes are listed the same way.
-  expect((await cancel(log, { env }))[0]!.ask).toEqual(call!.ask);
+  expect((await cancel(log))[0]!.ask).toEqual(call!.ask);
 });
 
 test("an identical repeat complete is a no-op; a different one is call_settled", async () => {
@@ -706,11 +730,11 @@ test("a complete after an ask timed out and its node settled is ended", async ()
 test("cancel returns the open host calls and ends the run; later calls are ended", async () => {
   const { log, flow, tools, callId } = await waitingAsk();
   const open = pendingCalls(log);
-  expect(await cancel(log, { env, flow })).toEqual(open);
+  expect(await cancel(log, { flow })).toEqual(open);
   expect(readRunLog(log).at(-1)!.record).toBeInstanceOf(RunCancelledRecord);
   expect(pendingCalls(log)).toEqual([]);
   await refusedWith(log, () => complete(log, callId, { output: "yes" }, { env, flow }), "ended");
-  await refusedWith(log, () => cancel(log, { env, flow }), "ended");
+  await refusedWith(log, () => cancel(log, { flow }), "ended");
   expect((await advance({ log, flow, tools, env })).status).toBe("cancelled");
 });
 
@@ -731,23 +755,23 @@ test("cancel ends a run whose flow no longer loads, from its records alone", asy
   const copy = freshCopy(log);
   const open = pendingCalls(copy);
   expect(open.map((call) => call.callId)).toEqual([`${result.runId}/ask`]);
-  expect(await cancel(copy, { env })).toEqual(open);
+  expect(await cancel(copy)).toEqual(open);
   expect(readRunLog(copy).at(-1)!.record).toBeInstanceOf(RunCancelledRecord);
   expect(pendingCalls(copy)).toEqual([]);
-  await refusedWith(copy, () => cancel(copy, { env }), "ended");
+  await refusedWith(copy, () => cancel(copy), "ended");
 });
 
 test("cancel of a run built in code needs no flow", async () => {
   const { log } = await waitingAsk();
   const copy = freshCopy(log);
-  expect((await cancel(copy, { env })).map((call) => call.tool)).toEqual(["ask"]);
+  expect((await cancel(copy)).map((call) => call.tool)).toEqual(["ask"]);
   expect(readRunLog(copy).at(-1)!.record).toBeInstanceOf(RunCancelledRecord);
 });
 
 test("cancel of a log cut inside its run start is refused, appending nothing", async () => {
   const { log } = await waitingAsk();
   const cut = freshCopy(log, 3);
-  await refusedWith(cut, () => cancel(cut, { env }), "not_started");
+  await refusedWith(cut, () => cancel(cut), "not_started");
 });
 
 test("cancel of an ended run read from its records is refused, appending nothing", async () => {
@@ -755,7 +779,72 @@ test("cancel of an ended run read from its records is refused, appending nothing
   await complete(log, callId, { output: "yes" }, { env, flow });
   expect((await advance({ log, flow, tools, env })).status).toBe("succeeded");
   const copy = freshCopy(log);
-  await refusedWith(copy, () => cancel(copy, { env }), "ended");
+  await refusedWith(copy, () => cancel(copy), "ended");
+});
+
+/** An environment with every setting at a value that isn't its default. */
+const changed = (name: string) => {
+  const setting = ENTRIES.find((each) => each.variable === name);
+  if (setting === undefined) return env(name);
+  return String(setting.default === setting.minimum ? setting.default + 1 : setting.minimum);
+};
+
+describe("cancel ends a run whatever the YIAN_* values are", () => {
+  const by = { kind: "user", name: "Ada" } as const;
+
+  /** Cancel the run at `log` as a host with every setting changed, and expect its open call back and the run ended. */
+  async function expectCancelled(log: string, options: Parameters<typeof cancel>[1] = {}): Promise<void> {
+    const open = pendingCalls(log);
+    expect(open).toHaveLength(1);
+    expect(await withEnv(changed, () => cancel(log, { by, ...options }))).toEqual(open);
+    expect(readRunLog(log).at(-1)!.record).toEqual(new RunCancelledRecord({ by }));
+    expect(inspectRun(log).status).toBe("cancelled");
+  }
+
+  test("the host's, when the run waits in this process or was left by another", async () => {
+    const { log, flow } = await waitingAsk();
+    await expectCancelled(freshCopy(log));
+    await expectCancelled(freshCopy(log), { flow });
+    await expectCancelled(log, { flow });
+  });
+
+  test("the host's, when the open call's arguments nest deeper than the host takes", async () => {
+    const log = freshLog();
+    const { flow, ...options } = await agentHold();
+    expect((await runFlow(flow, {}, { log, env, ...options })).status).toBe("waiting");
+    await expectCancelled(freshCopy(log));
+    await expectCancelled(log);
+  });
+
+  test.each(['{"AGENT_RETRIES":4}', '{"NO_SUCH":5}', '{"MAX_VALUE_NESTING":100000,"NO_SUCH":5}'])(
+    "the run's, also one this yian can't take, with its flow gone: %s",
+    async (defaults) => {
+      const { dir, flow } = await codeAskFlow();
+      const ran = freshLog();
+      await runFlow(flow, {}, { log: ran, env, tools: { ask: pendingAsk() } });
+      unlinkSync(join(dir, "fn.ts"));
+      const log = freshLog();
+      const text = readFileSync(ran, "utf8");
+      expect(text).toContain('"defaults":{}');
+      writeFileSync(log, text.replace('"defaults":{}', `"defaults":${defaults}`));
+      await expectCancelled(log);
+    },
+  );
+
+  test("it refuses env, whatever it is, and the run goes on", async () => {
+    const { log } = await waitingAsk();
+    const before = readFileSync(log);
+    for (const given of [env, null, undefined]) {
+      const error = await rejected(cancel(log, { env: given } as object));
+      expect(error).toBeInstanceOf(RangeError);
+      expect((error as Error).message).toBe("env was removed here: a run is cancelled whatever the YIAN_* values are; drop the option");
+    }
+    expect(readFileSync(log).equals(before)).toBe(true);
+    // Never called: the typecheck finds an `env` in options built elsewhere too.
+    const options = { codeRoot: null, env };
+    // @ts-expect-error env is refused
+    expect(typeof (() => cancel(log, options))).toBe("function");
+  });
 });
 
 test("a node failure while an ask waits leaves pendingCalls empty", async () => {
@@ -953,7 +1042,7 @@ describe("bad arguments and logs, for every host call", () => {
     send: (log: string, options = {}) => send(log, "m", "hi", options),
     complete: (log: string, options = {}) => complete(log, "x", { output: "x" }, options),
     close: (log: string, options = {}) => close(log, "m", options),
-    cancel: (log: string, options = {}) => cancel(log, options),
+    cancel: (log: string) => cancel(log),
     pendingCalls: async (log: string) => pendingCalls(log),
   };
 
@@ -976,7 +1065,7 @@ describe("bad arguments and logs, for every host call", () => {
     });
   }
 
-  for (const name of ["send", "complete", "close", "cancel"] as const) {
+  for (const name of ["send", "complete", "close"] as const) {
     test(`${name}: an offline env with another YIAN_* value is DefaultsMismatchError`, async () => {
       const { log, flow } = await waitingChat();
       const other = (key: string) => (key === "YIAN_MAX_EVENT_BYTES" ? "4096" : env(key));
@@ -1032,33 +1121,34 @@ test("a send during a live run wakes the take while another node runs", async ()
   expect(typeof (await sent!)).toBe("number");
 });
 
-test("cancel during a live run returns the open ask and cancels the run", async () => {
+test("cancel during a live run returns the open call and cancels the run, whatever the caller's YIAN_* values are", async () => {
   const log = freshLog();
-  const askWaiting = Promise.withResolvers<void>();
+  const { flow, tools, models } = await agentHold();
+  const waiting = Promise.withResolvers<void>();
   let open = null as readonly PendingCall[] | null;
   const canceller = new FunctionTool({
     name: "gate",
-    description: "cancels the run once the ask waits",
+    description: "cancels the run once the agent waits",
     parametersJsonSchema: { type: "object", properties: {} },
     execute: async () => {
-      await askWaiting.promise;
-      open = await cancel(log);
+      await waiting.promise;
+      open = await withEnv(changed, () => cancel(log));
       return "done";
     },
   });
-  const result = await runFlow(askFlow(null, [new ToolNode("gate", { toolId: "gate" })]), {}, {
+  const result = await runFlow(flow, {}, {
     log,
     env,
-    numWorkers: 8,
-    tools: { ask: pendingAsk(), gate: canceller },
+    models,
+    tools: { ...tools, gate: canceller },
     onEvent: (event: RunEvent) => {
-      if (event instanceof NodeWaiting && event.nodeId === "ask") askWaiting.resolve();
+      if (event instanceof NodeWaiting && event.nodeId === "reply") waiting.resolve();
     },
   });
   expect(result.status).toBe("cancelled");
-  expect(open).toEqual([expect.objectContaining({ callId: `${result.runId}/ask`, node: "ask", tool: "ask" })]);
+  expect(open).toEqual([expect.objectContaining({ node: "reply", tool: "hold", arguments: { at: [[["deep"]]] } })]);
   expect(result.events.filter((event) => event instanceof CallClosed)).toEqual([
-    new CallClosed({ callId: `${result.runId}/ask`, reason: "cancelled" }),
+    new CallClosed({ callId: open![0]!.callId, reason: "cancelled" }),
   ]);
 });
 
@@ -1101,7 +1191,7 @@ test("codeRoot: an offline call refuses a CODE file outside the recorded root be
   unlinkSync(join(dir, "fn.ts"));
   writeFileSync(join(dir, "fn.ts"), code);
   expect(typeof (await complete(log, callId, { output: "yes" }, options))).toBe("number");
-  expect((await cancel(log, options)).map((call) => call.callId)).toEqual([]);
+  expect((await cancel(log)).map((call) => call.callId)).toEqual([]);
   expect(readRunLog(log).at(-1)!.record).toBeInstanceOf(RunCancelledRecord);
 });
 

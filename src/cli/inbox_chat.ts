@@ -795,7 +795,7 @@ export async function inboxChat(
   };
   const cancelRun = async (path: string): Promise<boolean> => {
     try {
-      await cancel(path, typist);
+      await cancel(path, { by: typist.by });
       return true;
     } catch (error) {
       if (error instanceof DeliveryRefused) return false;

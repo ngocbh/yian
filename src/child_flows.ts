@@ -1895,8 +1895,12 @@ export class ChildFlows {
    * @throws {RangeError} When no child has the id.
    */
   stop(id: string, options: Sent = {}): Promise<ChildStatus> {
-    const move = this.#options.cancel ?? cancel;
-    return this.#deliver(this.#child(id), (log, delivery) => move(log, delivery), options);
+    return this.#deliver(this.#child(id), (log, delivery) => this.#cancel(log, delivery), options);
+  }
+
+  /** Cancel the run at `log` with `delivery`'s options but `env`, which a cancel doesn't take. */
+  #cancel(log: string, { env: _, ...options }: DeliveryOptions): Promise<unknown> {
+    return (this.#options.cancel ?? cancel)(log, options);
   }
 
   /**
@@ -1947,11 +1951,10 @@ export class ChildFlows {
       if (this.#halting.signal.aborted) resolve("halted");
       this.#halting.signal.addEventListener("abort", () => resolve("halted"), { once: true });
     });
-    const move = this.#options.cancel ?? cancel;
     const stopping = [...this.#children.values()].map(async (child) => {
       if (this.#driving(child) && child.status.status === "running") {
         try {
-          const cancelled = await Promise.race([move(child.log, this.#deliveryOptions(child)), halted]);
+          const cancelled = await Promise.race([this.#cancel(child.log, this.#deliveryOptions(child)), halted]);
           if (cancelled === "halted") left.push({ run: child.id, kind: "halted", log: child.log });
           else this.nudge(child.id);
         } catch (error) {

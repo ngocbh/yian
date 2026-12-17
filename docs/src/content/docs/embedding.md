@@ -1101,14 +1101,15 @@ the claim to lapse, and none goes if the tool's result showed the cancel. A clos
 refuses it: `background_settled` (`outcome: cancelled`, `delivered: refused`) drops it, the call
 stays `cancelled`, and `onNote` hears `refused`, quiet.
 
-`cancel` ends the run with no output, and closes its open calls. If your process
-is running the run, its running nodes are stopped at once. Otherwise `cancel` reads only the
-log's records, so it ends a run whose flow no longer loads (a CODE file it ran is gone) and
-needs no `flow`; a log that ends inside its run start is refused with `not_started`. To stop a
-run you may want to resume, abort its `signal` instead: the run records a stop, rejects with the
-signal's reason, and `advance` runs the stopped nodes again. A stop also ends the run's background
-calls: one `background_cancelled` records it, and each call's cancel note (`the run was stopped`)
-follows, before the run lets go of its log, so the stopped agent reads it as the run resumes.
+`cancel` ends the run with no output, and closes its open calls. If your process is running the run,
+its running nodes are stopped at once. Otherwise `cancel` reads only the log's records: it needs no
+`flow`, and ends a run whose flow no longer loads (a CODE file it ran is gone). Your `YIAN_*` values
+and the run's don't matter either, so it takes no `env`. A log that ends inside its run start is
+refused with `not_started`. To stop a run you may want to resume, abort its `signal` instead: the
+run records a stop, rejects with the signal's reason, and `advance` runs the stopped nodes again. A
+stop also ends the run's background calls: one `background_cancelled` records it, and each call's
+cancel note (`the run was stopped`) follows, before the run lets go of its log, so the stopped agent
+reads it as the run resumes.
 
 ### Tell whether an interrupt ended a turn
 
@@ -1221,8 +1222,6 @@ user        [this turn failed or was cut off here]
   it wrote the run's first records, so nothing had run.
 - To read before you `cancel`, make sure nothing moves the old run in between: no `advance`,
   `complete`, `release` or `send`.
-- `cancel` needs the `YIAN_*` values the run started with. With others it throws a
-  `DefaultsMismatchError` that names the ones to give in `env`. Reading the log needs none.
 - The list has no message the agent never read: those are in `unread`. It has no news of the agent's
   background calls either: before the `cancel`, read
   [what to tell the new agent of them](#background-calls-lifetime).
@@ -2332,7 +2331,7 @@ for (let done = false; !done; ) {
 ## Environment and stopping
 
 - `env` is a function `(name) => string | undefined`. `loadFlow`, `runFlow`, `advance`
-  and the host calls read through it instead of `process.env`:
+  and the host calls, except `cancel`, read through it instead of `process.env`:
   provider keys, `HOME`, and every `YIAN_*` setting. Runs with different `env`s don't share
   settings. A resume refuses `YIAN_*` values that differ from the recorded ones.
 - `signal` stops `runFlow` or `advance`. An already-aborted signal rejects before anything is

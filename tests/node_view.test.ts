@@ -554,7 +554,7 @@ test("a take waits until a send wakes it, and its events are rebuilt from the se
 
 test("a node the run's cancel ends has ended, at the cancel's time", async () => {
   const { log } = await run(LISTEN);
-  await cancel(log, { env });
+  await cancel(log);
   const view = await nodeView(log, "heard", 1);
   const cancelled = at(log, "run_cancelled", null);
   expect([view.status, view.endedAt, view.outputs, view.failure]).toEqual(["ended", cancelled, [], null]);

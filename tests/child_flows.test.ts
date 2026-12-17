@@ -29,7 +29,7 @@ import {
 } from "../src/child_flows.ts";
 import { START_ID } from "../src/compile/model.ts";
 import { ComposedFlow } from "../src/compose/build/pipeline.ts";
-import { DefaultsMismatchError, type Env } from "../src/defaults.ts";
+import { DefaultsMismatchError, type Env, withEnv } from "../src/defaults.ts";
 import { reprText } from "../src/diagnostics.ts";
 import { loadFlow } from "../src/compose/loader.ts";
 import {
@@ -1031,6 +1031,33 @@ test(
     expect(await settled(children, "r2")).toMatchObject({ status: "cancelled" });
     expect(inspectRun(children.status("r2").log).status).toBe("cancelled");
     expect((await children.stop("r2")).note).toContain("ended");
+  },
+  TIMEOUT,
+);
+
+test(
+  "stop and dispose cancel a child with an open call nested deeper than the process takes, whose runs have an env of their own",
+  async () => {
+    const env = (name: string) => (name === "YIAN_AGENT_RETRIES" ? "4" : KEYED(name));
+    const hold = tool({ name: "hold", description: "Hold.", parameters: { type: "object", properties: { at: {} } }, execute: () => pending() });
+    const model = new ScriptedModel([1, 2].map((n) => callReply(["hold", { at: [[["deep"]]] }, `c${n}`])), XAI);
+    const children = childRuns({ env, llmConfig: XAI, models: serving(model, env) });
+    const start = async (nodes: string) => {
+      const text = `id: held\nname: held\nnodes:\n${nodes}  reply: {kind: agent, prompt: go, tools: [hold]}\noutput: \${reply.output}\n`;
+      const loaded = await loadFlow(text.replaceAll("@GATE@", join(root, "gate")), { baseDir: root, codeRoot: root, env });
+      return (await chat(children).start(loaded, {}, { tools: { hold } })).log;
+    };
+    const resting = await start("");
+    await settled(children, "r1");
+    const running = await start(BUSY_NODE);
+    await until(() => pendingCalls(running).length === 1);
+    await withEnv((name) => (name === "YIAN_MAX_VALUE_NESTING" ? "2" : undefined), async () => {
+      expect((await children.stop("r1")).note).toBeUndefined();
+      const disposing = children.dispose();
+      openGate();
+      expect(await disposing).toEqual([]);
+    });
+    expect([resting, running].map((log) => inspectRun(log).status)).toEqual(["cancelled", "cancelled"]);
   },
   TIMEOUT,
 );
@@ -4818,7 +4845,7 @@ output: \${heard.output}
       expect(await message(at(log, "nope"))).toEqual(unrecorded("unknown_inbox"));
       await close(log, "notes", { env: NO_ENV });
       expect(await message(owner)).toEqual(unrecorded("inbox_closed"));
-      await cancel(log, { env: NO_ENV });
+      await cancel(log);
       expect(await message(owner)).toEqual(unrecorded("ended"));
       // An inbox that takes no messages can't take an action.
       const text = EMPLOYEE.replace("!Inbox(Message)", "!Inbox(str)");

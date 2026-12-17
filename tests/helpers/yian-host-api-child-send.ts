@@ -18,7 +18,7 @@ try {
   const result =
     op === "send"
       ? await send(log!, "m", "from child", { env: processEnv, flow: processChatFlow() })
-      : await cancel(log!, { env: processEnv });
+      : await cancel(log!);
   process.stdout.write(`${logJson(result)}\n`);
   process.exit(0);
 } catch (error) {

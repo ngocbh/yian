@@ -1037,8 +1037,12 @@ reads the inbox, the first to open it before the next take is stopped, before it
 call, and that first cut names every agent then bound to the inbox. The interrupt lasts the turn,
 the work between two takes (see [Turns and interrupts](/inboxes/#turns-and-interrupts)): the cut
 uses it up, and the next take from any inbox ends one that cut no one. `interrupt` appends nothing
-(`seq: null`) when the run is waiting for the next message on the inbox, or is already stopping.
-Queued steers stay; `withdraw` takes them back.
+(`seq: null`) when the run is waiting for the next message on the inbox, or is already stopping
+and no message came since, as far as `seen`. Queued steers stay; `withdraw` takes them back.
+
+The turn it stops takes what was sent before the interrupt, another sender's messages too, even one
+your view hasn't shown yet and `seen` is before. A message sent after the interrupt gets a turn of
+its own, so a host that holds such messages sends them after it.
 
 Pass `seen`, the seq of the last record your view showed when the person pressed Stop. When a take
 was recorded after it, the turn they meant is over: only its agents still reading the inbox (those

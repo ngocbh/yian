@@ -202,6 +202,12 @@ seq of the last record it showed the person: when a take came after it, the turn
 over, and only its agents still reading the inbox are cut. See
 [Interrupt and cancel](/embedding/#interrupt-and-cancel).
 
+The stopped turn holds what was sent before the interrupt. A message sent after it gets a turn of
+its own, also when the `take: all` that the first message woke hasn't read yet; a take on another
+branch that reads it then doesn't end the interrupt. Several interrupts before that read stop one
+turn, with everything sent before the last of them. A `take: one` reads one message, so only that
+message's turn is stopped.
+
 ## Sleep
 
 A `sleep` waits until a time. Give exactly one of `until:` and `for:`:

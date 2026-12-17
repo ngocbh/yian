@@ -19,18 +19,34 @@ import {
   complete,
   DeliveryRefused,
   disposeBackground,
+  inspectRun,
   interrupt,
+  LiveChannel,
   pendingCalls,
   replayRunLog,
   RunBusyError,
   runFlow,
   send,
+  withdraw,
 } from "../src/run.ts";
-import { BackgroundCancelledRecord, decodeRecord, InterruptedRecord, JsonlRunLog, NodeStepRecord, readRunLog } from "../src/runtime/log.ts";
+import {
+  BackgroundCancelledRecord,
+  decodeRecord,
+  InterruptedRecord,
+  JsonlRunLog,
+  NodeStepRecord,
+  NodeSucceededRecord,
+  PoolCommitRecord,
+  readRunLog,
+  type RunLog,
+  type RunRecord,
+} from "../src/runtime/log.ts";
+import { commitPrepared, prepareNodeSucceeded, prepareNodeWoken, prepareRecord } from "../src/runtime/state.ts";
 import { applyWaitsRecord, WaitsState } from "../src/runtime/waits.ts";
 import { pending } from "../src/tools/context.ts";
 import type { BackgroundCancelled } from "../src/tools/background.ts";
 import { tool } from "../src/tools/function_tools.ts";
+import { withAppendHook } from "./helpers/append_hook.ts";
 import { chatLoop, handleOf, slowTool, until } from "./helpers/background_flows.ts";
 import { hostEnv } from "./helpers/mcp_helpers.ts";
 import { callReply, crashAfter, rejected, serving, textReply, userText } from "./helpers/run_state_fixtures.ts";
@@ -1296,4 +1312,320 @@ test("an interrupt that cancels background calls is one record, or background_ca
   expect(await interrupt(idle.log, "m", { env })).toEqual({ seq: null, nodes: [], calls: [], released: [] });
   expect(readRunLog(idle.log).at(-1)!.seq).toBe(note!.seq);
   await expect(interrupt(idle.log, "m", { env, cancelBackground: "yes" as never })).rejects.toThrow("cancelBackground must be a boolean");
+});
+
+// --- What a Stop covers: the messages sent before it ------------------------------------------- //
+
+/** A chat: each turn's `heard` takes from the inboxes `from`, then `reply`, steered on `m`, answers; the next turn waits for it. */
+const turnsFlow = (from: readonly string[] = ["m"], take = "all") => {
+  const inboxes = [...new Set(["m", ...from])];
+  return `
+id: turns
+name: turns
+llm_config: {provider: openai, model: test-model}
+input:
+${inboxes.map((name) => `  ${name}: !Inbox(str)`).join("\n")}
+nodes:
+  chat:
+    kind: loop
+    input: {${inboxes.map((name) => `${name}: "\${input.${name}}", `).join("")}last: "", closed: false}
+    while: not closed
+    nodes:
+      heard:
+        kind: call
+        call: take
+        input: {from: [${from.map((name) => `"\${input.${name}}"`).join(", ")}], take: ${take}}
+      reply:
+        kind: agent
+        prompt: "answer \${got} \${last}"
+        steer_inbox: \${input.m}
+        input: {got: "\${[e.event for e in heard.output.events]}", last: "\${input.last}"}
+        output: !Optional(str)
+    output: {closed: "\${heard.output.closed}", last: "\${reply.output :- ''}"}
+output: \${chat.output.last}
+`;
+};
+
+/** A run of `text` waiting at its first take, and the options that go on with it. */
+async function atTake(text: string) {
+  const log = freshLog();
+  const flow = await loadFlow(text);
+  const model = new ScriptedModel(Array.from({ length: 6 }, () => textReply("ok")), CONFIG);
+  const options = { env, log, models: serving(model), runId: "r", numWorkers: 0 };
+  expect((await runFlow(flow, {}, options)).status).toBe("waiting");
+  return { log, flow, model, options };
+}
+
+/** What a person or host does, in a word: `Esc`, `Esc:ada`, `close:m`, `undo:uno` (a message taken back), or a message, `q:uno` to inbox `q`. */
+async function act(log: string, step: string): Promise<void> {
+  const [verb, arg] = step.split(":") as [string, string | undefined];
+  if (verb === "Esc") await interrupt(log, "m", { env, by: arg === undefined ? null : { kind: "user", name: arg } });
+  else if (verb === "close") for (const inbox of arg!) await close(log, inbox, { env });
+  else if (verb === "undo") for (const inbox of ["m", "q"]) {
+    const event = said(log).find((each) => each.inbox === inbox && each.text === arg);
+    if (event !== undefined) await withdraw(log, inbox, { env, events: [event.seq] });
+  } else await send(log, arg === undefined ? "m" : verb, arg ?? verb, { env });
+}
+
+/** The messages sent at `log`. */
+const said = (log: string) =>
+  readRunLog(log).flatMap(({ seq, record }) =>
+    record instanceof PoolCommitRecord && /^__start__\.[mq]$/.test(record.key)
+      ? [{ seq, inbox: record.key.at(-1)!, text: String((record.value as { value: unknown }).value) }]
+      : [],
+  );
+
+/** Each turn at `log`: the messages its take read, by its last commit, and whether its reply answered or was cut. */
+function turnsAt(log: string): string {
+  const texts = new Map(said(log).map(({ seq, text }) => [seq, text]));
+  const takes = new Map<string, readonly number[]>();
+  for (const { record } of readRunLog(log)) if (record instanceof PoolCommitRecord && record.take !== null) takes.set(record.nodeId, record.take.events);
+  return [...takes]
+    .map(([nodeId, events]) => {
+      const steps = stepKinds(log, nodeId.replace("heard", "reply"));
+      return `[${events.map((seq) => texts.get(seq)).join(" ")}] ${steps.includes("interrupted") ? "cut" : steps.includes("model_call") ? "answered" : "-"}`;
+    })
+    .join(", ");
+}
+
+/** Run `go`, which writes the run at `log`, and crash it once it has written a record `at` is true for. */
+async function crashAt(log: string, at: (record: RunRecord) => boolean, go: () => Promise<unknown>): Promise<void> {
+  const crash = new Error("crash");
+  const refuse = (to: RunLog) => {
+    if (to.path !== null && to.nextSequence > 0 && at(readRunLog(log).at(-1)!.record)) throw crash;
+  };
+  expect(await withAppendHook(refuse, () => rejected(go()))).toBe(crash);
+}
+
+test.each<[string, string, string, string[], string]>([
+  ["a message after the Stop", "uno Esc tres", "[uno] cut, [tres] answered", ["m"], "all"],
+  ["two after it", "uno Esc tres cuatro", "[uno] cut, [tres cuatro] answered", ["m"], "all"],
+  ["none after it", "uno dos Esc", "[uno dos] cut", ["m"], "all"],
+  ["a second Stop covers what was sent between the two", "uno Esc dos Esc", "[uno dos] cut", ["m"], "all"],
+  ["several Stops stop one turn, up to the last", "uno Esc dos Esc:ada tres", "[uno dos] cut, [tres] answered", ["m"], "all"],
+  ["a second Stop with nothing sent between", "uno Esc Esc tres", "[uno] cut, [tres] answered", ["m"], "all"],
+  ["a close after the Stop", "uno Esc close:m", "[uno] cut", ["m"], "all"],
+  ["a message and a close after it", "uno Esc tres close:m", "[uno] cut, [tres] answered", ["m"], "all"],
+  ["the message after it taken back", "uno Esc tres undo:tres", "[uno] cut", ["m"], "all"],
+  ["the stopped one taken back", "uno Esc tres undo:uno", "[tres] answered", ["m"], "all"],
+  ["the stopped one taken back before the next comes", "uno Esc undo:uno tres", "[tres] answered", ["m"], "all"],
+  ["one of the stopped ones taken back", "uno dos Esc tres undo:dos", "[uno] cut, [tres] answered", ["m"], "all"],
+  ["take: one", "uno Esc tres", "[uno] cut, [tres] answered", ["m"], "one"],
+  ["take: one, the stopped message taken back", "uno dos Esc undo:uno", "[dos] answered", ["m"], "one"],
+  ["take: one, the stopped message taken back from a closed inbox", "uno dos Esc close:m undo:uno", "[dos] answered", ["m"], "one"],
+  ["several inboxes, the next message on the other", "uno Esc q:tres", "[uno] cut, [tres] answered", ["m", "q"], "all"],
+  ["several inboxes, the stopped message on the other", "q:uno Esc tres q:cuatro", "[uno] cut, [tres cuatro] answered", ["m", "q"], "all"],
+  ["several inboxes, one closed", "q:uno Esc q:tres close:mq", "[uno] cut, [tres] answered", ["m", "q"], "all"],
+  ["a Stop on an inbox the take doesn't read", "q:uno Esc q:tres", "[uno] cut, [tres] answered", ["q"], "all"],
+])("a Stop covers what was sent before it, and no more: %s", async (_, steps, turns, from, take) => {
+  const { log, flow, options } = await atTake(turnsFlow(from, take));
+  for (const step of steps.split(" ")) await act(log, step);
+  const unread = inspectRun(log).unread.map(({ seq }) => seq);
+  const done = await advance(options);
+  expect(done.status, done.failure?.message).toBe(steps.includes("close") ? "succeeded" : "waiting");
+  expect(turnsAt(log)).toBe(turns);
+  // Every message listed as unread before was read since, and none of them is left.
+  expect(readRunLog(log).flatMap(({ record }) => (record instanceof PoolCommitRecord ? (record.take?.events ?? []) : []))).toEqual(unread);
+  expect(inspectRun(log).unread).toEqual([]);
+  expectFoldIsReplay(flow, log);
+});
+
+test("a take's deadline that passes after the Stop changes nothing: the message that answered the take came before", async () => {
+  const { log, options } = await atTake(turnsFlow(["m"], "all, timeout: 60s"));
+  for (const step of "uno Esc tres".split(" ")) await act(log, step);
+  expect((await advance({ ...options, scheduler: virtualScheduler(Date.now() + 61_000) })).status).toBe("waiting");
+  expect(turnsAt(log)).toBe("[uno] cut, [tres] answered");
+});
+
+/** The waits fold of the records at `log` is the replayed run's. */
+function expectFoldIsReplay(flow: Awaited<ReturnType<typeof loadFlow>>, log: string): void {
+  const authority = JsonlRunLog.resume(log);
+  try {
+    expect(foldedWaits(log).toJSON()).toEqual(replayRunLog(flow, authority).waits.toJSON());
+  } finally {
+    authority.close();
+  }
+}
+
+test("a Stop carries the by of the last person who made it, when a message came between", async () => {
+  const { log, options } = await atTake(turnsFlow());
+  for (const step of "uno Esc:ada dos Esc:bob".split(" ")) await act(log, step);
+  await advance(options);
+  const by = readRunLog(log).flatMap(({ record }) => (record instanceof InterruptedRecord ? [[record.by?.name, ...record.nodes]] : []));
+  expect(by).toEqual([["ada"], ["bob"], ["bob", "chat#0/reply"]]);
+});
+
+test.each<[string, number, string]>([
+  ["the message it saw", 0, "[uno dos] cut"],
+  ["no message after one it hadn't seen", -1, "[uno] cut, [dos] answered"],
+])("a second Stop with a `seen` covers %s", async (_, after, turns) => {
+  const { log, options } = await atTake(turnsFlow());
+  for (const step of "uno Esc".split(" ")) await act(log, step);
+  const dos = await send(log, "m", "dos", { env });
+  const made = await interrupt(log, "m", { env, seen: dos + after });
+  expect([made.seq === null, made.turnOver]).toEqual([after < 0, false]);
+  await advance(options);
+  expect(turnsAt(log)).toBe(turns);
+});
+
+test("a Stop between a turn's two agents stops the second, though a message its `seen` is before came", async () => {
+  const second = `
+      second:
+        kind: agent
+        prompt: "check \${said}"
+        steer_inbox: \${input.m}
+        input: {said: "\${reply.output :- ''}"}
+        output: !Optional(str)
+    output:`;
+  const { log, options } = await atTake(turnsFlow(["m", "q"]).replace("\n    output:", second));
+  await act(log, "uno");
+  await crashAt(log, (record) => record instanceof NodeSucceededRecord && record.nodeId === "chat#0/reply", () => advance(options));
+  const seen = readRunLog(log).at(-1)!.seq;
+  await act(log, "q:dos");
+  expect((await interrupt(log, "m", { env, seen })).seq).not.toBeNull();
+  expect((await advance(options)).status).toBe("waiting");
+  expect([turnsAt(log), stepKinds(log, "chat#0/second"), stepKinds(log, "chat#1/second")]).toEqual([
+    "[uno] answered, [dos] answered",
+    ["interrupted"],
+    ["model_call"],
+  ]);
+});
+
+/** Two chats on parallel branches: one takes from `m` and `q`, the other from `q`, each agent steered on the first it takes from. */
+const TWO_CHATS = (() => {
+  const chat = (id: string, from: readonly string[]) => `  ${id}:
+    kind: loop
+    input: {${from.map((name) => `${name}: "\${input.${name}}", `).join("")}closed: false}
+    while: not closed
+    nodes:
+      heard: {kind: call, call: take, input: {from: [${from.map((name) => `"\${input.${name}}"`).join(", ")}], take: all}}
+      reply:
+        kind: agent
+        prompt: "answer \${got}"
+        steer_inbox: \${input.${from[0]}}
+        input: {got: "\${[e.event for e in heard.output.events]}"}
+        output: !Optional(str)
+    output: {closed: "\${heard.output.closed}"}`;
+  return `
+id: two
+name: two
+llm_config: {provider: openai, model: test-model}
+input:
+  m: !Inbox(str)
+  q: !Inbox(str)
+nodes:
+${chat("a", ["m", "q"])}
+${chat("b", ["q"])}
+output: "\${a.output.closed} \${b.output.closed}"
+`;
+})();
+
+test.each<[string, boolean, string]>([
+  ["ends no Stop", false, "[uno] cut, [tres] answered"],
+  ["starts a turn that a Stop with that message as `seen` stops", true, "[uno] cut, [tres] cut"],
+])("a message that a stopped turn leaves for a take on another branch %s", async (_, press, turns) => {
+  const { log, flow, options } = await atTake(TWO_CHATS);
+  for (const step of "uno Esc q:tres".split(" ")) await act(log, step);
+  const tres = said(log).at(-1)!.seq;
+  // Cut once a's take left `tres`, which answers b's.
+  await crashAt(log, (record) => record instanceof PoolCommitRecord && record.take !== null, () => advance(options));
+  if (press) expect((await interrupt(log, "q", { env, seen: tres })).turnOver).toBe(false);
+  expect((await advance(options)).status).toBe("waiting");
+  expect(turnsAt(log)).toBe(turns);
+  expectFoldIsReplay(flow, log);
+});
+
+test("a run cut anywhere after a Stop and a message gives the message its own turn, and lists it as unread until then", async () => {
+  const { log: whole, options } = await atTake(turnsFlow());
+  const steps = "uno Esc tres".split(" ");
+  for (const step of steps) await act(whole, step);
+  const from = readRunLog(whole).length;
+  await advance(options);
+  const n = readRunLog(whole).length;
+  const tres = said(whole)[1]!.seq;
+  const taken = readRunLog(whole).findIndex(({ record }) => record instanceof PoolCommitRecord && record.take?.events.includes(tres) === true);
+  for (let k = from + 1; k < n; k++) {
+    const { log, flow, options } = await atTake(turnsFlow());
+    for (const step of steps) await act(log, step);
+    await crashAfter(k, () => advance(options));
+    expect(inspectRun(log).unread.map(({ seq }) => seq), `cut at ${k}`).toEqual(k <= taken ? [tres] : []);
+    expect((await advance(options)).status).toBe("waiting");
+    expect(turnsAt(log), `cut at ${k}`).toBe("[uno] cut, [tres] answered");
+    expectFoldIsReplay(flow, log);
+  }
+}, 60_000);
+
+test("a message after the Stop can be taken back once the take woke", async () => {
+  const { log, options } = await atTake(turnsFlow());
+  for (const step of "uno Esc tres".split(" ")) await act(log, step);
+  // Cut right after the take woke, holding both.
+  await crashAfter(readRunLog(log).length + 1, () => advance(options));
+  expect(readRunLog(log).at(-1)!.kind).toBe("node_woken");
+  expect((await withdraw(log, "m", { env })).map(({ value }) => value)).toEqual(["tres"]);
+  await advance(options);
+  expect(turnsAt(log)).toBe("[uno] cut");
+});
+
+test("live, a Stop and a message at any moment from the send that answers the take to the reply's start give the message its own turn", async () => {
+  const seen = new Set<string>();
+  for (let point = 0; point < 5; point++) {
+    // `busy` keeps the run live while the take waits.
+    const free = Promise.withResolvers<string>();
+    const busy = tool({ name: "busy", description: "Busy.", parameters: { type: "object", properties: {} }, execute: () => free.promise });
+    const text = turnsFlow().replace("nodes:\n  chat:", "nodes:\n  busy:\n    kind: call\n    call: busy\n  chat:");
+    const log = freshLog();
+    const model = new ScriptedModel(Array.from({ length: 3 }, () => textReply("ok")), CONFIG);
+    const live = new LiveChannel();
+    const acts: Promise<void>[] = [];
+    let first = Infinity;
+    live.subscribe((frame) => {
+      if (frame.type !== "record") return;
+      const { kind } = decodeRecord(frame.line);
+      if (kind === "node_waiting" && first === Infinity) {
+        first = frame.seq + 1 + point;
+        acts.push(act(log, "uno"));
+      }
+      if (frame.seq !== first) return;
+      seen.add(kind);
+      acts.push(act(log, "Esc"), act(log, "tres"));
+    });
+    const running = runFlow(await loadFlow(text), {}, { env, log, live, models: serving(model), runId: "r", tools: { busy } });
+    await until(() => model.requests.length === 1);
+    free.resolve("done");
+    expect((await running).status).toBe("waiting");
+    await Promise.all(acts);
+    expect(turnsAt(log), `at record ${first}`).toBe("[uno] cut, [tres] answered");
+  }
+  expect([...seen]).toEqual(["pool_commit", "node_woken", "node_succeeded", "node_started"]);
+});
+
+test("the stopped message stays in the conversation the next reply reads", async () => {
+  const log = freshLog();
+  const model = new ScriptedModel([textReply("ok")], CONFIG);
+  const options = { env, log, models: serving(model), runId: "r", numWorkers: 0 };
+  expect((await runFlow(await chatExample(), {}, { ...options, llmConfig: CONFIG })).status).toBe("waiting");
+  await send(log, "owner_messages", userText("uno"), { env });
+  await interrupt(log, "owner_messages", { env });
+  await send(log, "owner_messages", userText("tres"), { env });
+  expect((await advance(options)).status).toBe("waiting");
+  expect(model.requests).toHaveLength(1);
+  const texts = model.requests[0]!.messages.filter(({ role }) => role === "user").map(({ parts }) => parts.map((part) => (part as { text: string }).text).join(""));
+  expect([texts.length, texts[0], texts[2]]).toMatchObject([3, expect.stringContaining("uno"), expect.stringContaining("tres")]);
+  expect(texts[1]).toMatch(/interrupted/i);
+});
+
+test("a log an older yian wrote, whose take read past the Stop, goes on as it did", async () => {
+  const { log, flow, options } = await atTake(turnsFlow());
+  for (const step of "uno Esc tres".split(" ")) await act(log, step);
+  const authority = JsonlRunLog.resume(log);
+  const state = replayRunLog(flow, authority);
+  commitPrepared(authority, state, prepareNodeWoken(state, "chat#0/heard"));
+  const events = said(log).map(({ seq }) => seq);
+  commitPrepared(authority, state, prepareRecord(state, new PoolCommitRecord("chat#0/heard", "chat#0/heard", null, { take: { inbox: ["m"], events, closed: [] } })));
+  commitPrepared(authority, state, prepareNodeSucceeded(state, "chat#0/heard"));
+  authority.close();
+  expect(inspectRun(log).unread).toEqual([]);
+  expect((await advance(options)).status).toBe("waiting");
+  expect(turnsAt(log)).toBe("[uno tres] cut");
+  expectFoldIsReplay(flow, log);
 });

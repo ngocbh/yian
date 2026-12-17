@@ -22,7 +22,7 @@ import {
   RunStoppedRecord,
   RunWaitingRecord,
 } from "../../src/runtime/log.ts";
-import { applyWaitsRecord, awaitsNextMessage, isWakeable, nodeCalls, wakeableNodes, WaitsState } from "../../src/runtime/waits.ts";
+import { applyWaitsRecord, awaitsNextMessage, isWakeable, nodeCalls, wakeableNodes, WaitsState, withdrawableEvents } from "../../src/runtime/waits.ts";
 import type { CallClosed } from "../../src/events.ts";
 import { prepareDelivery } from "../../src/runtime/engine.ts";
 import { TOOL_INTERRUPTED_OUTCOME } from "../../src/nodes/agent/results.ts";
@@ -764,6 +764,20 @@ test("awaitsNextMessage: actions alone, assigned to the waiting take or unread, 
   expect(awaitsNextMessage(fold(...START, send("msgs", "noted")), "msgs", () => true)).toBe(false);
   // Waking for them, the take is already moving.
   expect(awaitsNextMessage(fold(...START, takeWait("heard", "all"), send("msgs", "noted"), new NodeWokenRecord("heard", ["r/heard"])), "msgs", isAction)).toBe(false);
+});
+
+test("what was sent after the Stop goes, at the take's commit, to the next take that waits", () => {
+  // 2 and 4 two takes wait, 3 x -> t1, 5 Stop, 6 y -> t1 too, 7 t1 wakes, 8 its commit of x alone
+  const before = [...START, takeWait("t1", "all"), send("msgs", "x"), takeWait("t2", "all"), stop("msgs"), send("msgs", "y"), new NodeWokenRecord("t1")];
+  const held = fold(...before);
+  expect([withdrawableEvents(held, "msgs"), held.calls.get("r/t2")!.state]).toEqual([[6], "open"]);
+  const w = fold(...before, takeCommit("t1", [3]));
+  expect([w.calls.get("r/t1")!.assigned, w.calls.get("r/t2")]).toMatchObject([[3], { state: "answered", assigned: [6] }]);
+  // It counts from when y was sent, and the Stop stands for the turn of x.
+  expect([w.lastPickup, [...w.stops.keys()]]).toEqual([6, ["msgs"]]);
+  // An older yian's take read both, and the other take waits on.
+  const older = fold(...before, takeCommit("t1", [3, 6]));
+  expect([older.calls.get("r/t2")!.state, withdrawableEvents(older, "msgs")]).toEqual(["open", []]);
 });
 
 test("a Stop between a take's wake and its commit stands through the commit", () => {

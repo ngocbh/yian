@@ -1,6 +1,6 @@
 /** FileMemory's journal: its lines and their fsyncs, change ids, and writers across sessions. */
 
-import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -19,6 +19,10 @@ import { FileMemory, type FileMemoryOptions, memoryVersion, readMembers } from "
 import { Journal, type JournalEntry } from "../../src/memory/file_journal.ts";
 import { lockFile, realScheduler, virtualScheduler } from "../../src/platform.ts";
 import { canonicalJson, type JsonObject } from "../../src/typesys/json.ts";
+import { realSyncs, skipSyncs } from "../helpers/syncs.ts";
+
+beforeAll(realSyncs);
+afterAll(skipSyncs);
 
 let dir: string;
 let root: string;
@@ -58,6 +62,11 @@ function journalLines(): JsonObject[] {
     .slice(0, -1)
     .split("\n")
     .map((line) => JSON.parse(line) as JsonObject);
+}
+
+/** Return the path of the descriptor `fd` relative to the root, a temp file's name hidden (Linux only). */
+function where(fd: number): string {
+  return relative(root, fs.readlinkSync(`/proc/self/fd/${fd}`)).replace(/^\.yian\/tmp\/.+$/, ".yian/tmp/*") || ".";
 }
 
 /** Return the memory's version as its members read now. */
@@ -101,9 +110,6 @@ test.if(process.platform === "linux")(
   async () => {
     const s = await openAt();
     const events: string[] = [];
-    /** The path of `fd` relative to the root, a temp file's name hidden. */
-    const where = (fd: number) =>
-      relative(root, fs.readlinkSync(`/proc/self/fd/${fd}`)).replace(/^\.yian\/tmp\/.+$/, ".yian/tmp/*") || ".";
     const name = (path: fs.PathLike) => relative(root, String(path)).replace(/^\.yian\/tmp\/.+$/, ".yian/tmp/*");
     const { writeSync, fsyncSync, renameSync } = fs;
     spyOn(fs, "writeSync").mockImplementation(((fd: number, ...rest: unknown[]) => {
@@ -152,6 +158,39 @@ test.if(process.platform === "linux")(
     await s.close();
   },
 );
+
+test.if(process.platform === "linux")("a new folder is synced into its parent before it is used", async () => {
+  const s = await openAt();
+  await append(s, "first", "one");
+  const events: string[] = [];
+  const { fsyncSync, mkdirSync, renameSync } = fs;
+  spyOn(fs, "mkdirSync").mockImplementation(((path: string, options: fs.MakeDirectoryOptions) => {
+    mkdirSync(path, options);
+    events.push(`mkdir ${relative(root, path)}`);
+  }) as typeof fs.mkdirSync);
+  spyOn(fs, "fsyncSync").mockImplementation((fd: number) => {
+    events.push(`fsync ${where(fd)}`);
+    fsyncSync(fd);
+  });
+  spyOn(fs, "renameSync").mockImplementation((from: fs.PathLike, to: fs.PathLike) => {
+    events.push(`rename ${relative(root, String(to))}`);
+    renameSync(from, to);
+  });
+  await append(s, "x", "two", "notes/deep/a.md");
+  expect(events).toEqual([
+    "fsync .yian/journal.jsonl",
+    "mkdir notes",
+    "fsync .",
+    "mkdir notes/deep",
+    "fsync notes",
+    "fsync .yian/tmp/*",
+    "rename notes/deep/a.md",
+    "fsync notes/deep",
+    "fsync .yian/tmp",
+    "fsync .yian/journal.jsonl",
+  ]);
+  await s.close();
+});
 
 test("a refused change writes nothing, not even the journal", async () => {
   const s = await openAt({ maxFileChars: 3 });
@@ -593,8 +632,6 @@ test.if(process.platform === "linux")("a recovery's outcome line is synced befor
   await append(s, "first", "one");
   await crashedAppend(s, "x", "two", "after");
   const events: string[] = [];
-  const where = (fd: number) =>
-    relative(root, fs.readlinkSync(`/proc/self/fd/${fd}`)).replace(/^\.yian\/tmp\/.+$/, ".yian/tmp/*") || ".";
   const { fsyncSync, ftruncateSync } = fs;
   onWrite((fd, data, write) => {
     const kind = data.includes('"ok":true') ? " commit" : data.includes('"digest"') ? " entry" : "";
@@ -841,6 +878,24 @@ test.each(['{"generati', '{"generation":"0123', '{"generation":"0123456789abcdef
     await t.close();
   },
 );
+
+test.if(process.platform === "linux")("a cut-off generation line's removal is synced", async () => {
+  await (await openAt()).close();
+  fs.writeFileSync(join(root, ".yian/journal.jsonl"), '{"generati');
+  const events: string[] = [];
+  const { fsyncSync, ftruncateSync } = fs;
+  spyOn(fs, "fsyncSync").mockImplementation((fd: number) => {
+    events.push(`fsync ${where(fd)}`);
+    fsyncSync(fd);
+  });
+  spyOn(fs, "ftruncateSync").mockImplementation((fd: number, length?: number) => {
+    events.push(`truncate ${where(fd)}`);
+    ftruncateSync(fd, length);
+  });
+  const s = await openAt();
+  expect(events).toEqual(["truncate .yian/journal.jsonl", "fsync .yian/journal.jsonl"]);
+  await s.close();
+});
 
 test("starting a journal never overwrites one the session hasn't read", () => {
   const meta = join(root, ".yian");

@@ -3,7 +3,7 @@
  * reset, and the host actions re-embed and compact.
  */
 
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -27,6 +27,10 @@ import { isLocked, lockFile, openSqlite, virtualScheduler } from "../../src/plat
 import { isPermanentToolError, isReportedToolError } from "../../src/tools/errors.ts";
 import { type JsonObject, logJson } from "../../src/typesys/json.ts";
 import { foreignHotJournal, foreignWal, hotJournal } from "../helpers/memory_fakes.ts";
+import { realSyncs, skipSyncs } from "../helpers/syncs.ts";
+
+beforeAll(realSyncs);
+afterAll(skipSyncs);
 
 let dir: string;
 let path: string;

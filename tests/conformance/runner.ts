@@ -170,6 +170,7 @@ import { withAppendHook } from "../helpers/append_hook.ts";
 import { withModuleCalls } from "../helpers/module_calls.ts";
 import { validate } from "../helpers/schema.ts";
 import type { Schema } from "../helpers/schema.ts";
+import { skipSyncs } from "../helpers/syncs.ts";
 
 /** A case value: an int is a `bigint`, a float a `number`. */
 export type Value = null | boolean | bigint | number | string | Value[] | Case;
@@ -5372,6 +5373,8 @@ async function runJson(case_: Case): Promise<void> {
 
 // True when Bun or Node (22.18 and later) runs this file; false under a test runner.
 if (import.meta.main) {
+  // As the preload does for a test file: a crash sweep appends well over 100,000 records.
+  skipSyncs();
   // Not `process.exit()`, which can cut off piped stdout on Node.
   process.exitCode = await main(process.argv.slice(2));
 }

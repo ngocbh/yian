@@ -7,7 +7,7 @@
  * lock across processes and, with `YIAN_TEST_NODE` set to a Node binary, the built output on Node.
  */
 
-import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -58,7 +58,11 @@ import {
   withWarnings,
 } from "../src/platform.ts";
 import { type TestPipe, testPipe } from "./helpers/pipes.ts";
+import { realSyncs, skipSyncs } from "./helpers/syncs.ts";
 import { testNode } from "./helpers/test_node.ts";
+
+beforeAll(realSyncs);
+afterAll(skipSyncs);
 
 const realSetTimeout = globalThis.setTimeout;
 

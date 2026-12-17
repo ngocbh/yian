@@ -17,6 +17,8 @@
  * store and the run log do, fails. A child process doesn't load this module, so it needs a `HOME`
  * or a `YIAN_AUTH_FILE` in the environment it gives yian.
  *
+ * It makes syncs do nothing (`helpers/syncs.ts`), but for the files that put them back.
+ *
  * On Bun it also gives every test and hook, its own around each test too, a limit of 60 s, as
  * `node_runner.ts` does for tests on Node: Bun's own 5 s is too short for a test that waits on a
  * busy network disk.
@@ -37,6 +39,7 @@ import { afterAll, afterEach, beforeEach } from "bun:test";
 
 import { ENTRIES, forget } from "../src/defaults.ts";
 import { runtime } from "../src/platform.ts";
+import { skipSyncs } from "./helpers/syncs.ts";
 
 /** The limit of a test or hook on Bun, in milliseconds. */
 const LIMIT = 60_000;
@@ -126,6 +129,7 @@ if (isMainThread) {
     });
   }
 
+  skipSyncs();
   const folders = accountFolders();
   const { userInfo } = os;
   const { openSync } = fs;

@@ -13,6 +13,7 @@ import { join, relative, sep } from "node:path";
 import process from "node:process";
 
 import { homeDir, runtime } from "../src/platform.ts";
+import { realSyncs, skipSyncs } from "./helpers/syncs.ts";
 
 const FIXTURE = `import { afterAll, test } from "bun:test";
 import fs from "node:fs";
@@ -119,6 +120,18 @@ test("an environment without HOME finds the test's home, not the account's", () 
   const home = process.env.HOME!;
   expect(home.split(sep).at(-3)).toStartWith("yian-test-");
   for (const value of [undefined, ""]) expect(homeDir(() => value)).toBe(home);
+});
+
+test("a sync does nothing until a file asks for the real one", () => {
+  const syncMissing = () => fs.fsyncSync(2 ** 30);
+  syncMissing();
+  realSyncs();
+  try {
+    expect(syncMissing).toThrow("EBADF");
+  } finally {
+    skipSyncs();
+  }
+  syncMissing();
 });
 
 test("a test that opens a file in the account's own yian folders fails, though it caught the error", () => {

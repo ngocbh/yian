@@ -14,7 +14,7 @@ import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { inspect } from "node:util";
 
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import { BUILTIN, ENTRIES, install } from "../../src/defaults.ts";
 import { addNote } from "../../src/diagnostics.ts";
@@ -54,7 +54,11 @@ import { type FileLock, isLocked, lockFile, realScheduler, type Scheduler, USER_
 import { parseJson } from "../../src/typesys/json.ts";
 import { SCENARIOS } from "./auth_both_runtimes.ts";
 import { NO_ENV } from "../helpers/run_state_fixtures.ts";
+import { realSyncs, skipSyncs } from "../helpers/syncs.ts";
 import { testNode } from "../helpers/test_node.ts";
+
+beforeAll(realSyncs);
+afterAll(skipSyncs);
 
 const PLATFORM_URL = pathToFileURL(join(import.meta.dirname, "..", "..", "src", "platform.ts")).href;
 const AUTH_DIR = join(import.meta.dirname, "..", "..", "src", "llm_clients", "auth");

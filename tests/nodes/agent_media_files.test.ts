@@ -23,7 +23,7 @@ import fs, {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, spyOn, test } from "bun:test";
 
 import { loadFlow } from "../../src/compose/loader.ts";
 import { BUILTIN, forget, install } from "../../src/defaults.ts";
@@ -35,7 +35,11 @@ import { advance, runFlow } from "../../src/run.ts";
 import { FileRef } from "../../src/typesys/values.ts";
 import { hostEnv } from "../helpers/mcp_helpers.ts";
 import { crashAfter, serving, textReply } from "../helpers/run_state_fixtures.ts";
+import { realSyncs, skipSyncs } from "../helpers/syncs.ts";
 import { YianRangeError } from "../../src/typesys/errors.ts";
+
+beforeAll(realSyncs);
+afterAll(skipSyncs);
 
 const root = mkdtempSync(join(tmpdir(), "yian-agent-media-files-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));

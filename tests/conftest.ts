@@ -17,8 +17,9 @@
  * store and the run log do, fails. A child process doesn't load this module, so it needs a `HOME`
  * or a `YIAN_AUTH_FILE` in the environment it gives yian.
  *
- * On Bun it also gives every test and hook a limit of 60 s, as `node_runner.ts` does for tests on
- * Node: Bun's own 5 s is too short for a test that waits on a busy network disk.
+ * On Bun it also gives every test and hook, its own around each test too, a limit of 60 s, as
+ * `node_runner.ts` does for tests on Node: Bun's own 5 s is too short for a test that waits on a
+ * busy network disk.
  *
  * Node also loads `--import` preloads in each worker thread, such as a CODE body's, which shares
  * the test's environment; there this module does nothing, since a reset would change the
@@ -37,6 +38,8 @@ import { afterAll, afterEach, beforeEach } from "bun:test";
 import { ENTRIES, forget } from "../src/defaults.ts";
 import { runtime } from "../src/platform.ts";
 
+/** The limit of a test or hook on Bun, in milliseconds. */
+const LIMIT = 60_000;
 const CREDENTIAL_SUFFIXES = ["_API_KEY", "_BASE_URL", "_ENDPOINT", "_API_VERSION"];
 const CLEARED = [
   "XDG_CONFIG_HOME",
@@ -117,7 +120,7 @@ if (isMainThread) {
       name: "test limit",
       setup: (build) =>
         void build.onLoad({ filter: /\.test\.ts$/ }, ({ path }) => ({
-          contents: `import { setDefaultTimeout as limitTests } from "bun:test"; limitTests(60_000); ${fs.readFileSync(path, "utf8")}`,
+          contents: `import { setDefaultTimeout as limitTests } from "bun:test"; limitTests(${LIMIT}); ${fs.readFileSync(path, "utf8")}`,
           loader: "ts",
         })),
     });
@@ -143,6 +146,6 @@ if (isMainThread) {
   // once per process, so this call covers only the first test file; later files start with the
   // previous test's store and home, which are temp dirs but not necessarily empty.
   isolate();
-  beforeEach(isolate);
-  afterEach(failRefused);
+  beforeEach(isolate, LIMIT);
+  afterEach(failRefused, LIMIT);
 }

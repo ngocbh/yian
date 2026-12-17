@@ -8,7 +8,7 @@
  */
 
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
@@ -32,7 +32,7 @@ import { NodeStepRecord, readRunLog } from "../../src/runtime/log.ts";
 import { Skill } from "../../src/skills/catalog.ts";
 import { pending } from "../../src/tools/context.ts";
 import { FunctionTool, tool, type ToolOptions } from "../../src/tools/function_tools.ts";
-import { type BeforeToolCall, gateFailedText, type GatedCall, type GateDecision, type ToolSource } from "../../src/tools/gate.ts";
+import { type BeforeToolCall, gateFailedText, type GatedCall, type GateDecision, type GatedSource } from "../../src/tools/gate.ts";
 import { nodeScopeKey } from "../../src/tools/grants.ts";
 import { registerTool, TOOL_REGISTRY, ToolSet } from "../../src/tools/registry.ts";
 import type { JsonObject } from "../../src/typesys/json.ts";
@@ -42,7 +42,7 @@ import { hostEnv } from "../helpers/mcp_helpers.ts";
 import { FakeMemory, fileInfo, RecordingSession } from "../helpers/memory_fakes.ts";
 import { callReply, crashAfter, deepArguments, deepArgumentsText, interruptible, rejected, serving, textReply } from "../helpers/run_state_fixtures.ts";
 
-const dir = mkdtempSync(join(tmpdir(), "yian-agent-gate-"));
+const dir = realpathSync(mkdtempSync(join(tmpdir(), "yian-agent-gate-")));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 let logs = 0;
 /** A fresh log path. */
@@ -557,7 +557,7 @@ async function ownRun(model: ScriptedModel, hook: BeforeToolCall, extra: { env?:
   const log = freshLog();
   const ran: string[] = [];
   const options = { env: extra.env ?? env, log, runId: "r", tools: hostTools(ran), models: serving(model) };
-  const result = await runFlow(await loadFlow(OWN_FLOW, { searchPaths: [dir] }), { lessons: memory }, gated(options, hook));
+  const result = await runFlow(await loadFlow(OWN_FLOW, { searchPaths: [dir], sourceLabel: "own.yaml" }), { lessons: memory }, gated(options, hook));
   const applied = memory.sessions.flatMap((session) => session.applied);
   return { result, log, ran, applied, quotes: existsSync(quoted) ? readFileSync(quoted, "utf8") : null };
 }
@@ -565,13 +565,13 @@ async function ownRun(model: ScriptedModel, hook: BeforeToolCall, extra: { env?:
 /** Whether the log at `log` grew a flow's scope. */
 const expanded = (log: string) => readRunLog(log).some(({ kind }) => kind === "node_expanded");
 
-test.each<[string, string, JsonObject, ToolSource]>([
-  ["a one-export module tool", "price", { id: "1" }, { kind: "module", alias: "price", ref: "./quote.ts:quote", export: "quote" }],
-  ["a module group's tool", "crm_rate", { id: "1" }, { kind: "module", alias: "crm", ref: "./quote.ts", export: "rate" }],
+test.each<[string, string, JsonObject, GatedSource]>([
+  ["a one-export module tool", "price", { id: "1" }, { kind: "module", alias: "price", ref: "./quote.ts:quote", export: "quote", path: join(dir, "quote.ts") }],
+  ["a module group's tool", "crm_rate", { id: "1" }, { kind: "module", alias: "crm", ref: "./quote.ts", export: "rate", path: join(dir, "quote.ts") }],
   ["a memory tool", "lessons_append", { path: "a.md", text: "x" }, { kind: "memory", input: "lessons", tool: "append" }],
-  ["a flow tool", "shout", { text: "hi" }, { kind: "flow", flow: "shout", library: null }],
-  ["a library's def", "billing_quote", { qty: 2n }, { kind: "flow", flow: "quote", library: "billing" }],
-  ["a uses: flow", "kid", { thing: "x" }, { kind: "flow", flow: "kid", library: null }],
+  ["a flow tool", "shout", { text: "hi" }, { kind: "flow", flow: "shout", library: null, path: join(dir, "own.yaml"), def: "shout", fillings: [] }],
+  ["a library's def", "billing_quote", { qty: 2n }, { kind: "flow", flow: "quote", library: "billing", path: join(dir, "billing.yaml"), def: "quote", fillings: [] }],
+  ["a uses: flow", "kid", { thing: "x" }, { kind: "flow", flow: "kid", library: null, path: join(dir, "kid", "child.yaml"), def: null, fillings: [] }],
 ])("the hook is asked about a call of %s with its source, and its refusal leaves the tool unrun", async (_, name, args, source) => {
   const { asked, hook } = asking((call) => (call.tool === "lookup" ? undefined : { refuse: "Not yours." }));
   const model = new ScriptedModel([callReply([name, args, "c1"], ["lookup", { q: "x" }, "c2"]), textReply("done")], CONFIG);
@@ -708,8 +708,8 @@ test("a module tool's validator runs on its thread before the hook, which reads 
   const result = await runFlow(flow, {}, gated({ env, log: freshLog(), runId: "r", models: serving(model) }, hook));
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(asked.map((call) => [call.source, call.arguments])).toEqual([
-    [{ kind: "module", alias: "quote", ref: "./checked.ts:quote", export: "quote" }, {}],
-    [{ kind: "module", alias: "quote", ref: "./checked.ts:quote", export: "quote" }, {}],
+    [{ kind: "module", alias: "quote", ref: "./checked.ts:quote", export: "quote", path: join(dir, "checked.ts") }, {}],
+    [{ kind: "module", alias: "quote", ref: "./checked.ts:quote", export: "quote", path: join(dir, "checked.ts") }, {}],
   ]);
   expect(seen).toEqual(["checked ", "checked checked "]);
   expect(readFileSync(marker, "utf8")).toBe("checked checked ran default");
@@ -812,10 +812,43 @@ test("an agent inside a granted uses: flow is asked about its module tool, with 
   const { result, quotes } = await ownRun(new ScriptedModel(replies, CONFIG), hook);
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(asked.map(({ node, source, scopes }) => [node, source, scopes])).toEqual([
-    ["reply", { kind: "flow", flow: "kid", library: null }, []],
-    ["reply/kid#0/leaf", { kind: "module", alias: "price", ref: "./quote.ts:quote", export: "quote" }, [{ scope: "reply/kid#0", callId: "r/reply/2/0" }]],
+    ["reply", { kind: "flow", flow: "kid", library: null, path: join(dir, "kid", "child.yaml"), def: null, fillings: [] }, []],
+    ["reply/kid#0/leaf", { kind: "module", alias: "price", ref: "./quote.ts:quote", export: "quote", path: join(dir, "kid", "quote.ts") }, [{ scope: "reply/kid#0", callId: "r/reply/2/0" }]],
   ]);
   expect(quotes).toBe("kid ");
+});
+
+test("a flow asked about again after a restart has the paths the run recorded, its files gone, and no request holds them", async () => {
+  const folder = join(dir, "gone");
+  mkdirSync(folder);
+  const ops = "id: ops\nname: ops\ndefs:\n  deploy: {description: Deploy., kind: code, code: return 1, output: !int }\n";
+  writeFileSync(join(folder, "ops.yaml"), ops);
+  writeFileSync(join(folder, "blank.yaml"), "id: b\nname: b\ndescription: Ship.\nnodes: {v: !str \"{{what}}\"}\noutput: ${v.output}\n");
+  writeFileSync(join(folder, "ship.yaml"), "id: ship\ntemplate: ./blank\nfill: {what: it}\n");
+  const text = "id: top\nname: top\nllm_config: {provider: openai, model: test-model}\nuses: {tools: ./gone/ops, send: ./gone/ship}\n" +
+    "nodes:\n  reply: {kind: agent, prompt: go, tools: [tools, send]}\noutput: ${reply.output}\n";
+  const flow = await loadFlow(text, { searchPaths: [dir], sourceLabel: "top.yaml" });
+  const replies = () => [callReply(["tools_deploy", {}, "c1"], ["send", {}, "c2"]), textReply("done")];
+  const uncut = freshLog();
+  const model = new ScriptedModel(replies(), CONFIG);
+  const run = (log: string, hook: BeforeToolCall, served: ScriptedModel) => gated({ env, log, runId: "r", models: serving(served) }, hook);
+  const first = asking();
+  expect((await runFlow(flow, {}, run(uncut, first.hook, model))).status).toBe("succeeded");
+  const replied = readRunLog(uncut).findIndex(({ record }) => record instanceof NodeStepRecord && record.step["kind"] === "model_call") + 1;
+  const log = freshLog();
+  await crashAfter(replied, () => runFlow(flow, {}, run(log, () => undefined, new ScriptedModel(replies(), CONFIG))));
+
+  rmSync(folder, { recursive: true });
+  const again = asking();
+  const resumed = new ScriptedModel([textReply("done")], CONFIG);
+  const done = await advance(run(log, again.hook, resumed));
+  expect(done.status, done.failure?.message).toBe("succeeded");
+  const sources: GatedSource[] = [
+    { kind: "flow", flow: "deploy", library: "tools", path: join(folder, "ops.yaml"), def: "deploy", fillings: [] },
+    { kind: "flow", flow: "send", library: null, path: join(folder, "blank.yaml"), def: null, fillings: [join(folder, "ship.yaml")] },
+  ];
+  expect([first.asked, again.asked].map((asked) => asked.map((call) => call.source))).toEqual([sources, sources]);
+  expect(JSON.stringify([...model.requests, ...resumed.requests])).not.toMatch(/ops|blank|ship|gone/);
 });
 
 test("a child agent of a flow call never runs its call when its parent's interrupt ends the scope while the hook decides", async () => {
@@ -881,7 +914,7 @@ output: \${helper.output}
 test("a node's own tool named ask_user is asked about, unlike the run's ask handler; without skills, so is one named load_skill", async () => {
   const { asked, hook } = asking();
   const own = (name: string) => tool({ name, description: "Own.", parameters: { type: "object", properties: {} }, execute: () => name });
-  const source = (flow: string) => ({ kind: "flow", flow, library: null }) as const;
+  const source = (flow: string) => ({ kind: "flow", flow, library: null, path: null, def: null, fillings: [] }) as const;
   const sources = new Map(["ask_user", "load_skill"].map((name) => [nodeScopeKey(null, name), source(name)]));
   const scope = { groups: new Map(), tools: [own("ask_user"), own("load_skill")], sources };
   const toolset = new ToolSet({ ask: () => "yes" }).withGate(hook).forRun("r").withNodeScope(scope);
@@ -1800,14 +1833,16 @@ test("a hold answered between its node's wake and the node reading its calls is 
   expect(cut).toEqual(["later:3"]);
 });
 
-test("a held flow call grows no scope: complete answers it, and its flow never runs", async () => {
-  const flow = await loadFlow(SHOUT_FLOW);
+test("a held flow call grows no scope: its hold keeps no path, complete answers it, and its flow never runs", async () => {
+  const flow = await loadFlow(SHOUT_FLOW, { searchPaths: [dir], sourceLabel: "shout.yaml" });
   const log = freshLog();
-  const hold: BeforeToolCall = () => pending();
+  const { asked, hook: hold } = asking(() => pending());
   const first = await runFlow(flow, {}, gated({ env, log, runId: "r", models: serving(new ScriptedModel([callReply(["shout", { text: "hi" }, "c1"])], CONFIG)) }, hold));
   expect(first.status, first.failure?.message).toBe("waiting");
   const [call] = pendingCalls(log);
-  expect([call!.held, call!.source]).toEqual([true, { kind: "flow", flow: "shout", library: null }]);
+  const source = { kind: "flow", flow: "shout", library: null } as const;
+  expect(asked.map((each) => each.source)).toEqual([{ ...source, path: join(dir, "shout.yaml"), def: "shout", fillings: [] }]);
+  expect([call!.held, call!.source, stepsOf(log).at(-1)!["source"]]).toEqual([true, source, source]);
   await complete(log, call!.callId, { output: "quiet" }, { env });
   const model = new ScriptedModel([textReply("done")], CONFIG);
   const done = await advance(gated({ env, log, models: serving(model) }, hold));
@@ -1816,7 +1851,7 @@ test("a held flow call grows no scope: complete answers it, and its flow never r
   expect([expanded(log), scopesOf(log)]).toEqual([false, []]);
 });
 
-test.each(["pending", "node_waiting"])("a held module tool call survives a crash after its %s record, and complete answers it with the tool never run", async (kind) => {
+test.each(["pending", "node_waiting"])("a held module tool call survives a crash after its %s record, and its hold keeps no path, and complete answers it with the tool never run", async (kind) => {
   rmSync(quoted, { force: true });
   writeFileSync(join(dir, "held.ts"), quoteModule(["quote"]));
   const flow = await loadFlow(
@@ -1824,7 +1859,7 @@ test.each(["pending", "node_waiting"])("a held module tool call survives a crash
       "nodes:\n  reply: {kind: agent, prompt: go, tools: [price]}\noutput: ${reply.output}\n",
     { searchPaths: [dir] },
   );
-  const hold: BeforeToolCall = () => pending();
+  const { asked, hook: hold } = asking(() => pending());
   const options = (log: string, replies: Response[]) => gated({ env, log, runId: "r", models: serving(new ScriptedModel(replies, CONFIG)) }, hold);
   const replies = () => [callReply(["price", { id: "1" }, "c1"]), textReply("done")];
   const uncut = freshLog();
@@ -1835,7 +1870,9 @@ test.each(["pending", "node_waiting"])("a held module tool call survives a crash
   await crashAfter(at, () => runFlow(flow, {}, options(log, replies())));
   expect((await advance(options(log, []))).status).toBe("waiting");
   const [call] = pendingCalls(log);
-  expect([call!.held, call!.source]).toEqual([true, { kind: "module", alias: "price", ref: "./held.ts:quote", export: "quote" }]);
+  const source = { kind: "module", alias: "price", ref: "./held.ts:quote", export: "quote" } as const;
+  expect(asked[0]!.source).toEqual({ ...source, path: join(dir, "held.ts") });
+  expect([call!.held, call!.source]).toEqual([true, source]);
   await complete(log, call!.callId, { output: 7 }, { env });
   const model = new ScriptedModel([textReply("done")], CONFIG);
   expect((await advance({ ...options(log, []), models: serving(model) })).status).toBe("succeeded");

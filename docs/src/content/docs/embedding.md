@@ -11,7 +11,7 @@ runs on disk, move messages and answers into them, and watch what they do. Insta
 
 | Import | What it's for |
 |---|---|
-| `@ngocbh/yian` | Load and run flows: `loadFlow`, `runFlow`, `advance`; `inputSchema`, `checkInputs`, `signInputs` and its error `SigningRefused`, and `memoryUses` (see [Check inputs before a run](#check-inputs-before-a-run)); the host calls `send`, `withdraw`, `close`, `complete`, `release`, `interrupt`, `cancel`, `pendingCalls` and their errors `DeliveryRefused` and `RunBusyError`; `RebindRefused` (see [Rebind a connection](#rebind-a-connection)); `nodeView`, which reads one node of a run log (see [Inspect runs](#inspect-runs)); the types of the [`beforeToolCall`](#gate-tool-calls) hook (`BeforeToolCall`, `GatedCall`, `GateContext`, `GateDecision`, `ToolSource`, `FlowCallScope`); host tools (`tool`, `ToolContext`, `pending`, the tool errors) and `toolGroups` (see [Tool sets](#tool-sets)); memories (`FileMemory`, `VectorDBMemory`, `MemoryBase`, `MemoryBusyError`, `ChangeIdReusedError`); `LoadError`, `Failure`, `Diagnostic`, and `FLOW_TEMPLATE`, the code of a load refused because the flow is a [flow template](/flows/#flow-templates) (`compose.flow_template`); `inspectTemplate`, which lists a flow template's holes (see [Inspect a flow template](#inspect-a-flow-template)); `authoredText` and `escapeAuthorTags` (see [Label speakers for an outside agent](#label-speakers-for-an-outside-agent)) |
+| `@ngocbh/yian` | Load and run flows: `loadFlow`, `runFlow`, `advance`; `inputSchema`, `checkInputs`, `signInputs` and its error `SigningRefused`, and `memoryUses` (see [Check inputs before a run](#check-inputs-before-a-run)); the host calls `send`, `withdraw`, `close`, `complete`, `release`, `interrupt`, `cancel`, `pendingCalls` and their errors `DeliveryRefused` and `RunBusyError`; `RebindRefused` (see [Rebind a connection](#rebind-a-connection)); `nodeView`, which reads one node of a run log (see [Inspect runs](#inspect-runs)); the types of the [`beforeToolCall`](#gate-tool-calls) hook (`BeforeToolCall`, `GatedCall`, `GateContext`, `GateDecision`, `GatedSource`, `ToolSource`, `FlowCallScope`); host tools (`tool`, `ToolContext`, `pending`, the tool errors) and `toolGroups` (see [Tool sets](#tool-sets)); memories (`FileMemory`, `VectorDBMemory`, `MemoryBase`, `MemoryBusyError`, `ChangeIdReusedError`); `LoadError`, `Failure`, `Diagnostic`, and `FLOW_TEMPLATE`, the code of a load refused because the flow is a [flow template](/flows/#flow-templates) (`compose.flow_template`); `inspectTemplate`, which lists a flow template's holes (see [Inspect a flow template](#inspect-a-flow-template)); `authoredText` and `escapeAuthorTags` (see [Label speakers for an outside agent](#label-speakers-for-an-outside-agent)) |
 | `@ngocbh/yian/run` | Everything about runs: `runFlow`, `advance`, `inputSchema`, `checkInputs`, `signInputs` and `SigningRefused`, `memoryUses`, the host calls and their errors, `RebindRefused`, `holdNotes` and its `NoteHold`, `cancelBackground` and its `CancelBackgroundOptions`, `disposeBackground`, `backgroundCalls`, `owedNotes`, `endedByInterrupt` (see [Tell whether an interrupt ended a turn](#tell-whether-an-interrupt-ended-a-turn)), `unfinishedMessages` and `endedUnfinished` (see [Carry on an unfinished reply](#carry-on-an-unfinished-reply)), `stepTools` and its `StepTool` and `StepToolSource` (see [List what a flow's steps call](#list-what-a-flows-steps-call)), plus `RunResult`, `runLogPath`, `writeRunMedia`, `copyRunMedia`, `readRunMedia`, `inspectRun`, `loadRecordedFlow`, the types `RunFlowOptions`, `AdvanceOptions`, `BackgroundRunOptions`, `ReleaseOptions`, `MemoryDrift`, `EventHook`, `StreamHook` and the `beforeToolCall` types; for hosts that show runs, `LiveChannel`, `iterRunRecords`, `iterRunRecordsBackwards`, `runRecordAt`, `foldRunLog`, `agentCalls`, `agentCall`, `actionText`, `nodeView`, `nodeViews`, `updateRunIndex` and `readRunIndex`; `takeInboxes`, which reads a wait's `inbox` (one name, or the list a take of several reads) as a list; for runs that start flows of their own, `ChildFlows` and `childFlows`, and the checks they make of labels, `labelRefusal`, `labelsAlike` and `labelClashes` (see [Child flows](#child-flows)) |
 | `@ngocbh/yian/tools` | Tools without the run API: `registerTool`, `registeredTools`, `invokeTool`, `mcpServer` and the `Mcp*` errors, `toolGroups`, `pending`, `isPending`, the ask handler types `AskHandler` and `AskRequest`, and the `beforeToolCall` types |
 | `@ngocbh/yian/skills` | `loadSkills`, `loadSkillDir`, `defaultSkillRoots`, `Skill`, `SkillError` |
@@ -143,8 +143,11 @@ The fills make one more filling, the outermost: yian writes them once as text, a
 `YIAN_MAX_INCLUDE_BYTES`, and reads that text back. A run records it as its source's root,
 `<fill>`, beside the file it fills, so a resume reads the same values and compiles the same flow.
 On a resume the file it fills is read as a root is, with no size cap and no `codeRoot` check.
-A root named `<fill>` (or `<fill>~1`, ...) is always refused, and while a host fills, so is an
-`!include` of `<fill>` beside the root.
+Give no flow file the name `<flow>` or `<fill>`, or one that ends in `~` and a number: a run's record
+keeps such names. When yian finds the file of a `uses:` or `template:` ref itself, it refuses one
+with such a name. `loadFlow` refuses such a `sourceLabel`, except `<flow>`, the default, so your own
+`childResolver` has to check for a file of that name. While a host fills, an `!include` of `<fill>`
+beside the root is refused too.
 
 ### Inspect a flow template
 
@@ -1263,7 +1266,7 @@ const first = await runFlow(flow, inputs, { log, tools, beforeToolCall });
 | `callId` | The id `complete` and `release` take |
 | `node` | The agent's node id |
 | `tool` | The name the model sees |
-| `source` | Where the tool comes from: `{kind: "host", group, tool}` (`group` is `null` for a top-level tool), `{kind: "mcp", server, tool}`, `{kind: "module", alias, ref, export}`, `{kind: "memory", input, tool}` or `{kind: "flow", flow, library}` |
+| `source` | Where the tool comes from: `{kind: "host", group, tool}` (`group` is `null` for a top-level tool), `{kind: "mcp", server, tool}`, `{kind: "module", alias, ref, export, path}` (`path` is the real path of the module's file), `{kind: "memory", input, tool}` or `{kind: "flow", flow, library, path, def, fillings}` (see [Know which flow a call runs](#know-which-flow-a-call-runs)) |
 | `arguments` | The model's arguments, as its reply holds them |
 | `target` | What the call acts on, as its tool's `gateTarget` says (below); `null` when it says nothing |
 | `scopes` | The flow calls enclosing the agent, outermost first, each `{scope, callId}` |
@@ -1316,9 +1319,9 @@ error, and a TOOL node's call to it fails in any run, so the tool doesn't run.
 
 A held call waits as a [pending host call](#pending-host-calls) does, so the run needs a `log`;
 without one the agent fails. `CallHeld` reports it, and `pendingCalls` lists it with `held: true`,
-its `source` and its `target`, so you can show the same card after a restart. Answer it once one of
-them shows it: before, `complete` and `release` refuse it with `unknown_call`. Holds survive a
-restart.
+its `source` and its `target`, so you can show the same card after a restart. The log doesn't hold
+`path`, `def` and `fillings`, so that `source` has none. Answer a hold once one of them shows it:
+before, `complete` and `release` refuse it with `unknown_call`. Holds survive a restart.
 
 ```ts check=fragment
 // The person approved, or declined:
@@ -1358,6 +1361,49 @@ its tool calls with beforeToolCall; resume it with one (advance({ log, beforeToo
 `yian run --resume` passes no hook, so it refuses an unfinished gated run and leaves its log as it was.
 `inspectRun`, `pendingCalls`, `agentCalls`, `agentCall` and `yian status` read any log.
 
+### Know which flow a call runs
+
+A `flow` source's `flow` and `library` are the names the calling file gives the flow, and another file
+may give it others. Three more fields say where the flow is written, whatever it is called by:
+
+- `path` is the real path of its file: for a library's def, the library's, and for a filled flow, its
+  flow template's. It is `null` for a flow built in code, or in a text given to `loadFlow` without a
+  `sourceLabel`.
+- `def` is the flow's own name in that file's `defs:`, or `null` when it is the whole file.
+- `fillings` are the [fillings](/flows/#fillings) of that file, outermost first, each by its real path.
+  It is empty when nothing fills the flow. A `null` in it is a filling with no file: your own `fill` or
+  `fillText`, or a text without a `sourceLabel`.
+
+**To refuse a flow, compare your file with `path` and with each of `fillings`. To allow one, all of them
+must be allowed. A `null` may be any file, so a rule that refuses files must refuse or hold a `null`
+too.** A copy of a file, or a hard link to it, is another file, which only a list of allowed files stops.
+
+```ts check=fragment
+import { realpath } from "node:fs/promises";
+
+const deploy = await realpath("/srv/flows/deploy.yaml");                 // real paths on your side too
+
+const beforeToolCall: BeforeToolCall = ({ source }) => {
+  if (source.kind !== "flow") return undefined;
+  const files = [source.path, ...source.fillings];
+  if (files.includes(deploy)) return { refuse: "A deploy needs a person." };
+  return files.every((file) => file !== null && reviewed.has(file)) ? undefined : pending();
+};
+```
+
+- A rule for a whole file is firmer than one for a def: a def copied under another name in the same
+  file has another `def`, and the same `path`.
+- A flow that only calls `deploy` is another flow, and an allowed file doesn't vouch for the flows it
+  calls: check each one that `stepTools` (below) lists. The files that `!include` reads and that CODE
+  nodes run are in none of the fields.
+- A text given to `loadFlow` has its `sourceLabel`'s file name in the real `baseDir` as its `path`. A
+  folder in the label isn't used, so give the `baseDir` too. If the file is a symlink, give the folder
+  and the name it leads to.
+- A run resumed from its recorded files runs those files and has their paths, even when a link to one
+  has moved to another folder since. So keep the old real path in your list of refused files. Of two
+  texts loaded under one path, the second has `null` there.
+- `release` doesn't ask the hook again, so a rule you add after a hold isn't applied to that call.
+
 ### List what a flow's steps call
 
 When an agent calls a flow, the hook is asked about that call, but not about the tools the flow's
@@ -1396,8 +1442,8 @@ tool, or the map or loop that calls one (`null` for any other step); and `source
 |---|---|
 | `run` | A host tool or an MCP server's, `{group, tool}`: **yian can't tell yet which** |
 | `host`, `mcp`, `memory` | A tool, as in the hook's `call.source`. A memory's `input` is the name that the step's own flow gives it |
-| `module` | A tool module's, as in `call.source`, with the file's real `path`. Match it by `path` and `export`, as each file names its own aliases. A module that re-exports another's tool has its own `path` |
-| `flow` | A flow, `{flow, library}`. The entries after it under its path are that flow's own steps |
+| `module` | A tool module's, as in `call.source`. Match it by `path` and `export`, as each file names its own aliases. A module that re-exports another's tool has its own `path` |
+| `flow` | A flow, as in `call.source`. The entries after it under its path are that flow's own steps |
 | `builtin` | yian's `ask`, `sleep` or `take` |
 
 - **Don't pass over `run`.** It is a real call, and code that matches only `host`, `mcp` and
@@ -1659,18 +1705,26 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   - A crash-cut approve isn't sent again: the run's status says whether it landed. The driver's own
     `approve(id, call, decision, {reason})` is never gated.
 
-  Base your rule on the held call's `source`, never on its name alone: a flow's own def can take
-  any name.
+  Never base your rule on the held call's name alone: a flow's own def can take any name. A held flow
+  call's `source` has no [`path`](#know-which-flow-a-call-runs), so it doesn't say which flow would
+  run either. Keep the source that your children's hook saw, by `callId`. When you have none, as after
+  a restart, hold the approve for a person, and say that the flow's file isn't known.
 
   ```ts check=fragment
+  const seen = new Map<string, GatedSource>();    // your children's hook does seen.set(call.callId, call.source)
+
   const beforeToolCall: BeforeToolCall = (call) => {
     const { source } = call;
     if (source.kind === "host" && source.group === "flows" && source.tool === "approve") {
       const { label, decision } = call.target!;
-      const held = call.target!.call as { source: ToolSource; arguments: JsonObject; target: JsonObject | null };
+      const held = call.target!.call as {
+        callId: string; source: ToolSource; arguments: JsonObject; target: JsonObject | null;
+      };
       if (decision === "refuse") return undefined;                         // runs nothing in the child
-      if (held.target === null && readOnly(held.source)) return undefined; // your rule: it goes through
-      showCard(`assistant wants to approve ${label}'s call`, held.source, held.arguments, held.target);
+      const asked = seen.get(held.callId);                                 // none after a restart
+      if (held.target === null && asked !== undefined && readOnly(asked)) return undefined; // your rule
+      // Without `asked`, the card says that a flow's file isn't known.
+      showCard(`assistant wants to approve ${label}'s call`, asked ?? held.source, held.arguments, held.target);
       return pending();                                                    // the person's yes: release(log, call.callId)
     }
     /* your other rules */

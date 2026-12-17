@@ -29,7 +29,7 @@ import {
   type ToolEntry,
 } from "../../src/tools/registry.ts";
 import { asToolGrant, expandGrants, nodeScopeKey } from "../../src/tools/grants.ts";
-import type { ToolSource } from "../../src/tools/gate.ts";
+import type { GatedSource } from "../../src/tools/gate.ts";
 import { type McpServer, mcpServer } from "../../src/tools/mcp.ts";
 import { toolTypes } from "../../src/tools/types.ts";
 import { canonicalTypeLabel, TypeCheckError } from "../../src/typesys/values.ts";
@@ -1052,10 +1052,10 @@ describe("sourceOf", () => {
   test("a host tool's source names its group, null for a top-level or registry tool; a node's own tool has its scope's", () => {
     registerTool("weather", topic("weather"));
     const read = { kind: "memory", input: "lessons", tool: "read" } as const;
-    const quote = { kind: "module", alias: "quote", ref: "./quote.ts:quote", export: "quote" } as const;
+    const quote = { kind: "module", alias: "quote", ref: "./quote.ts:quote", export: "quote", path: "/w/quote.ts" } as const;
     const run = new ToolSet({ lookup: topic("lookup"), team: [topic("a"), topic("team")], ask: () => "yes" });
     const groups = new Map([["lessons", [topic("read")]]]);
-    const own = new Map<string, ToolSource>([[nodeScopeKey("lessons", "read"), read], [nodeScopeKey(null, "quote"), quote]]);
+    const own = new Map<string, GatedSource>([[nodeScopeKey("lessons", "read"), read], [nodeScopeKey(null, "quote"), quote]]);
     const local = run.withNodeScope({ groups, tools: [topic("quote")], sources: own });
     const sources = [
       { group: null, name: "lookup" },
@@ -1079,7 +1079,7 @@ describe("sourceOf", () => {
     expect(new ToolSet().sourceOf({ group: null, name: "weather" })).toEqual({ kind: "host", group: null, tool: "weather" });
     expect(() => run.sourceOf({ group: "team", name: "b" })).toThrow("`team` has no tool `b`; it has a, team");
     // A scope that names sources names one for each entry, or is refused before any call.
-    const partial = new Map<string, ToolSource>([[nodeScopeKey(null, "quote"), quote]]);
+    const partial = new Map<string, GatedSource>([[nodeScopeKey(null, "quote"), quote]]);
     const missing = new RangeError("this node's tool 'lessons_read' has no source");
     expect(() => run.withNodeScope({ groups, tools: [topic("quote")], sources: partial })).toThrow(missing);
     // A scope that names none, as a TOOL node's, has no source to give.

@@ -396,6 +396,19 @@ test("a ref written with .yaml names the file it looked for and says to drop the
   );
 });
 
+test.each(["<flow>", "<fill>", "<fill>~1", "child.yaml~1", "child~12"])(
+  "a symlink to a flow file named %j is refused, as a run's record keeps such names",
+  async (name) => {
+    writeFileSync(join(tmp, name), flowText("child"));
+    symlinkSync(name, join(tmp, "link.yaml"));
+    const why = `: '${name}' is a name yian reserves; rename the file`;
+    const used = await loadErrorAsync(loadFlow(flowText("root", { call: "c", uses: { c: "./link" } }), { searchPaths: [tmp] }));
+    expect(used.message).toContain(`/link.yaml${why}`);
+    const filled = await loadErrorAsync(loadFlow("id: f\ntemplate: ./link\nfill: {x: a}\n", { searchPaths: [tmp] }));
+    expect(filled.message).toContain(`'./link.yaml'${why}`);
+  },
+);
+
 test("a ref whose file is .yml says only .yaml files are imported", async () => {
   writeFileSync(join(tmp, "child.yml"), flowText("child"));
   const parent = write(tmp, "p", "p", { call: "ch", uses: { ch: "child" } });

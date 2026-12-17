@@ -87,9 +87,9 @@ import {
   type GatedCall,
   gatedCall as gatedView,
   type GateRuling,
+  type GatedSource,
   gateRuling,
   isThenable,
-  type ToolSource,
 } from "../../tools/gate.ts";
 import {
   asToolGrant,
@@ -791,7 +791,7 @@ interface PlannedCall {
    * `ask_user`, a call refused before its tool, one the host released, and any call of a run without
    * the hook.
    */
-  readonly source: ToolSource | null;
+  readonly source: GatedSource | null;
   /** What the call acts on, as its tool says, for the hook; `null` when the hook isn't asked about it. */
   readonly target: GateTarget | null;
   /** Which start of the call this is: 1, or more when a crash or a stop cut it off after it started. */
@@ -1165,7 +1165,7 @@ function builtinCall(turn: ToolTurn, call: ToolCallPart, index: number): CallChe
  * Whether `source` is the run's ask handler's: reserved names keep any other host, group, MCP or
  * registry tool from the top-level name `ask_user`.
  */
-function asksUser(source: ToolSource): boolean {
+function asksUser(source: GatedSource): boolean {
   return source.kind === "host" && source.group === null && source.tool === ASK_USER;
 }
 
@@ -1462,7 +1462,7 @@ interface Asked {
 }
 
 /** A planned call the hook is asked about: one with a source and a target. */
-type AskedCall = PlannedCall & { readonly source: ToolSource; readonly target: GateTarget };
+type AskedCall = PlannedCall & { readonly source: GatedSource; readonly target: GateTarget };
 
 /** Whether the hook is asked about `planned` (`PlannedCall.source`). */
 function isAsked(planned: PlannedCall): planned is AskedCall {

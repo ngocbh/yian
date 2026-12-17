@@ -2484,6 +2484,29 @@ describe("approve", () => {
   );
 
   test(
+    "a held flow call shows the owner's hook no path; the children's hook saw it under the same call id",
+    async () => {
+      const GRANTS =
+        "id: grants\nname: grants\ndefs: {go: {description: Go., nodes: {v: !str hi}, output: \"${v.output}\"}}\n" +
+        "nodes:\n  say: {kind: agent, tools: [go], prompt: Go., output: !str}\noutput: ${say.output}\n";
+      const child = new ScriptedModel([callReply(["go", {}, "t1"]), textReply("done")], XAI);
+      const seen = asking(() => pending());
+      const children = childRuns({ env, llmConfig: XAI, models: serving(child, env), beforeToolCall: seen.hook });
+      const owner = chat(children);
+      await owner.start(await flow(GRANTS, "grants.yaml"), {});
+      const held = (await settled(children, "r1")).held![0]!.call;
+      const { asked, hook } = asking(() => ({ refuse: "no" }));
+      await own(owner, new ScriptedModel([deciding(held), textReply("done")], XAI), hook, join(root, "boss.jsonl"));
+      const source = { kind: "flow", flow: "go", library: null } as const;
+      const call = { callId: held, node: "say", tool: "go", source, arguments: {}, target: null };
+      expect(asked[0]!.target!["call"]).toEqual(call);
+      const path = join(root, "grants.yaml");
+      expect(seen.asked.map((each) => [each.callId, each.source])).toEqual([[held, { ...source, path, def: "go", fillings: [] }]]);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a held call that is itself an approve shows the owner's hook the call it would release",
     async () => {
       const MID = "id: mid\nname: mid\nnodes:\n  work: {kind: agent, tools: [spawn, flows], prompt: Mid work., output: !str}\n";

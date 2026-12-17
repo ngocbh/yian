@@ -5,10 +5,11 @@
  * that cached signature's origins, exposes the baked child through the source-neutral
  * `originChildren` hook, and refuses to run unbaked.
  *
- * Knows about: nodes/base, nodes/contracts and diagnostics.
+ * Knows about: nodes/base, nodes/contracts, tools/gate and diagnostics.
  */
 
 import { type OriginRef, reprText } from "../diagnostics.ts";
+import { flowSourceOf } from "../tools/gate.ts";
 import { Node, type StepCall } from "./base.ts";
 import { iterOriginCarrier, type OriginMapper, type Parameter, rewriteOriginCarrier } from "./contracts.ts";
 
@@ -64,10 +65,10 @@ export abstract class ChildFlowNode extends Node {
     this.childInputs = this.childInputs.map((parameter) => rewriteOriginCarrier(parameter, mapper, seen));
   }
 
-  /** Return the flow this node runs, by the name its file gives it. */
+  /** Return the flow this node runs, by the name its file gives it, and where it is written. */
   override stepCall(): StepCall {
     const { flowId, def } = this;
-    const source = { kind: "flow", flow: def ?? flowId, library: def === null ? null : flowId } as const;
+    const source = flowSourceOf(def ?? flowId, def === null ? null : flowId, this.child);
     return { source, site: null, bodyOf: null };
   }
 

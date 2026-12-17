@@ -241,6 +241,8 @@ const COMPILED_FLOW_FIELD_SET = new Set([
   // Derived from the layer and the flow's contracts; not identity.
   "flowLlmValueTypes",
   "flowId",
+  // Where the flow's file was; not identity.
+  "writtenIn",
   "incomingEdges",
   "outgoingEdges",
 ]);

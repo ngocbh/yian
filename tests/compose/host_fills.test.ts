@@ -74,10 +74,11 @@ describe("host fills", () => {
     ["<fill>", null],
     ["<fill>~2", null],
     ["sub/<fill>~1~1", { who: "A" }],
-  ])("a root labelled %j is refused, with fills or without (%j): only a host layer is keyed so", async (label, fill) => {
+    ["sub/greet.yaml~1", null],
+  ])("a root labelled %j is refused, with fills or without (%j): a run's record keeps such names", async (label, fill) => {
     const name = label.replace(/^sub\//, "");
     const error = await loadErrorAsync(loadFlow(GREET, { searchPaths: [tmp], sourceLabel: label, env: NO_ENV, fill }));
-    expect(error.message).toBe(`${name} is the host layer's name; rename the file`);
+    expect(error.message).toBe(`'${name}' is a name yian reserves; rename the file`);
   });
 
   test("an !include of a file named <fill> beside the root is refused with fills, at the !include", async () => {
@@ -86,7 +87,7 @@ describe("host fills", () => {
       'id: g\nname: g\nnodes:\n  a:\n    kind: agent\n    system_prompt: "{{who}}"\n    prompt: !include <fill>\n' +
       "    output: !str\noutput: ${a.output}\n";
     const error = await loadErrorAsync(loadFlow(text, { searchPaths: [tmp], sourceLabel: "g.yaml", env: NO_ENV, fill: { who: "A" } }));
-    expect(error.message).toBe("<fill> is the host layer's name; rename the file");
+    expect(error.message).toBe("'<fill>' is a name yian reserves; rename the file");
     expect(error.diagnostic.frames[0]!.range.startLine).toBe(7);
   });
 });

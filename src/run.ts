@@ -412,6 +412,7 @@ export type {
   GateContext,
   GatedCall,
   GateDecision,
+  GatedSource,
   StepToolSource,
   ToolSource,
 } from "./tools/gate.ts";
@@ -3580,7 +3581,10 @@ export interface PendingCall {
    * without running the tool.
    */
   readonly held: boolean;
-  /** Where a held call's tool comes from, as its hold recorded it; `null` for any other call. */
+  /**
+   * Where a held call's tool comes from, as its hold recorded it, so a flow's has no `path` or `def`;
+   * `null` for any other call.
+   */
   readonly source: ToolSource | null;
   /**
    * What a held call acts on, as its tool gave it to the host's check (`GatedCall.target`) and its

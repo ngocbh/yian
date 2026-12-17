@@ -35,7 +35,7 @@ import type { Connection } from "../../llm_clients/connection.ts";
 import type { ModelAccess } from "../../llm_clients/factory.ts";
 import { isSystemError, type Scheduler, syncFolder, warn } from "../../platform.ts";
 import type { Skill } from "../../skills/catalog.ts";
-import type { ToolSource } from "../../tools/gate.ts";
+import { type GatedSource, recordedSource } from "../../tools/gate.ts";
 import type { ToolGrant } from "../../tools/grants.ts";
 import type { ToolSet } from "../../tools/registry.ts";
 import { YianRangeError } from "../../typesys/errors.ts";
@@ -240,8 +240,8 @@ export interface HoldFields {
   readonly toolCallId: string;
   readonly reply: number;
   readonly index: number;
-  /** Where its tool comes from, as the host's check was asked about it. */
-  readonly source: ToolSource;
+  /** Where its tool comes from, as the host's check was asked about it; the step keeps `recordedSource` of it. */
+  readonly source: GatedSource;
   /** What the call acts on, as the host's check saw it (`GatedCall.target`); `null` for none. */
   readonly target: Readonly<JsonObject> | null;
   /** The last call of its concurrency group: the reply's calls after it wait until the hold is answered. */
@@ -714,7 +714,7 @@ export class AgentSteps {
       reply: BigInt(reply),
       index: BigInt(index),
       held: true,
-      source: { ...source },
+      source: recordedSource(source),
       ...(target === null ? {} : { target: target as ValueRecord }),
       group_end: BigInt(groupEnd),
     };

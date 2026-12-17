@@ -19,7 +19,7 @@
  * result, `PermanentToolError` and `TransientToolError`, which a tool throws to stop or steer a
  * TOOL node's retries, and `ToolCheckError`, thrown when a check yian runs on a call fails; yian
  * classifies them by brand, with `toolErrorKinds` and the guards. `tools/gate` holds the types of a
- * run's `beforeToolCall` hook: the call it checks (`GatedCall`, with its `ToolSource`), its context
+ * run's `beforeToolCall` hook: the call it checks (`GatedCall`, with its `GatedSource`), its context
  * and its decision. `tools/mcp` holds `mcpServer`, which describes a Model Context Protocol
  * server, the `McpServer` it returns, whose opened tools a `ToolSet` takes as one group, and the
  * `McpError` classes its calls throw. `tools/grants`
@@ -59,6 +59,7 @@ export type {
   GateContext,
   GatedCall,
   GateDecision,
+  GatedSource,
   ToolSource,
 } from "./gate.ts";
 export { type GrantScope } from "./grants.ts";

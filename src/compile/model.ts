@@ -14,7 +14,7 @@
  * flow's result). They are owned canonically by the node classes (`StartNode.ID` / `EndNode.ID`)
  * and re-exported here so runtime consumers can import them alongside the graph types.
  *
- * Knows about: nodes, diagnostics and typesys.
+ * Knows about: nodes, tools/gate, diagnostics and typesys.
  */
 
 import { type OriginRef, reprText } from "../diagnostics.ts";
@@ -31,6 +31,7 @@ import {
 } from "../nodes/contracts.ts";
 import { EndNode } from "../nodes/end/node.ts";
 import { StartNode } from "../nodes/start/node.ts";
+import type { FlowPlace } from "../tools/gate.ts";
 import { YianRangeError, YianTypeError } from "../typesys/errors.ts";
 import type { Type } from "../typesys/index.ts";
 import { isList, jsTypeName } from "../typesys/values.ts";
@@ -346,6 +347,11 @@ export class CompiledFlow extends Flow {
   flowLlmValueTypes: readonly (readonly [ValuePath, Type | null])[];
   /** Stable authored semantic identity; a graph built directly may omit it. */
   readonly flowId: string | null;
+  /**
+   * Where the flow is written, as the loader sets it; every copy keeps it. `null` for a hand-built
+   * flow and an inline body. Not part of the fingerprint.
+   */
+  writtenIn: FlowPlace | null;
   /** Node id to the edges ending at it, in edge order. The runtime's reducer updates it. */
   incomingEdges: Map<string, Edge[]>;
   /** Node id to the edges leaving it, in edge order. The runtime's reducer updates it. */
@@ -369,6 +375,7 @@ export class CompiledFlow extends Flow {
       if (!flowId) throw new YianRangeError("flow_id must be non-empty");
     }
     this.flowId = flowId;
+    this.writtenIn = null;
     this.incomingEdges = new Map();
     this.outgoingEdges = new Map();
     indexEdges(edges, this.incomingEdges, this.outgoingEdges);

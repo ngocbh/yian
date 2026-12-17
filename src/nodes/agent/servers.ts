@@ -26,7 +26,7 @@ import { atProviderEndpoint, type Connection } from "../../llm_clients/connectio
 import { type BackgroundLabels, toolLabelRefusal } from "../../tools/background.ts";
 import { withModelText } from "../../tools/errors.ts";
 import { FunctionTool, type RecordedTool, recordedTool } from "../../tools/function_tools.ts";
-import type { ToolSource } from "../../tools/gate.ts";
+import type { GatedSource } from "../../tools/gate.ts";
 import {
   asToolGrant,
   expandGrants,
@@ -68,7 +68,7 @@ import {
 /** The groups an invocation bound: each one's tools by key, their sources, and the groups left out. */
 export interface BoundGroups {
   readonly groups: ReadonlyMap<string, readonly FunctionTool[]>;
-  readonly sources: ReadonlyMap<string, ToolSource>;
+  readonly sources: ReadonlyMap<string, GatedSource>;
   /** The tool sets the agent grants, each with its members that are offered, in the set's order. */
   readonly sets: ReadonlyMap<string, readonly string[]>;
   /**
@@ -260,7 +260,7 @@ function checkSplitGrants(
 function newBinding(offer: ToolOffer | null) {
   return {
     groups: new Map<string, readonly FunctionTool[]>(),
-    sources: new Map<string, ToolSource>(),
+    sources: new Map<string, GatedSource>(),
     sets: new Map<string, readonly string[]>(Object.entries(offer?.sets ?? {})),
     unavailable: new Map<string, string>(),
     leftOut: [...(offer?.left_out ?? [])],
@@ -273,7 +273,7 @@ function newBinding(offer: ToolOffer | null) {
 function addGroup(bound: ReturnType<typeof newBinding>, key: string, source: ListingSource, own: readonly FunctionTool[]): void {
   bound.groups.set(key, own);
   for (const { name } of own) {
-    const from: ToolSource = source === "mcp" ? { kind: "mcp", server: key, tool: name } : { kind: "host", group: key, tool: name };
+    const from: GatedSource = source === "mcp" ? { kind: "mcp", server: key, tool: name } : { kind: "host", group: key, tool: name };
     bound.sources.set(nodeScopeKey(key, name), from);
   }
 }

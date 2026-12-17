@@ -15,7 +15,7 @@ import { current } from "../../defaults.ts";
 import { type Failure, reprText } from "../../diagnostics.ts";
 import { ReportedToolError } from "../../tools/errors.ts";
 import { FunctionTool } from "../../tools/function_tools.ts";
-import type { ToolSource } from "../../tools/gate.ts";
+import { flowSourceOf, type GatedSource } from "../../tools/gate.ts";
 import { nodeScopeKey, type SourcedNodeScope, visibleToolName } from "../../tools/grants.ts";
 import { YianRangeError, YianTypeError } from "../../typesys/errors.ts";
 import type { JsonObject } from "../../typesys/json.ts";
@@ -69,7 +69,8 @@ export function flowToolFunction({ description, parameters }: FlowTool, name: st
  * Return `tools` as a node scope holds them, each entry built by `make` under the name the scope
  * knows it by: a library's defs as a group under its alias, each by its def's name, so the model
  * sees `<alias>_<def>`; every other flow as a top-level tool by its name. Each entry's source is
- * its flow, by that name, and the library's alias (`null` for a flow of the file).
+ * its flow, by that name, and the library's alias (`null` for a flow of the file), and where the
+ * flow is written.
  */
 export function flowToolScope<T extends { readonly name: string }>(
   tools: readonly FlowTool[],
@@ -77,16 +78,16 @@ export function flowToolScope<T extends { readonly name: string }>(
 ): SourcedNodeScope<T> {
   const groups = new Map<string, T[]>();
   const top: T[] = [];
-  const sources = new Map<string, ToolSource>();
+  const sources = new Map<string, GatedSource>();
   for (const tool of tools) {
     if (tool.library === null) {
       top.push(make(tool, tool.name));
-      sources.set(nodeScopeKey(null, tool.name), { kind: "flow", flow: tool.name, library: null });
+      sources.set(nodeScopeKey(null, tool.name), flowSourceOf(tool.name, null, tool.child));
       continue;
     }
     const { alias, def } = tool.library;
     groups.set(alias, [...(groups.get(alias) ?? []), make(tool, def)]);
-    sources.set(nodeScopeKey(alias, def), { kind: "flow", flow: def, library: alias });
+    sources.set(nodeScopeKey(alias, def), flowSourceOf(def, alias, tool.child));
   }
   return { groups, tools: top, sources };
 }

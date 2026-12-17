@@ -15,7 +15,7 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 
-import { loadConfinedText } from "../../src/cli/confined_load.ts";
+import { inspectConfined, loadConfinedText } from "../../src/cli/confined_load.ts";
 import { main } from "../../src/cli/index.ts";
 import { type CliIo, processIo } from "../../src/cli/utils.ts";
 import { LoadError } from "../../src/compose/helpers/errors.ts";
@@ -248,6 +248,19 @@ describe("loadConfined", () => {
 });
 
 describe("loadConfined child errors", () => {
+  test.each(["<flow>", "<fill>", "child.yaml~1"])("a symlink to a file named %j is refused, as a run's record keeps such names", async (name) => {
+    writeFileSync(join(root, "lib", name), FLOW);
+    symlinkSync(name, join(root, "lib", "child.yaml"));
+    writeFileSync(join(root, "main.yaml"), parentFlow("./lib/child"));
+    const why = `'${name}' is a name yian reserves; rename the file`;
+    for (const path of ["main.yaml", "lib/child.yaml"]) {
+      const error = await loadError(loadConfined(root, join(root, path), NO_ENV));
+      expect([error.diagnostic.code, error.diagnostic.message]).toEqual(["compose.load", expect.stringContaining(why)]);
+    }
+    const inspected = await loadError(inspectConfined(root, join(root, "lib/child.yaml"), FLOW, NO_ENV));
+    expect(inspected.diagnostic.message).toBe(why);
+  });
+
   test("a child that isn't UTF-8 names its path from the root and the reason", async () => {
     writeFileSync(join(root, "main.yaml"), parentFlow("lib/child"));
     writeFileSync(join(root, "lib", "child.yaml"), new Uint8Array([0x69, 0x64, 0x3a, 0x20, 0xff, 0xfe, 0x0a]));

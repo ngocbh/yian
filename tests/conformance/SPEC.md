@@ -476,8 +476,9 @@ A case can't hold code, so its host is declared under `host`.
 `expect.gate_calls` lists the hook's checks in order, each `{tool, call_id, node, source,
 arguments, attempt, scopes}`: the visible tool name, the call id, the agent's node id, the tool's
 source (`{kind: host, group, tool}`, `{kind: mcp, server, tool}`, `{kind: module, alias, ref,
-export}`, `{kind: memory, input, tool}` or `{kind: flow, flow, library}`), the model's arguments,
-the attempt, and the flow calls enclosing the agent, outermost first, each `{scope, call_id}`.
+export, path}`, `{kind: memory, input, tool}` or `{kind: flow, flow, library, path, def, fillings}`,
+each path from the case directory), the model's arguments, the attempt, and the flow calls enclosing
+the agent, outermost first, each `{scope, call_id}`.
 
 `expect.tool_calls` lists, per tool that was called, each call in order as `{args, call_id,
 attempt, node}`. A memory's tools aren't host tools, so their calls aren't listed.

@@ -372,7 +372,7 @@ for (const [name, protocol, path, reply] of FLOW_TOOL_ROUTES) {
   test(`on ${name}, a flow tool with an input the model may leave out goes ${path === "responses" ? "with strict: false" : "as it did"}, and one that needs them all goes as it did`, async () => {
     const { tools, log } = await sentFlowTools(protocol(), path, reply, OPTIONAL_INPUTS_FLOW);
     const [call] = agentCalls(log);
-    const view = await agentCall(log, call!, { env: hostEnv(dir) });
+    const view = await agentCall(log, call!);
     expect(view.digestMismatch).toBe(false);
     expect(helperSteps(log).find((each) => each["kind"] === "model_call")!["request_sha256"]).toBe("b41c929445b196b734eb83a3c9d76f6cd6b97cad4514a634148836436259b0fa");
     // The recorded request leaves `strict` unset on every route.
@@ -397,7 +397,7 @@ test("a flow tool's strict: false is the Responses body's alone: the recorded re
   const step = helperSteps(log).find((each) => each["kind"] === "model_call")!;
   expect(step["request_sha256"]).toBe("54a8e86dd5413d7c9b7647d8faae4c4866c24c868c3ddd9131f20670e791d3a1");
   const [call] = agentCalls(log);
-  const view = await agentCall(log, call!, { env: hostEnv(dir) });
+  const view = await agentCall(log, call!);
   expect(view.digestMismatch).toBe(false);
   expect(view.request!.tools.map((each) => [each.name, each.strict])).toEqual([
     ["tag", null],
@@ -782,7 +782,7 @@ output: \${helper.output}
   const reply = helperSteps(log)[0]!["output"] as { parts: JsonObject[] };
   expect(reply.parts.map((part) => Object.keys(part).sort())).toEqual([["id", "name", "raw_arguments", "type"], ["arguments", "id", "name", "type"]]);
   const last = agentCalls(log).at(-1)!;
-  expect((await agentCall(log, last, { env })).digestMismatch).toBe(false);
+  expect((await agentCall(log, last)).digestMismatch).toBe(false);
 });
 
 test("a failure inside a flow stops its other running nodes, whose late outcomes are dropped", async () => {

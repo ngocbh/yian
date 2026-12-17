@@ -52,6 +52,7 @@
  *              nodes, platform, runtime, skills, tools, typesys.
  */
 
+import { AsyncResource } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, realpathSync, rmdirSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
@@ -90,7 +91,6 @@ import {
   checkRecorded,
   current,
   type Defaults,
-  DefaultsError,
   DefaultsMismatchError,
   type Env,
   fromRecorded,
@@ -1450,6 +1450,18 @@ function refuseRemovedOptions(options: object, takesMemory = false): void {
 }
 
 /**
+ * Refuse `env` given to a function that only reads a run's log: it reads the log under the `YIAN_*`
+ * values the run recorded, and nothing else of an environment.
+ *
+ * @throws RangeError when `options` holds it.
+ */
+function refuseEnv(options: object): void {
+  if (Object.hasOwn(options, "env")) {
+    throw new YianRangeError("env was removed here: a log is read under the YIAN_* values its run recorded; drop the option");
+  }
+}
+
+/**
  * Check the options `runFlow` and `advance` share before anything is opened or created, and split
  * off the servers the call opens.
  *
@@ -2776,32 +2788,29 @@ function checkCodeRoot(log: string, start: RunStartedRecord, root: string | null
 
 /**
  * Compile the flow the run log at `log` recorded, as `advance` does: its flow files as the
- * loader first read them, never the files on disk now, under `env`'s `YIAN_*` values, which must
- * be the ones the run recorded. The log is read without its lock.
+ * loader first read them, never the files on disk now, under the `YIAN_*` values the run recorded,
+ * whatever this process's are. The log is read without its lock.
  *
  * @param log The JSONL run log.
- * @param options.env The environment the load reads the `YIAN_*` values from (default
- *   `processEnv`).
  * @param options.codeRoot As `advance`'s: the recorded code root, or `null` (the default) for it.
  * @param options.maxLineBytes The most bytes a line may hold, as `iterRunRecords` takes it; a longer
  *   line throws `RunLogLineTooLongError`.
  * @returns The recorded flow, or `null` when the run's flow was built in code.
  * @throws RangeError when the log holds no complete line or doesn't start with `RunStarted`, or
- *   `codeRoot` isn't the recorded code root, besides `iterRunRecords`' errors.
+ *   `codeRoot` isn't the recorded code root, or `env`, a removed option, is given, besides
+ *   `iterRunRecords`' errors.
  * @throws LoadError when the files no longer load (a CODE reference's file gone, or outside the
  *   recorded code root).
- * @throws DefaultsError when a `YIAN_<NAME>` variable in `env` holds a value its entry doesn't accept.
- * @throws DefaultsMismatchError when the run recorded `YIAN_*` values that differ from `env`'s.
+ * @throws DefaultsMismatchError when the run recorded a `YIAN_*` value this version doesn't know or accept.
  */
 export async function loadRecordedFlow(
   log: string,
-  options: { env?: Env | null; codeRoot?: string | null; maxLineBytes?: number | null } = {},
+  options: Omit<NodeViewOptions, "flow"> = {},
 ): Promise<ComposedFlow | null> {
-  const env = options.env ?? processEnv;
+  refuseEnv(options);
   const root = resolvedRoot(options.codeRoot);
   const start = readStart(log, options.maxLineBytes ?? null);
-  return withEnv(env, () => {
-    checkRecorded(start.defaults);
+  return withEnv(recordedEnv(start.defaults), () => {
     checkCodeRoot(log, start, root);
     return start.flow === null ? null : loadFlowSource(start.flow);
   });
@@ -3730,8 +3739,18 @@ function pendingArguments(
 /** The arguments of tool call `index` of the reply a `model_call` step recorded, or `null`. */
 function agentCallArguments(reply: Readonly<JsonObject> | undefined, index: number): JsonObject | null {
   if (reply === undefined || reply["kind"] !== "model_call") return null;
-  const calls = Message.fromJSON(reply["output"]).parts.filter((part): part is ToolCallPart => part instanceof ToolCallPart);
-  return (calls[index]?.arguments as JsonObject | undefined) ?? null;
+  return (recordedToolCalls(reply["output"])[index]?.arguments as JsonObject | undefined) ?? null;
+}
+
+/**
+ * The tool calls of a reply, as a `model_call` step recorded it in its `output`. They are read with no
+ * `YIAN_*` value set, so whatever the reader's are: yian's own take any reply a run recorded.
+ */
+function recordedToolCalls(output: unknown): ToolCallPart[] {
+  return withEnv(
+    () => undefined,
+    () => Message.fromJSON(output).parts.filter((part) => part instanceof ToolCallPart),
+  );
 }
 
 /**
@@ -3951,10 +3970,8 @@ export interface UnreadSend {
  * writer holding the lock rolls back a failed append under the read, the log is read once more.
  *
  * @param log The JSONL run log's path.
- * @param options.flow The loaded flow the run was started with, for an exact status.
- * @param options.env The environment whose `YIAN_*` values the replay with `flow` checks the
- *   recorded ones against, as `advance`'s `env`; without one, the values already in effect.
- *   Reading without `flow` doesn't use it.
+ * @param options.flow The flow the run was started with, loaded under the `YIAN_*` values it recorded, for an
+ *   exact status.
  * @param options.maxLineBytes The most bytes a line may hold, as `iterRunRecords` takes it; a longer
  *   line throws `RunLogLineTooLongError`.
  * @returns The status, the nodes in flight, the crashed counts, the run's id, schema, flow
@@ -3965,16 +3982,14 @@ export interface UnreadSend {
  * @throws RunLogSchemaError when a record's schema isn't one this version reads.
  * @throws RunLogChangedError when the log shrank while it was read and no writer holds it.
  * @throws RangeError when a complete line isn't a valid record, the first record isn't
- *   `RunStarted`, the log holds no record and no writer, or, with `flow`, the replay refuses the
- *   log (`replayRunLog`; a log cut inside its run start isn't refused, but reads `unstarted`).
- * @throws DefaultsError when a `YIAN_<NAME>` variable in `env` holds a value its entry doesn't accept.
- * @throws DefaultsMismatchError with `flow`, when the run recorded `YIAN_*` values that differ
- *   from `env`'s.
+ *   `RunStarted`, the log holds no record and no writer, `env`, a removed option, is given, or, with
+ *   `flow`, it isn't the run's or the replay refuses the log (`replayRunLog`; a log cut inside its
+ *   run start isn't refused, but reads `unstarted`).
+ * @throws DefaultsMismatchError with `flow`, when the run recorded a `YIAN_*` value this version
+ *   doesn't know or accept.
  */
-export function inspectRun(
-  log: string,
-  options: { flow?: ComposedFlow | null; env?: Env | null; maxLineBytes?: number | null } = {},
-): RunInspection {
+export function inspectRun(log: string, options: Omit<NodeViewOptions, "codeRoot"> = {}): RunInspection {
+  refuseEnv(options);
   const lockedBefore = isRunLogLocked(log);
   const flow = options.flow ?? null;
   const maxLineBytes = options.maxLineBytes ?? null;
@@ -4000,7 +4015,7 @@ export function inspectRun(
   const source =
     running || envelopes === null
       ? scan
-      : withEnv(options.env ?? processEnv, () => replayedScan(flow!, envelopes));
+      : withEnv(recordedEnv((scan.started!.record as RunStartedRecord).defaults), () => replayedScan(flow!, envelopes));
   const { starts, crashed, lastStop, status: recorded, waits } = source;
   const status: RunStatus = running ? "running" : recorded;
   // A running run's attempts are still running, and an ended run's are abandoned.
@@ -4172,13 +4187,11 @@ export interface FoldedRecord {
  * the value of each accepted `pool_commit`: hosts read derived values this way, such as a LOOP
  * iteration's `<loop>#k/__end__`, which the log records only as `from` pointers, and a take's
  * events, which its commit records as the seqs of the sends it consumed. The recorded flow
- * is compiled first, under `env`'s `YIAN_*` values, which must be the run's. No seq-to-value map
- * is kept beside the reducer: a derived value is rebuilt from the pool when its commit is accepted.
+ * is compiled first, under the `YIAN_*` values the run recorded, whatever this process's are. No seq-to-value
+ * map is kept beside the reducer: a derived value is rebuilt from the pool when its commit is accepted.
  *
- * @param options.env The environment the load reads the `YIAN_*` values from (default
- *   `processEnv`).
  * @param options.flow The flow, required when the run's flow was built in code (`flow: null`),
- *   refused otherwise.
+ *   refused otherwise. It must be loaded under the values the run recorded, as some are part of a flow.
  * @param options.codeRoot As `advance`'s: the recorded code root, or `null` (the default) for it. A
  *   recorded CODE reference whose file's real path is outside it rejects with `LoadError` before
  *   the replay; not used for a flow built in code.
@@ -4186,15 +4199,13 @@ export interface FoldedRecord {
  *   line throws `RunLogLineTooLongError`.
  * @throws RangeError when the log is empty, ends inside its run start, or the replay refuses it;
  *   when the run's flow was built in code and `options.flow` is missing, or the log holds its
- *   flow files and `options.flow` is given, or `codeRoot` isn't the recorded code root.
+ *   flow files and `options.flow` is given, or `codeRoot` isn't the recorded code root; or when `env`, a
+ *   removed option, is given.
  * @throws LoadError when the recorded files no longer load (a CODE reference's file gone, or
  *   outside the recorded code root).
- * @throws DefaultsError, DefaultsMismatchError as `loadRecordedFlow`, and `iterRunRecords`' errors.
+ * @throws DefaultsMismatchError as `loadRecordedFlow`, and `iterRunRecords`' errors.
  */
-export async function foldRunLog(
-  log: string,
-  options: { env?: Env | null; flow?: ComposedFlow | null; codeRoot?: string | null; maxLineBytes?: number | null } = {},
-): Promise<FoldedRun> {
+export async function foldRunLog(log: string, options: NodeViewOptions = {}): Promise<FoldedRun> {
   const { env, entries, flow } = await loadLog(log, options);
   const values = new Map<number, TypedValue>();
   withEnv(env, () =>
@@ -4208,22 +4219,35 @@ export async function foldRunLog(
 }
 
 /**
- * Read the run log at `log` and load the flow it ran, with the environment to replay it under: the host's, or with
- * `recorded` one of the run's own `YIAN_*` values.
+ * Read the run log at `log` and load the flow it ran, with the environment to replay it under: the `YIAN_*`
+ * values the run recorded.
  *
  * @throws `foldRunLog`'s errors.
  */
-async function loadLog(log: string, options: NodeViewOptions, recorded = false) {
-  const root = resolvedRoot(options.codeRoot);
+async function loadLog(log: string, options: NodeViewOptions) {
+  const read = readLog(log, options);
+  return { ...read, ...(await loggedFlow(log, read.start, options)) };
+}
+
+/** Read the records of the run log at `log`, the first its start. */
+function readLog(log: string, options: NodeViewOptions): { entries: RunLogEntry[]; start: RunStartedRecord } {
+  refuseEnv(options);
   const entries = [...iterRunRecords(log, { maxLineBytes: options.maxLineBytes ?? null })];
-  const start = startRecord(entries[0]?.envelope);
-  const env = recorded ? recordedEnv(start.defaults) : (options.env ?? processEnv);
+  return { entries, start: startRecord(entries[0]?.envelope) };
+}
+
+/** Load the flow of the run `start` began, or take the host's, with the environment to replay its log under. */
+async function loggedFlow(
+  log: string,
+  start: RunStartedRecord,
+  options: NodeViewOptions,
+): Promise<{ env: Env; flow: ComposedFlow }> {
+  const env = recordedEnv(start.defaults);
   const flow = await withEnv(env, () => {
-    checkRecorded(start.defaults);
-    checkCodeRoot(log, start, root);
+    checkCodeRoot(log, start, resolvedRoot(options.codeRoot));
     return resumedFlow(log, start, options.flow ?? null);
   });
-  return { env, entries, start, flow };
+  return { env, flow };
 }
 
 /**
@@ -4509,8 +4533,7 @@ function listedToolCalls(
 ): AgentToolCallEntry[] {
   const output = reply.step["output"];
   if (reply.step["purpose"] !== "chat" || Object.hasOwn(reply.step, "error") || output == null) return [];
-  const calls = Message.fromJSON(output).parts.filter((part) => part instanceof ToolCallPart);
-  return calls.map(({ name, id: callId }, index) => {
+  return recordedToolCalls(output).map(({ name, id: callId }, index) => {
     const result = results.get(callId);
     const startedAt = callStartedAt(reply.n, index, result, steps, ats);
     if (result !== undefined) {
@@ -4568,19 +4591,17 @@ function callStartedAt(
  *
  * @param log The JSONL run log.
  * @param call `nodeId` and the `n` of any attempt of the call, such as an `agentCalls` entry.
- * @param options.env The environment the load reads `YIAN_*` values from (default `processEnv`);
- *   they must be the ones the run recorded.
- * @param options.flow The flow, required when the run's flow was built in code, refused otherwise.
+ * @param options.flow As `foldRunLog`'s.
  * @param options.codeRoot As `foldRunLog`'s.
  * @param options.models The run's own `models`, for a structured call whose schema its model sent in a way the
- *   log doesn't hold: only then is the model built, to read that off, and never called (default
- *   `defaultModelAccess(env, { connections: false })`, as no store is read).
+ *   log doesn't hold: only then is the model built, to read that off, and never called (default `null`: such a
+ *   request reads `digestMismatch`).
  * @param options.maxLineBytes The most bytes a line may hold, as `iterRunRecords` takes it; a longer
  *   line throws `RunLogLineTooLongError`.
  * @returns The call's view.
  * @throws RangeError when the log has no model call `n` of `nodeId`, or the node's binding, which
  *   finished in the run, no longer does (the `BindingError` is its cause); `foldRunLog`'s errors.
- * @throws RangeError when `apiKey`, `headers`, `learnable` or `memory`, a removed option, is given.
+ * @throws RangeError when `apiKey`, `headers`, `learnable`, `memory` or `env`, a removed option, is given.
  *
  * @example
  * const [first] = agentCalls(log);
@@ -4590,18 +4611,33 @@ function callStartedAt(
 export async function agentCall(
   log: string,
   call: { readonly nodeId: string; readonly n: number },
-  options: {
-    env?: Env | null;
-    flow?: ComposedFlow | null;
-    codeRoot?: string | null;
-    models?: ModelAccess | null;
-    maxLineBytes?: number | null;
-  } = {},
+  options: NodeViewOptions & { models?: ModelAccess | null } = {},
 ): Promise<AgentCallView> {
   refuseRemovedOptions(options);
-  const { nodeId, n } = call;
+  const models = options.models == null ? null : hostModels(options.models);
+  const read = await loadLog(log, options);
+  return await withEnv(read.env, () => readAgentCall(log, call, read, models));
+}
+
+/** `models` as `agentCall` uses them, each method called under its host's `YIAN_*` values, not the run's. */
+function hostModels(models: ModelAccess): ModelAccess {
+  const createModel: ModelAccess["createModel"] = (config, options) => models.createModel(config, options);
+  const told: ModelAccess["structuredTarget"] = models.structuredTarget && ((config) => models.structuredTarget!(config));
+  return {
+    env: models.env,
+    createModel: AsyncResource.bind(createModel),
+    ...(told && { structuredTarget: AsyncResource.bind(told) }),
+  };
+}
+
+/** `agentCall`'s view of `call`, from what `loadLog` read, under the run's `YIAN_*` values. */
+async function readAgentCall(
+  log: string,
+  { nodeId, n }: { readonly nodeId: string; readonly n: number },
+  { entries, start, flow }: Awaited<ReturnType<typeof loadLog>>,
+  models: ModelAccess | null,
+): Promise<AgentCallView> {
   const missing = () => new YianRangeError(`run log ${log} has no model call ${n} of node ${reprText(nodeId)}`);
-  const { env, entries, start, flow } = await loadLog(log, options);
   const isStep = (record: RunRecord): record is NodeStepRecord =>
     record instanceof NodeStepRecord && record.nodeId === nodeId;
   // Replayed up to the node's last step, so the state still holds its steps (a settled node's
@@ -4610,23 +4646,21 @@ export async function agentCall(
   if (end === -1) throw missing();
   let node: Node | null = null;
   let inputs: Record<string, unknown> | null = null;
-  const state = withEnv(env, () =>
-    replayRunLog(flow, MemoryRunLog.fromRecords(entries.slice(0, end + 1).map((entry) => entry.envelope)), {
-      onPrepared: ({ record }, state) => {
-        if (!(record instanceof NodeStartedRecord) || record.nodeId !== nodeId || node !== null) return;
-        node = state.flow.nodes.get(nodeId)!;
-        try {
-          inputs = bindStarted(node, state.flow, state.pool, state.wiringOverrides.get(nodeId) ?? null);
-        } catch (error) {
-          // A node that failed at binding in the run has no steps, so it never gets here: the
-          // binding finished then and fails now (an edited log, or a yian that binds differently).
-          if (!(error instanceof BindingError)) throw error;
-          const why = `node ${reprText(nodeId)}'s binding no longer finishes, so no request is rebuilt`;
-          throw new YianRangeError(`run log ${log}: ${why}`, { cause: error });
-        }
-      },
-    }),
-  );
+  const state = replayRunLog(flow, MemoryRunLog.fromRecords(entries.slice(0, end + 1).map((entry) => entry.envelope)), {
+    onPrepared: ({ record }, state) => {
+      if (!(record instanceof NodeStartedRecord) || record.nodeId !== nodeId || node !== null) return;
+      node = state.flow.nodes.get(nodeId)!;
+      try {
+        inputs = bindStarted(node, state.flow, state.pool, state.wiringOverrides.get(nodeId) ?? null);
+      } catch (error) {
+        // A node that failed at binding in the run has no steps, so it never gets here: the
+        // binding finished then and fails now (an edited log, or a yian that binds differently).
+        if (!(error instanceof BindingError)) throw error;
+        const why = `node ${reprText(nodeId)}'s binding no longer finishes, so no request is rebuilt`;
+        throw new YianRangeError(`run log ${log}: ${why}`, { cause: error });
+      }
+    },
+  });
   const steps = stepsWithSteerValues(state, nodeId);
   const { calls, folded } = agentStepCalls(steps);
   const exchange = calls.find((each) => each.attempts.some((attempt) => attempt.n === n));
@@ -4639,10 +4673,10 @@ export async function agentCall(
 
   const caps: RebuildCaps = {
     ...recordedGrants(state, start.perStart, flow.source?.dir ?? null),
-    models: options.models ?? defaultModelAccess(env, { connections: false }),
+    models,
     localTypes: localTypes(state.flow, agent),
   };
-  const rebuiltRequests = await withEnv(env, () => agent.rebuildRequests(inputs, steps, caps));
+  const rebuiltRequests = await agent.rebuildRequests(inputs, steps, caps);
   const rebuilt = (attempt: NumberedStep) => rebuiltRequests?.requests.get(attempt.n - 1) ?? null;
   const last = attempts.at(-1)!;
   const { request, unrebuilt } = rebuilt(last) ?? { request: null, unrebuilt: "steps" };
@@ -4751,16 +4785,19 @@ interface AttemptRecords extends NodeAttempt {
   success: NodeSucceededRecord | null;
 }
 
-/** What `nodeView` and `nodeViews` read a log with. */
+/** What `nodeView` and `nodeViews` read a log with, as `foldRunLog` and the other readers of a run do. */
 export interface NodeViewOptions {
-  /** The environment the load reads `YIAN_*` values from (default `processEnv`). */
-  env?: Env | null;
-  /** The flow, required when the run's flow was built in code, refused otherwise. */
+  /** As `foldRunLog`'s. */
   flow?: ComposedFlow | null;
   /** As `foldRunLog`'s. */
   codeRoot?: string | null;
   /** The most bytes a line may hold, as `iterRunRecords` takes it; a longer line throws `RunLogLineTooLongError`. */
   maxLineBytes?: number | null;
+  /**
+   * Refused: a log is read under the `YIAN_*` values its run recorded. It is named so that another call's
+   * options, passed on whole, don't compile.
+   */
+  env?: never;
 }
 
 /**
@@ -4768,14 +4805,14 @@ export interface NodeViewOptions {
  * declared inputs, its outputs, a failure, and a route's case.
  *
  * The status, times, failure and case are read from the records. The inputs and outputs are rebuilt
- * as `foldRunLog` rebuilds values: the log is replayed over the recorded flow, compiled under
- * `env`'s `YIAN_*` values, up to the attempt's end. Each input is bound from the pool when the
+ * as `foldRunLog` rebuilds values: the log is replayed over the recorded flow, compiled under the
+ * `YIAN_*` values the run recorded, up to the attempt's end. Each input is bound from the pool when the
  * attempt starts, by the binding the run itself ran, without the node's reserved values, and
  * a memory input reads as the value the run recorded, its store never opened. Each output is the value the attempt's success accepted, a derived one (a child
  * START's, a turn's END's, a take's, an AGENT's new messages) rebuilt from what it points at.
  *
- * When the flow doesn't load (a CODE file or tool module gone, or `env` lacking the `YIAN_*` values
- * the run recorded), or compiles to another fingerprint than the run recorded (as after a yian
+ * When the flow doesn't load (a CODE file or tool module gone, or a recorded `YIAN_*` value this version
+ * doesn't know or accept), or compiles to another fingerprint than the run recorded (as after a yian
  * upgrade), the view says why in `missing`: the records still give the status, times, failure, case
  * and any output the log holds as a value (read without its type, so a file inside a record stays
  * its recorded mapping), and `kind`, the inputs, the types and a derived output are `null`.
@@ -4787,9 +4824,9 @@ export interface NodeViewOptions {
  * @param attempt Which of the node's starts, from 1.
  * @returns The attempt's view.
  * @throws RangeError when `attempt` isn't a positive integer, the log has no such start of
- *   `nodeId`, or the run's flow was built in code and `options.flow` is missing; `foldRunLog`'s
- *   errors (`RunLogSchemaError` for a log of another schema), except the load's and the
- *   fingerprint's, which give the view above.
+ *   `nodeId`, the run's flow was built in code and `options.flow` is missing, or `env`, a removed
+ *   option, is given; `foldRunLog`'s errors (`RunLogSchemaError` for a log of another schema), except
+ *   the load's and the fingerprint's, which give the view above.
  *
  * @example
  * const view = await nodeView(log, "summary", 1);
@@ -4813,7 +4850,7 @@ export async function nodeView(
  * `onView` gets each view as the replay reaches the record that ended the attempt, or its start when nothing did:
  * so in the log's order, not that of `attempts`. No view is kept here once `onView` returns, and one it changes
  * changes no other. The replay is one synchronous stretch, so a promise `onView` returns isn't awaited, and must
- * catch its own errors.
+ * catch its own errors. `onView` runs under this process's `YIAN_*` values, not the run's.
  *
  * @param options.attempts The attempts to read, each once (default `null`, all of them); the replay ends with
  *   the last.
@@ -4828,13 +4865,10 @@ export async function nodeViews(
   onView: (view: NodeView) => void,
   options: NodeViewOptions & { attempts?: readonly NodeAttempt[] | null } = {},
 ): Promise<void> {
-  const env = options.env ?? processEnv;
-  const root = resolvedRoot(options.codeRoot);
   for (const { attempt } of options.attempts ?? []) {
     if (!Number.isSafeInteger(attempt) || attempt < 1) throw new YianRangeError("attempt must be a positive integer");
   }
-  const entries = [...iterRunRecords(log, { maxLineBytes: options.maxLineBytes ?? null })];
-  const start = startRecord(entries[0]?.envelope);
+  const { entries, start } = readLog(log, options);
   let attempts = attemptRecords(entries);
   if (options.attempts != null) {
     const byNode = Map.groupBy(attempts, ({ nodeId }) => nodeId);
@@ -4866,26 +4900,19 @@ export async function nodeViews(
       onView({ ...seen(each), kind: null, inputs: null, outputs: recordedOutputs(entries, each.success, missing), missing });
     }
   };
-  let flow: ComposedFlow;
+  let loaded: Awaited<ReturnType<typeof loggedFlow>>;
   try {
-    flow = await withEnv(env, () => {
-      checkRecorded(start.defaults);
-      checkCodeRoot(log, start, root);
-      return resumedFlow(log, start, options.flow ?? null);
-    });
+    loaded = await loggedFlow(log, start, options);
   } catch (error) {
-    // The flow's files or the run's `YIAN_*` values are gone, not a wrong call.
-    if (!(error instanceof LoadError || error instanceof DefaultsError || error instanceof DefaultsMismatchError)) {
-      throw error;
-    }
+    // The flow's files are gone, or this version can't take a value the run recorded: not a wrong call.
+    if (!(error instanceof LoadError || error instanceof DefaultsMismatchError)) throw error;
     return fromRecords(`the run's flow doesn't load: ${error.message}`);
   }
   // A flow that loads but isn't the one that ran, as after a yian upgrade, can't replay the log.
-  const fingerprint = flowFingerprint(flow.compiled);
-  if (fingerprint !== start.flowFingerprint) {
-    const recorded = reprText(start.flowFingerprint);
-    return fromRecords(`the run's flow compiles to fingerprint ${reprText(fingerprint)}, not the recorded ${recorded}`);
-  }
+  const { env, flow } = loaded;
+  const other = otherFlow(flow.compiled, start);
+  if (other !== null) return fromRecords(other);
+  const give = AsyncResource.bind(onView);
   const starting = new Map(attempts.map((each) => [each.start.seq, each]));
   // What each attempt bound, until it ends.
   const bound = new Map<AttemptRecords, Pick<NodeView, "kind" | "inputs" | "missing">>();
@@ -4904,7 +4931,7 @@ export async function nodeViews(
           const each = attempts[next]!;
           const inputs = bound.get(each)!;
           bound.delete(each);
-          onView({ ...seen(each), ...inputs, outputs: acceptedOutputs(each, prepared, state) });
+          give({ ...seen(each), ...inputs, outputs: acceptedOutputs(each, prepared, state) });
         }
       },
     }),
@@ -4923,16 +4950,14 @@ export async function nodeViews(
  *
  * It only reads, so a run that can go on still can: cancel it, then read, then start another run with the
  * messages. A call that ran after the read would be in them as not run, and could run twice. The log is
- * replayed once, over the recorded flow, up to the agent's end, under the `YIAN_*` values the run recorded:
- * this process's don't matter.
+ * replayed once, as `foldRunLog` replays it, up to the agent's end.
  *
  * @param log The JSONL run log.
  * @param nodeId The agent, as a run of the flow names it. All its starts count, as each goes on from the one before.
- * @param options As `nodeView`'s, without `env`.
+ * @param options As `nodeView`'s.
  * @returns The messages: `[]` when the agent hasn't started, in a LOOP turn or a call that hasn't come too, or
  *   read no steer and got no reply; `null` when it finished, as `nodeViews` then gives its `new_messages`.
- * @throws RangeError when no run of the flow has an agent `nodeId`; and `foldRunLog`'s errors, with
- *   DefaultsMismatchError only for a recorded value this version doesn't know.
+ * @throws RangeError when no run of the flow has an agent `nodeId`; and `foldRunLog`'s errors.
  *
  * @example
  * const did = await unfinishedMessages(log, "reply");
@@ -4941,9 +4966,9 @@ export async function nodeViews(
 export async function unfinishedMessages(
   log: string,
   nodeId: string,
-  options: Omit<NodeViewOptions, "env"> = {},
+  options: NodeViewOptions = {},
 ): Promise<MessageValue[] | null> {
-  const { env, entries, flow } = await loadLog(log, options, true);
+  const { env, entries, flow } = await loadLog(log, options);
   if (nodeNamed(flow.compiled, nodeId)?.producesMessages !== true) {
     throw new YianRangeError(`run log ${log}: its flow has no agent ${reprText(nodeId)}`);
   }
@@ -6093,7 +6118,8 @@ function memoryInputNames(flow: CompiledFlow): Set<string> {
  * in any turn, and `chat/reply` names none.
  */
 function nodeNamed(flow: Flow, nodeId: string): Node | null {
-  if (nodeId.includes("#/")) return null;
+  // A flow built in code can name a node `w#1/x`, which reads like a turn's.
+  if (flow.nodes.has(nodeId) || nodeId.includes("#/")) return flow.nodes.get(nodeId) ?? null;
   // Any number will do, so `chat#3/reply` and the path built below are both `chat#/reply`.
   const wanted = nodeId.replace(/#(?:0|[1-9]\d*)\//g, "#/");
   const find = (graph: Flow, under: string): Node | null => {
@@ -6219,12 +6245,8 @@ export function replayCompiledRunLog(
   // Values like AGENT_RETRIES change the loaded flow, so a mismatch checked after the fingerprint
   // would surface as a fingerprint error instead of naming them.
   checkRecorded(first.defaults);
-  const actualFingerprint = flowFingerprint(flow);
-  if (actualFingerprint !== first.flowFingerprint) {
-    throw new YianRangeError(
-      `flow fingerprint mismatch: recorded ${reprText(first.flowFingerprint)}, supplied ${reprText(actualFingerprint)}`,
-    );
-  }
+  const other = otherFlow(flow, first);
+  if (other !== null) throw new YianRangeError(other);
 
   const privateFlow = copyGraph(flow);
   applyEffectiveLlmMap(privateFlow, first.effectiveLlmByStaticPath, first.callTimeLlm);
@@ -6243,6 +6265,21 @@ export function replayCompiledRunLog(
     );
   }
   return state;
+}
+
+/**
+ * Why `flow` can't replay the run `start` began, or `null`: it compiles to another fingerprint, as after a yian
+ * upgrade, or as a flow a host loaded under other `YIAN_*` values than the run's, some of which (the retries) are
+ * part of a flow. The text names the run's.
+ */
+function otherFlow(flow: CompiledFlow, start: RunStartedRecord): string | null {
+  const supplied = flowFingerprint(flow);
+  if (supplied === start.flowFingerprint) return null;
+  const settings = Object.entries(start.defaults).map(([name, value]) => `YIAN_${name}=${value}`);
+  return (
+    `flow fingerprint mismatch: recorded ${reprText(start.flowFingerprint)}, supplied ${reprText(supplied)}; ` +
+    `the run started with ${settings.length === 0 ? "the default YIAN_* values" : settings.join(", ")}`
+  );
 }
 
 /** What `scanRunRecords` reads from a log's records. */

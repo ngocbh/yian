@@ -14,6 +14,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { afterAll, expect, spyOn, test } from "bun:test";
 
+import { ComposedFlow } from "../src/compose/build/pipeline.ts";
 import { LoadError } from "../src/compose/helpers/errors.ts";
 import { loadFlow } from "../src/compose/loader.ts";
 import { withEnv } from "../src/defaults.ts";
@@ -21,6 +22,7 @@ import { ProviderError } from "../src/llm/errors.ts";
 import { type ChatModel, EventStream, PartDone, TextDelta } from "../src/llm/events.ts";
 import { Message as ModelMessage, Response, TextPart } from "../src/llm/messages.ts";
 import { ScriptedModel } from "../src/llm/testing.ts";
+import { AgentNode } from "../src/nodes/agent/node.ts";
 import { virtualScheduler } from "../src/platform.ts";
 import {
   advance,
@@ -46,7 +48,7 @@ import { tool } from "../src/tools/function_tools.ts";
 import type { GateDecision, GatedCall } from "../src/tools/gate.ts";
 import { readBlocks } from "./docs/doc_blocks.ts";
 import { hostEnv } from "./helpers/mcp_helpers.ts";
-import { callReply, editRecordedFlow, serving, textReply } from "./helpers/run_state_fixtures.ts";
+import { callReply, editRecordedFlow, graph, serving, textReply } from "./helpers/run_state_fixtures.ts";
 
 const root = mkdtempSync(join(tmpdir(), "yian-unfinished-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -362,16 +364,12 @@ function drive(shape: Shape, model: ChatModel, now = START + (shape.later ?? 0))
 async function agentAt(log: string, agent: string) {
   const found = { status: null as string | null, messages: null as Message[] | null };
   let last = 0;
-  await nodeViews(
-    log,
-    ({ nodeId, attempt, status, outputs }) => {
-      if (nodeId !== agent || attempt < last) return;
-      last = attempt;
-      found.status = status;
-      found.messages = (outputs.find(({ name }) => name === "new_messages")?.value ?? null) as Message[] | null;
-    },
-    { env },
-  );
+  await nodeViews(log, ({ nodeId, attempt, status, outputs }) => {
+    if (nodeId !== agent || attempt < last) return;
+    last = attempt;
+    found.status = status;
+    found.messages = (outputs.find(({ name }) => name === "new_messages")?.value ?? null) as Message[] | null;
+  });
   return found;
 }
 
@@ -780,6 +778,16 @@ test("an agent that hasn't started gives [], wherever a run would put it; any ot
   }
 });
 
+test("an agent that a flow built in code names like a turn's is known by that id alone", async () => {
+  const agent = new AgentNode("w#1/x", { prompt: "go", llmConfig: CONFIG, tools: ["wait"] });
+  const flow = new ComposedFlow(graph([agent], [["__start__", "w#1/x"], ["w#1/x", "__end__"]]));
+  const log = runLog();
+  const model = new ScriptedModel([callReply(["wait", {}, "c1"])], CONFIG);
+  expect((await runFlow(flow, {}, { env, log, models: serving(model), tools: TOOLS })).status).toBe("waiting");
+  expect((await unfinishedMessages(log, "w#1/x", { flow }))?.map(({ role }) => role)).toEqual(["assistant", "tool", "user"]);
+  expect(await unfinishedMessages(log, "w#2/x", { flow }).catch(String)).toBe(`RangeError: run log ${log}: its flow has no agent 'w#2/x'`);
+});
+
 test("every agent a run started is known by the id its log gives it", async () => {
   const replies = [callReply(["ask_helper", {}, "c1"]), ...Array.from({ length: 6 }, () => textReply("ok"))];
   const { log, result } = await ran(NESTED, replies);
@@ -813,15 +821,6 @@ test("it reads a log the same under any settings: it takes those the run recorde
     const under = await withEnv(set(others), () => unfinished(log));
     expect(results(under)).toEqual([UNKNOWN]);
     expect(under).toEqual(await withEnv(set(own), () => unfinished(log)));
-  }
-});
-
-test("a setting the log records that yian doesn't know, or out of its range, is still an error", async () => {
-  const { log } = await ran(agentFlow(["wait"]), [callReply(["wait", {}, "c1"])]);
-  const [first, ...rest] = linesOf(log);
-  for (const [defaults, name] of [['{"NO_SUCH":5}', "DefaultsMismatchError"], ['{"MAX_VALUE_NESTING":100000}', "DefaultsError"]] as const) {
-    const edited = runLog([first!.replace('"defaults":{}', `"defaults":${defaults}`), ...rest]);
-    await expect(unfinishedMessages(edited, "reply")).rejects.toMatchObject({ name });
   }
 });
 

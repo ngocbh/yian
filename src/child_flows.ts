@@ -59,7 +59,7 @@ import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import type { ComposedFlow } from "./compose/build/pipeline.ts";
-import { current, type Env, withEnv } from "./defaults.ts";
+import { current, type Env, processEnv, withEnv } from "./defaults.ts";
 import { reprText } from "./diagnostics.ts";
 import {
   NodeAttemptResumed,
@@ -132,6 +132,7 @@ import {
 } from "./run.ts";
 import type { LiveChannel } from "./runtime/live.ts";
 import {
+  checkRunSettings,
   iterRunRecords,
   NodeStepRecord,
   PoolCommitRecord,
@@ -3052,11 +3053,13 @@ export class ChildFlowOwner {
    *
    * @throws {RangeError} When the run's flow was built in code and `delivery.flow` isn't given, or
    *   was recorded and is.
-   * @throws What `loadRecordedFlow` throws.
+   * @throws What `checkRunSettings` and `loadRecordedFlow` throw.
    */
   async #inboxTakes(log: string, inbox: string): Promise<"unknown_inbox" | "invalid_value" | null> {
     const { env, codeRoot, flow: given = null } = this.#delivery;
-    const recorded = await loadRecordedFlow(log, { env, codeRoot });
+    // As `send` does, before the press acts.
+    checkRunSettings(log, env ?? processEnv);
+    const recorded = await loadRecordedFlow(log, { codeRoot });
     const run = reprText(this.#owned.runId);
     if (recorded === null && given === null) {
       throw new YianRangeError(`run ${run}'s flow was built in code: pass it as the owner's delivery.flow`);

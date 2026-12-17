@@ -146,7 +146,7 @@ const ENDED = ["succeeded", "failed", "cancelled"];
  */
 function views(run: Run, result?: RunResult): readonly BackgroundCallInfo[] {
   const scanned = inspectRun(run.log);
-  const replayed = inspectRun(run.log, { flow: run.flow, env: run.env });
+  const replayed = inspectRun(run.log, { flow: run.flow });
   expect([replayed.status, replayed.background]).toEqual([scanned.status, scanned.background]);
   const ended = ENDED.includes(scanned.status);
   const minded = scanned.background.filter((call) => ["open", "owed", "withdrawn"].includes(call.state));

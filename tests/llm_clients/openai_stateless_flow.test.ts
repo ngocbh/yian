@@ -102,7 +102,7 @@ async function expectRebuilt(path: string, env: Env): Promise<void> {
   const calls = agentCalls(path);
   expect(calls.length).toBe(2);
   for (const call of calls) {
-    const view = await agentCall(path, call, { env });
+    const view = await agentCall(path, call);
     expect(view.request).not.toBeNull();
     expect(view.digestMismatch).toBe(false);
   }

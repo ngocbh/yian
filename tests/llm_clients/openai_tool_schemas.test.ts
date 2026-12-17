@@ -70,7 +70,7 @@ test.each(routes)("%s", async (config, keys, answer, sent) => {
   expect(tools.map((each) => (each.function ?? each).parameters)).toEqual(sent);
 
   expect(readFileSync(log, "utf8")).not.toContain('"items":{}');
-  const view = await agentCall(log, agentCalls(log)[0]!, { env });
+  const view = await agentCall(log, agentCalls(log)[0]!);
   expect(view.request!.tools.map((each) => each.parameters)).toEqual(WRITTEN);
   expect(view.digestMismatch).toBe(false);
 });

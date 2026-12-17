@@ -219,7 +219,7 @@ test("a cut between a node's commit and its success reruns the node, leaving the
     expect(cutEnvelopes.at(-1)!.kind).toBe("pool_commit");
 
     // The orphan is ignored on replay: the pool holds what it held before the commit.
-    const inspection = inspectRun(log, { flow, env: NO_ENV });
+    const inspection = inspectRun(log, { flow });
     expect(inspection.status).toBe("crashed");
     expect([...inspection.inFlight]).toContain(node);
     const replayed = (count: number) => replayRunLog(flow, MemoryRunLog.fromRecords(cutEnvelopes.slice(0, count)));
@@ -360,7 +360,7 @@ test("a log cut inside its run start can't be resumed, stays as it is, and reads
     );
     expect(readFileSync(log).equals(before)).toBe(true);
     // Read from the records or replayed with the flow, it is a run no resume can move.
-    for (const inspection of [inspectRun(log), inspectRun(log, { flow, env: NO_ENV })]) {
+    for (const inspection of [inspectRun(log), inspectRun(log, { flow })]) {
       expect(inspection).toMatchObject({ status: "unstarted", inFlight: [], endedAt: null, failure: null, lastSeq: k - 1 });
       expect(inspection.crashedAttempts.size).toBe(0);
     }
@@ -370,7 +370,7 @@ test("a log cut inside its run start can't be resumed, stays as it is, and reads
   await crashAfter(5, () => run(flow, log));
   expect(readRunLog(log).at(-1)!.payload["key"]).toBe(StartNode.ID);
   expect(inspectRun(log).status).toBe("crashed");
-  expect(inspectRun(log, { flow, env: NO_ENV }).status).toBe("crashed");
+  expect(inspectRun(log, { flow }).status).toBe("crashed");
   expect((await advance({ log, env: NO_ENV })).status).toBe("succeeded");
 });
 

@@ -15,7 +15,6 @@ import { realpathSync } from "node:fs";
 import { join } from "node:path";
 
 import type { WaitingChild } from "../child_flows.ts";
-import type { Env } from "../defaults.ts";
 import { compareCodeUnits } from "../diagnostics.ts";
 import { LLM_CONFIG_STEP } from "../nodes/contracts.ts";
 import { withWarnings } from "../platform.ts";
@@ -361,9 +360,8 @@ interface TurnState {
 export async function sessionSeed(
   session: Pick<ChatSession, "runId" | "log" | "title" | "chosen"> & { readonly messages?: number },
   runsDir: string,
-  env: Env,
 ): Promise<SessionSeed> {
-  const folded = await foldRunLog(session.log, { env });
+  const folded = await foldRunLog(session.log);
   // Each built once the last is known: every turn's holds the whole history.
   let state = (): TurnState => ({ summary: "", history: [] });
   let compacted = state;

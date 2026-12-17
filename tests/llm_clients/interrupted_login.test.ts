@@ -129,7 +129,7 @@ test("the issue's example: an interrupt ends a turn whose login is gone after it
   // Its calls still say the connection they used, as the start that made them recorded it.
   const calls = agentCalls(rig.log).filter((entry) => entry.nodeId === "turns#0/reply");
   expect(calls.map((entry) => [entry.n, entry.finish, entry.connection?.name])).toEqual([[2, "tool_calls", "work"]]);
-  const view = await agentCall(rig.log, { nodeId: "turns#0/reply", n: 2 }, { env: rig.env });
+  const view = await agentCall(rig.log, { nodeId: "turns#0/reply", n: 2 });
   expect([view.connection?.name, view.connection?.provider, view.attempts.map((attempt) => attempt.connection?.name)]).toEqual(["work", "vllm", ["work"]]);
   // Its request is rebuilt on the config that start recorded, and the view says the interrupt ended it.
   expect([view.request !== null, view.unrebuilt, view.digestMismatch, view.interrupted]).toEqual([true, null, false, true]);

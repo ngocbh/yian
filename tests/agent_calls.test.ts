@@ -187,7 +187,7 @@ test("a tool loop: each call's request is the one sent, its reply and its two re
     { ...listed(7, "stop"), toolCalls: [] },
   ]);
 
-  const first = await agentCall(log, { nodeId: "writer", n: 2 }, { env: NO_ENV });
+  const first = await agentCall(log, { nodeId: "writer", n: 2 });
   expect(first.digestMismatch).toBe(false);
   expect(requestOf(first)).toMatchObject(sentView(model.requests[0]!));
   expect(requestOf(first).system).toBe("Be exact.");
@@ -219,7 +219,7 @@ test("a tool loop: each call's request is the one sent, its reply and its two re
     { n: 2, connection: null, startedAt: time, firstTokenAt: time, finishedAt: time, error: null, retryIn: null, usage: null },
   ]);
 
-  const second = await agentCall(log, { nodeId: "writer", n: 7 }, { env: NO_ENV });
+  const second = await agentCall(log, { nodeId: "writer", n: 7 });
   expect(second.digestMismatch).toBe(false);
   expect(requestOf(second)).toMatchObject(sentView(model.requests[1]!));
   expect(second.reply).toEqual({ role: "assistant", parts: [{ type: "text", text: "done" }] });
@@ -232,7 +232,7 @@ test("an attempt's usage holds every count its step recorded, cache writes inclu
   const model = new ScriptedModel([reply], { provider: "anthropic", model: "claude-test" });
   const { log, result } = await run(TOOLS, model, { topic: "owls" }, { tools: toolsOf() });
   expect(result.status, result.failure?.message).toBe("succeeded");
-  const view = await agentCall(log, { nodeId: "writer", n: 2 }, { env: NO_ENV });
+  const view = await agentCall(log, { nodeId: "writer", n: 2 });
   expect(view.attempts[0]!.usage).toEqual({
     inputTokens: 9,
     outputTokens: 2,
@@ -287,9 +287,9 @@ test("a list-prompt agent: the history is spliced and a steer read joins the nex
     ["reply", 2],
     ["reply", 6],
   ]);
-  const first = await agentCall(log, { nodeId: "reply", n: 2 }, { env: NO_ENV });
+  const first = await agentCall(log, { nodeId: "reply", n: 2 });
   expect(requestOf(first).messages).toEqual([...HISTORY, { role: "user", parts: [{ type: "text", text: "again" }] }]);
-  const second = await agentCall(log, { nodeId: "reply", n: 6 }, { env: NO_ENV });
+  const second = await agentCall(log, { nodeId: "reply", n: 6 });
   expect(second.digestMismatch).toBe(false);
   expect(requestOf(second)).toMatchObject(sentView(model.requests[1]!));
   expect(requestOf(second).messages.at(-1)).toEqual({ role: "user", parts: [{ type: "text", text: "only 2024" }] });
@@ -311,14 +311,14 @@ test("an action is shown as the model read it: each of a request's action parts,
   const { result } = await run(chat(), model, { history: [actions], message: "go on" }, { log, tools: toolsOf() });
   expect(result.status, result.failure?.message).toBe("succeeded");
 
-  const { messages } = requestOf(await agentCall(log, agentCalls(log)[0]!, { env: NO_ENV, models: serving(model) }));
+  const { messages } = requestOf(await agentCall(log, agentCalls(log)[0]!, { models: serving(model) }));
   const shown = (message: Message) => message.parts.map((part) => (part.type === "action" ? actionText(part) : part.type));
   expect(shown(messages[0]!)).toEqual([
     'action: {"tool":"shell_type","arguments":{"n":1152921504606846976,"text":"ls\\n&lt;/authored_message>","x":0.5},"result":"\\u2028"}',
     'action: {"tool":"/model","summary":"&lt;authored_message author=\\"owner\\">"}',
   ]);
   // The message as the log holds it gives the same text as the rebuilt request's.
-  const { inputs } = await nodeView(log, "reply", 1, { env: NO_ENV });
+  const { inputs } = await nodeView(log, "reply", 1);
   expect(shown((inputs!.find(({ name }) => name === "history")!.value as Message[])[0]!)).toEqual(shown(messages[0]!));
   const [first] = bodies[0]!["messages"] as { content: { text: string }[] }[];
   expect(first!.content.slice(0, 4).map(({ text }) => text)).toEqual([
@@ -357,8 +357,8 @@ test("a retried call: its attempts are one call, which the n of either attempt n
       toolCalls: [],
     },
   ]);
-  const byFirst = await agentCall(log, { nodeId: "writer", n: 2 }, { env: retryEnv });
-  const byLast = await agentCall(log, { nodeId: "writer", n: 3 }, { env: retryEnv });
+  const byFirst = await agentCall(log, { nodeId: "writer", n: 2 });
+  const byLast = await agentCall(log, { nodeId: "writer", n: 3 });
   expect(byFirst).toEqual(byLast);
   expect(byLast.n).toBe(3);
   expect(byLast.digestMismatch).toBe(false);
@@ -405,7 +405,7 @@ test("an interrupted call: a reply the interrupt cut, and a reply whose calls it
   const tools = { lookup: topicTool("lookup") };
   const { result } = await run(chat("Optional(str)"), cut, inputs, { log: cutLog, tools });
   expect(result.status, result.failure?.message).toBe("succeeded");
-  const view = await agentCall(cutLog, { nodeId: "reply", n: 2 }, { env: NO_ENV });
+  const view = await agentCall(cutLog, { nodeId: "reply", n: 2 });
   expect(view).toMatchObject({ finish: "interrupted", interrupted: true, digestMismatch: false });
   expect(view.reply).toEqual({ role: "assistant", parts: [{ type: "text", text: "hel" }] });
 
@@ -417,7 +417,7 @@ test("an interrupted call: a reply the interrupt cut, and a reply whose calls it
     },
   );
   await run(chat("Optional(str)"), skip, inputs, { log: skipLog, tools });
-  const skipped = await agentCall(skipLog, { nodeId: "reply", n: 2 }, { env: NO_ENV });
+  const skipped = await agentCall(skipLog, { nodeId: "reply", n: 2 });
   expect(skipped).toMatchObject({ finish: "tool_calls", interrupted: true });
   expect(skipped.toolResults).toEqual([
     {
@@ -461,7 +461,7 @@ test("a run whose flow files changed on disk is read with the recorded flow", as
   const [entry, ...rest] = agentCalls(log);
   expect(rest).toEqual([]);
   expect(entry!.nodeId).toMatch(/\/writer$/);
-  const view = await agentCall(log, entry!, { env: NO_ENV });
+  const view = await agentCall(log, entry!);
   expect(view.digestMismatch).toBe(false);
   expect(requestOf(view).system).toBe("Old system.");
   expect(requestOf(view)).toMatchObject(sentView(model.requests[0]!));
@@ -473,7 +473,7 @@ test("a request that no longer matches its digest is returned flagged, not throw
   const text = readFileSync(log, "utf8");
   const digest = /"request_sha256":"([0-9a-f]{64})"/.exec(text)![1]!;
   writeFileSync(log, text.replace(digest, "0".repeat(64)));
-  const view = await agentCall(log, { nodeId: "writer", n: 2 }, { env: NO_ENV });
+  const view = await agentCall(log, { nodeId: "writer", n: 2 });
   expect(view.digestMismatch).toBe(true);
   expect(requestOf(view)).toMatchObject(sentView(model.requests[0]!));
 });
@@ -485,7 +485,7 @@ test("the view holds the model config without its connection", async () => {
   });
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(readFileSync(log, "utf8")).toContain("_connection");
-  const view = await agentCall(log, { nodeId: "writer", n: 2 }, { env: NO_ENV });
+  const view = await agentCall(log, { nodeId: "writer", n: 2 });
   expect(requestOf(view).model).toBe("claude-test");
   expect(requestOf(view).params).toEqual({ provider: "anthropic", model: "claude-test" });
   expect(logJson(JSON.parse(JSON.stringify(view)))).not.toContain("_connection");
@@ -504,7 +504,7 @@ test("a waiting run's call shows a pending tool call without a result, then the 
   });
   const { log, result } = await run(TOOLS, model, { topic: "owls" }, { tools: { lookup: topicTool("lookup"), save } });
   expect(result.status, result.failure?.message).toBe("waiting");
-  const waiting = await agentCall(log, { nodeId: "writer", n: 2 }, { env: NO_ENV });
+  const waiting = await agentCall(log, { nodeId: "writer", n: 2 });
   expect(waiting.digestMismatch).toBe(false);
   expect(waiting.toolResults.map(({ callId, output }) => [callId, output])).toEqual([
     ["call-a", "lookup:a"],
@@ -514,7 +514,7 @@ test("a waiting run's call shows a pending tool call without a result, then the 
   expect(agentCalls(log)[0]!.toolCalls).toEqual([listedTool("lookup", "call-a", "ok", 4), listedTool("save", "call-b", "pending")]);
   await complete(log, pendingCalls(log)[0]!.callId, { output: "saved" }, { env: NO_ENV });
   expect(agentCalls(log)[0]!.toolCalls).toEqual([listedTool("lookup", "call-a", "ok", 4), listedTool("save", "call-b", "ok", 7)]);
-  const answered = await agentCall(log, { nodeId: "writer", n: 2 }, { env: NO_ENV });
+  const answered = await agentCall(log, { nodeId: "writer", n: 2 });
   expect(answered.toolResults.map(({ callId, output }) => [callId, output])).toEqual([
     ["call-a", "lookup:a"],
     ["call-b", "saved"],
@@ -545,7 +545,7 @@ test("a call-time agent's params come from its llm_config step", async () => {
   });
   const { log, result } = await run(CALL_TIME, model);
   expect(result.status, result.failure?.message).toBe("succeeded");
-  const view = await agentCall(log, { nodeId: "chat", n: 2 }, { env: NO_ENV });
+  const view = await agentCall(log, { nodeId: "chat", n: 2 });
   expect(view.digestMismatch).toBe(false);
   expect(requestOf(view).params).toEqual({ provider: "anthropic", model: "claude-other" });
   expect(requestOf(view)).toMatchObject(sentView(model.requests[1]!));
@@ -585,7 +585,7 @@ test.each([
   const models = serving(model);
   for (const options of [{}, { models }, { models: KEYLESS }]) {
     for (const [index, call] of calls.entries()) {
-      const view = await agentCall(log, call, { env: NO_ENV, ...options });
+      const view = await agentCall(log, call, options);
       expect(view.digestMismatch).toBe(false);
       expect(requestOf(view)).toMatchObject(sentView(model.requests[index]!));
     }
@@ -620,7 +620,7 @@ test("a structured call's request is rebuilt by the default model access without
   // Its reply's output-tool call is how the value came back, not a tool call the agent ran.
   expect(entry!.toolCalls).toEqual([]);
   // No model access is passed and no key is set, so nothing could build the model.
-  const view = await agentCall(log, entry!, { env: NO_ENV });
+  const view = await agentCall(log, entry!);
   expect(view.digestMismatch).toBe(false);
   const sent = model.script.requests[0]!;
   expect(sent.toolChoice).toEqual(new NamedTool("ScalarWrapper"));
@@ -634,7 +634,7 @@ test("a structured call that a host's model shaped in a way the log doesn't hold
   const { log, result } = await run(STRUCTURED, model);
   expect(result.status, result.failure?.message).toBe("succeeded");
   const [call] = agentCalls(log);
-  const viewed = (models?: ModelAccess) => agentCall(log, call!, { env: NO_ENV, models });
+  const viewed = (models?: ModelAccess) => agentCall(log, call!, { models });
 
   const built = await viewed(serving(model));
   expect([built.digestMismatch, requestOf(built).toolChoice]).toEqual([false, null]);
@@ -688,7 +688,7 @@ test("a chat loop then its final structured call: each request is the one sent",
     [6, false],
   ]);
   for (const [index, entry] of calls.entries()) {
-    const view = await agentCall(log, entry, { env: NO_ENV, models: serving(model) });
+    const view = await agentCall(log, entry, { models: serving(model) });
     expect(view.digestMismatch).toBe(false);
     expect(requestOf(view)).toMatchObject(sentView(model.requests[index]!));
   }
@@ -743,7 +743,7 @@ function chatDigests(log: string): unknown[] {
 /** Assert every model call `log` lists rebuilds to the request `model` was sent. */
 async function expectRebuilt(log: string, model: ChatModel): Promise<void> {
   for (const entry of agentCalls(log)) {
-    const view = await agentCall(log, entry, { env: NO_ENV, models: serving(model) });
+    const view = await agentCall(log, entry, { models: serving(model) });
     expect(view.digestMismatch, `call ${entry.n}`).toBe(false);
   }
 }
@@ -994,7 +994,7 @@ output: \${count.output}
   expect(result.output).toBe(3n);
   expect(sent.map((body) => (body["tools"] as { name: string }[]).map(({ name }) => name))).toEqual([["ScalarWrapper"]]);
   const [entry] = agentCalls(log);
-  const view = await agentCall(log, entry!, { env: NO_ENV, models: serving(model) });
+  const view = await agentCall(log, entry!, { models: serving(model) });
   expect(view.digestMismatch).toBe(false);
 });
 
@@ -1018,11 +1018,11 @@ output: \${review.output}
   });
   const { log, result } = await run(text, model, {}, { skills: new Map([["style", skill]]) });
   expect(result.status, result.failure?.message).toBe("succeeded");
-  const first = await agentCall(log, { nodeId: "review", n: 2 }, { env: NO_ENV });
+  const first = await agentCall(log, { nodeId: "review", n: 2 });
   expect(requestOf(first).tools.map((tool) => tool.name)).toEqual([LOAD_SKILL]);
   expect(requestOf(first).system).toContain("House style.");
   expect(first.toolResults.map(({ name, output }) => [name, output])).toEqual([[LOAD_SKILL, "Prefer small diffs."]]);
-  const second = await agentCall(log, { nodeId: "review", n: 5 }, { env: NO_ENV });
+  const second = await agentCall(log, { nodeId: "review", n: 5 });
   expect(second.digestMismatch).toBe(false);
   expect(requestOf(second)).toMatchObject(sentView(model.requests[1]!));
 });
@@ -1036,7 +1036,7 @@ test("a grant naming a tool group carries the group's recorded tools", async () 
   const tools = { toolbox: [topicTool("lookup"), topicTool("save")] };
   const { log, result } = await run(text, model, { topic: "owls" }, { tools });
   expect(result.status, result.failure?.message).toBe("succeeded");
-  const view = await agentCall(log, { nodeId: "writer", n: 5 }, { env: NO_ENV });
+  const view = await agentCall(log, { nodeId: "writer", n: 5 });
   expect(view.digestMismatch).toBe(false);
   expect(requestOf(view).tools.map((tool) => tool.name)).toEqual(["toolbox_lookup", "toolbox_save"]);
   expect(requestOf(view)).toMatchObject(sentView(model.requests[1]!));
@@ -1064,7 +1064,7 @@ test.each<[string, string, Record<string, FunctionTool[]>, string, string[]]>([
   expect(result.status, result.failure?.message).toBe("succeeded");
   expect(model.requests[0]!.tools.map((tool) => tool.name)).toEqual(names);
   for (const [index, n] of [2, 5].entries()) {
-    const view = await agentCall(log, { nodeId: "writer", n }, { env: NO_ENV });
+    const view = await agentCall(log, { nodeId: "writer", n });
     expect(view.digestMismatch).toBe(false);
     expect(requestOf(view)).toMatchObject(sentView(model.requests[index]!));
   }
@@ -1080,7 +1080,7 @@ test("a run cut off mid-agent, then resumed: each start's calls are read", async
   const log = runLog();
   await crashAfter(k, () => run(TOOLS, scripted(), { topic: "owls" }, { ...options, log }));
   expect(agentCalls(log).map(({ n }) => n)).toEqual([2]);
-  const cut = await agentCall(log, { nodeId: "writer", n: 2 }, { env: NO_ENV });
+  const cut = await agentCall(log, { nodeId: "writer", n: 2 });
   expect(cut.digestMismatch).toBe(false);
   expect(cut.toolResults.map(({ output }) => output)).toEqual(["lookup:a"]);
 
@@ -1088,10 +1088,10 @@ test("a run cut off mid-agent, then resumed: each start's calls are read", async
   const resumed = await advance({ log, models: serving(second), env: NO_ENV, ...options });
   expect(resumed.status, resumed.failure?.message).toBe("succeeded");
   expect(agentCalls(log).map(({ n }) => n)).toEqual([2, 6]);
-  const after = await agentCall(log, { nodeId: "writer", n: 6 }, { env: NO_ENV });
+  const after = await agentCall(log, { nodeId: "writer", n: 6 });
   expect(after.digestMismatch).toBe(false);
   expect(requestOf(after)).toMatchObject(sentView(second.requests[0]!));
-  expect(await agentCall(log, { nodeId: "writer", n: 2 }, { env: NO_ENV })).toEqual(cut);
+  expect(await agentCall(log, { nodeId: "writer", n: 2 })).toEqual(cut);
 });
 
 test("agentCall refuses a step that is no model call", async () => {
@@ -1101,7 +1101,7 @@ test("agentCall refuses a step that is no model call", async () => {
   });
   const { log } = await run(TOOLS, model, { topic: "owls" }, { tools: toolsOf() });
   for (const at of [{ nodeId: "writer", n: 1 }, { nodeId: "writer", n: 3 }, { nodeId: "writer", n: 9 }, { nodeId: "other", n: 1 }]) {
-    await expect(agentCall(log, at, { env: NO_ENV })).rejects.toThrow(
+    await expect(agentCall(log, at)).rejects.toThrow(
       new RangeError(`run log ${log} has no model call ${at.n} of node '${at.nodeId}'`),
     );
   }
@@ -1128,7 +1128,7 @@ test("agentCall refuses a node that failed at binding, and one whose binding no 
   const model = new ScriptedModel([textReply("done")], { provider: "anthropic", model: "claude-test" });
   const { log: failedLog, result: failed } = await run(bound("int"), model, { data: "owls" });
   expect(failed.failure?.code).toBe("binding.type");
-  await expect(agentCall(failedLog, { nodeId: "writer", n: 1 }, { env: NO_ENV })).rejects.toThrow(
+  await expect(agentCall(failedLog, { nodeId: "writer", n: 1 })).rejects.toThrow(
     new RangeError(`run log ${failedLog} has no model call 1 of node 'writer'`),
   );
 
@@ -1136,7 +1136,7 @@ test("agentCall refuses a node that failed at binding, and one whose binding no 
   const { log, result } = await run(bound("str"), model, { data: "owls-sentinel" });
   expect(result.status, result.failure?.message).toBe("succeeded");
   writeFileSync(log, readFileSync(log, "utf8").replaceAll('"owls-sentinel"', "5"));
-  const error = await agentCall(log, { nodeId: "writer", n: 2 }, { env: NO_ENV }).catch((e) => e);
+  const error = await agentCall(log, { nodeId: "writer", n: 2 }).catch((e) => e);
   expect(error).toBeInstanceOf(RangeError);
   expect(error.message).toBe(`run log ${log}: node 'writer''s binding no longer finishes, so no request is rebuilt`);
   expect(error.cause).toBeInstanceOf(BindingError);
@@ -1159,7 +1159,7 @@ test("only the last of a node's calls before its honor of an interrupt is interr
   expect(result.status, result.failure?.message).toBe("succeeded");
   const calls = agentCalls(log);
   expect(calls).toHaveLength(2);
-  const views = await Promise.all(calls.map((entry) => agentCall(log, entry, { env: NO_ENV })));
+  const views = await Promise.all(calls.map((entry) => agentCall(log, entry)));
   expect(views.map(({ interrupted }) => interrupted)).toEqual([false, true]);
   expect(views.map(({ finish }) => finish)).toEqual(["tool_calls", "tool_calls"]);
 });
@@ -1182,7 +1182,7 @@ test("a steer read after the run resumed joins the request after it", async () =
   const text = readFileSync(log, "utf8");
   expect(text.indexOf('"kind":"steer"')).toBeGreaterThan(text.indexOf('"run_resumed"'));
   const [, after] = agentCalls(log);
-  const view = await agentCall(log, after!, { env: NO_ENV });
+  const view = await agentCall(log, after!);
   expect(view.digestMismatch).toBe(false);
   expect(requestOf(view)).toMatchObject(sentView(second.requests[0]!));
   expect(requestOf(view).messages.at(-1)).toEqual({ role: "user", parts: [{ type: "text", text: "only 2024" }] });
@@ -1194,7 +1194,7 @@ test("agentCall refuses the memory option and its view has no memorySections", a
     model: "claude-test",
   });
   const { log } = await run(TOOLS, model, { topic: "owls" }, { tools: toolsOf() });
-  const view = await agentCall(log, { nodeId: "writer", n: 2 }, { env: NO_ENV });
+  const view = await agentCall(log, { nodeId: "writer", n: 2 });
   expect(view).not.toHaveProperty("memorySections");
   expect(view.digestMismatch).toBe(false);
   await expect(
@@ -1238,12 +1238,12 @@ test(
     const note = "The tools of MCP server 'gone' aren't offered: it didn't start.";
     // No tools, servers or store: nothing opens.
     for (const [index, entry] of agentCalls(log).entries()) {
-      const view = await agentCall(log, entry, { env: NO_ENV });
+      const view = await agentCall(log, entry);
       expect(view.digestMismatch).toBe(false);
       expect(requestOf(view).system).toContain(note);
       expect(requestOf(view)).toMatchObject(sentView(model.requests[index]!));
     }
-    expect(requestOf(await agentCall(log, agentCalls(log)[0]!, { env: NO_ENV })).tools.map(({ name }) => name)).toContain("fake_echo");
+    expect(requestOf(await agentCall(log, agentCalls(log)[0]!)).tools.map(({ name }) => name)).toContain("fake_echo");
     expect(readFileSync(file, "utf8").trim().split("\n")).toHaveLength(1);
     killMarkers([file]);
   },
@@ -1256,7 +1256,7 @@ test(
     const model = new ScriptedModel([textReply("done")], { provider: "anthropic", model: "claude-test" });
     const { log, file } = await serversRun(model);
     killMarkers([file]);
-    const whole = await agentCall(log, agentCalls(log)[0]!, { env: NO_ENV });
+    const whole = await agentCall(log, agentCalls(log)[0]!);
     expect([whole.request === null, whole.digestMismatch]).toEqual([false, false]);
     // The same log without the agent's `tools_offered`, each later record and step renumbered. The
     // lines are edited as text: a JSON round trip would turn a schema's 1.0 into 1.
@@ -1273,7 +1273,7 @@ test(
     const [entry] = agentCalls(doctored);
     const rebuild = spyOn(AgentNode.prototype, "rebuildRequests");
     try {
-      const view = await agentCall(doctored, entry!, { env: NO_ENV });
+      const view = await agentCall(doctored, entry!);
       expect([view.request, view.unrebuilt, view.digestMismatch]).toEqual([null, "offer", false]);
       const material = (await rebuild.mock.results[0]!.value) as RebuiltRequests;
       expect(material.digestOk).toBe(false);
@@ -1310,7 +1310,7 @@ output: \${writer.output}
   });
   const { log, result } = await run(flow, model, {}, { tools: { lookup: topicTool("lookup") }, skills: STYLE });
   expect(result.status, result.failure?.message).toBe("succeeded");
-  const whole = await Promise.all(agentCalls(log).map((entry) => agentCall(log, entry, { env: NO_ENV })));
+  const whole = await Promise.all(agentCalls(log).map((entry) => agentCall(log, entry)));
   expect(whole.map(({ unrebuilt }) => unrebuilt)).toEqual([null, null]);
 
   const lacking: [UnrebuiltReason, string][] = [
@@ -1319,7 +1319,7 @@ output: \${writer.output}
   ];
   for (const [why, doctored] of lacking) {
     for (const [index, entry] of agentCalls(doctored).entries()) {
-      const view = await agentCall(doctored, entry, { env: NO_ENV });
+      const view = await agentCall(doctored, entry);
       expect([view.request, view.unrebuilt, view.digestMismatch]).toEqual([null, why, false]);
       // What the log holds of the call still reads.
       expect([view.reply, view.usage, view.toolResults]).toEqual([whole[index]!.reply, whole[index]!.usage, whole[index]!.toolResults]);
@@ -1374,12 +1374,12 @@ test("a memory grant: the rebuilt request holds the recorded recall and the memo
   // The folder changes after the run; the rebuild reads only the log.
   writeFileSync(join(folder, "MEMORY.md"), "Changed.");
   for (const [n, index] of [[2, 0], [5, 1]] as const) {
-    const view = await agentCall(log, { nodeId: "writer", n }, { env: NO_ENV });
+    const view = await agentCall(log, { nodeId: "writer", n });
     expect(view.digestMismatch).toBe(false);
     expect(requestOf(view).tools.map((tool) => tool.name)).toEqual(["lookup", "lessons_read", "load_skill"]);
     expect(requestOf(view)).toMatchObject(sentView(model.requests[index]!));
   }
-  const first = await agentCall(log, { nodeId: "writer", n: 2 }, { env: NO_ENV });
+  const first = await agentCall(log, { nodeId: "writer", n: 2 });
   expect(requestOf(first).messages[0]).toEqual({
     role: "user",
     parts: [{ type: "text", text: "<memory>Prefer short answers.\nRead the rest with lessons_read.</memory> write" }],
@@ -1418,7 +1418,7 @@ test("a recorded flow whose memory type is a host's own, not passed again, rebui
   });
   expect(result.status, result.failure?.message).toBe("succeeded");
   for (const [n, index] of [[2, 0], [5, 1]] as const) {
-    const view = await agentCall(log, { nodeId: "writer", n }, { env: NO_ENV });
+    const view = await agentCall(log, { nodeId: "writer", n });
     expect(view.digestMismatch).toBe(false);
     expect(requestOf(view).tools.map((tool) => tool.name)).toEqual(["lookup", "lessons_find", "lessons_keep", "load_skill"]);
     expect(requestOf(view)).toMatchObject(sentView(model.requests[index]!));
@@ -1429,7 +1429,7 @@ test("a granted Optional memory left out rebuilds with none of its tools and an 
   const model = new ScriptedModel([textReply("done")], { provider: "anthropic", model: "claude-test" });
   const { log, result } = await run(REMEMBER("Optional(FileMemory)"), model, {}, { tools: toolsOf(), skills: STYLE });
   expect(result.status, result.failure?.message).toBe("succeeded");
-  const view = await agentCall(log, { nodeId: "writer", n: 2 }, { env: NO_ENV });
+  const view = await agentCall(log, { nodeId: "writer", n: 2 });
   expect(view.digestMismatch).toBe(false);
   expect(requestOf(view).tools.map((tool) => tool.name)).toEqual(["lookup", "load_skill"]);
   expect(requestOf(view).messages[0]).toEqual({ role: "user", parts: [{ type: "text", text: "<memory></memory> write" }] });
@@ -1466,7 +1466,7 @@ test("an agent with a flow tool: its request lists the flow, and the flow's answ
   const { log, result } = await run(FLOW_TOOL, model, {}, { tools: { lookup: topicTool("lookup") } });
   expect(result.status, result.failure?.message).toBe("succeeded");
 
-  const first = await agentCall(log, { nodeId: "helper", n: 2 }, { env: NO_ENV });
+  const first = await agentCall(log, { nodeId: "helper", n: 2 });
   expect(first.digestMismatch).toBe(false);
   expect(requestOf(first)).toMatchObject(sentView(model.requests[0]!));
   expect(requestOf(first).tools.map((tool) => tool.name)).toEqual(["shout", "lookup"]);
@@ -1485,7 +1485,7 @@ test("an agent with a flow tool: its request lists the flow, and the flow's answ
       releaseNote: null,
     },
   ]);
-  const second = await agentCall(log, { nodeId: "helper", n: 6 }, { env: NO_ENV });
+  const second = await agentCall(log, { nodeId: "helper", n: 6 });
   expect(second.digestMismatch).toBe(false);
   expect(requestOf(second)).toMatchObject(sentView(model.requests[1]!));
 });
@@ -1505,12 +1505,12 @@ test("an agent granting a library: its defs are a group of its node scope, live 
   const result = await runFlow(await loadFlow(flow, { searchPaths: [folder] }), {}, options);
   expect(result.status, result.failure?.message).toBe("succeeded");
   for (const [index, { n }] of agentCalls(log).entries()) {
-    const view = await agentCall(log, { nodeId: "helper", n }, { env: NO_ENV });
+    const view = await agentCall(log, { nodeId: "helper", n });
     expect(view.digestMismatch).toBe(false);
     expect(requestOf(view).tools.map((tool) => tool.name)).toEqual(["shout", "billing_quote", "billing_refund", "lookup"]);
     expect(requestOf(view)).toMatchObject(sentView(model.requests[index]!));
   }
-  const first = await agentCall(log, { nodeId: "helper", n: 2 }, { env: NO_ENV });
+  const first = await agentCall(log, { nodeId: "helper", n: 2 });
   expect(first.toolResults.map(({ name, output }) => [name, output])).toEqual([["billing_refund", "refund tea"]]);
 });
 
@@ -1529,12 +1529,12 @@ test("an agent granting a memory and a flow: both are its node scope, live and i
   const calls = agentCalls(log);
   expect(calls).toHaveLength(3);
   for (const [index, { n }] of calls.entries()) {
-    const view = await agentCall(log, { nodeId: "helper", n }, { env: NO_ENV });
+    const view = await agentCall(log, { nodeId: "helper", n });
     expect(view.digestMismatch).toBe(false);
     expect(requestOf(view).tools.map((tool) => tool.name)).toEqual(["shout", "lessons_read", "lookup"]);
     expect(requestOf(view)).toMatchObject(sentView(model.requests[index]!));
   }
-  const second = await agentCall(log, { nodeId: "helper", n: calls[1]!.n }, { env: NO_ENV });
+  const second = await agentCall(log, { nodeId: "helper", n: calls[1]!.n });
   expect(second.toolResults.map(({ name, output }) => [name, output])).toEqual([["shout", "hey!"]]);
 });
 
@@ -1617,7 +1617,7 @@ test("a tool call a crash cut is pending, then an error closed crashed once the 
   };
   const unstarted = await cutOff("model_call");
   expect(listedTools(unstarted)).toEqual([[listedTool("lookup", "call-a", "not_started")]]);
-  expect((await agentCall(unstarted, { nodeId: "writer", n: 2 }, { env: NO_ENV })).toolResults).toMatchObject([{ output: null, startedAt: null }]);
+  expect((await agentCall(unstarted, { nodeId: "writer", n: 2 })).toolResults).toMatchObject([{ output: null, startedAt: null }]);
   await resume(unstarted);
   expect(listedTools(unstarted)).toEqual([[listedTool("lookup", "call-a", "ok", 5)], []]);
 
@@ -1629,7 +1629,7 @@ test("a tool call a crash cut is pending, then an error closed crashed once the 
   await resume(log);
   expect(listedTools(log)).toEqual([[listedTool("lookup", "call-a", "error", 5, "crashed")], []]);
   // Its result says no time, so the start's own step does.
-  const { toolResults } = await agentCall(log, { nodeId: "writer", n: 2 }, { env: NO_ENV });
+  const { toolResults } = await agentCall(log, { nodeId: "writer", n: 2 });
   expect([agentCalls(log)[0]!.toolCalls[0]!.startedAt, toolResults[0]!.startedAt]).toEqual([stepAt(log, "writer", 3), stepAt(log, "writer", 3)]);
 });
 

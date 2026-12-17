@@ -1158,30 +1158,34 @@ reads what it had done from the run's log, as messages the agent of another run 
 agent needn't repeat the work:
 
 ```ts check=fragment
-import { cancel, inspectRun, type Message, nodeViews, runFlow, unfinishedMessages } from "@ngocbh/yian/run";
+import { cancel, DeliveryRefused, inspectRun, type Message, nodeViews, runFlow, unfinishedMessages } from "@ngocbh/yian/run";
 
 // `history` is what the agent `reply` was given, and `message` is the person's next message.
-if (inspectRun(log).endedAt === null) await cancel(log);
+if (inspectRun(log).endedAt === null) {
+  await cancel(log).catch((error) => {
+    // Refused: the run has ended by now, or never started.
+    if (!(error instanceof DeliveryRefused)) throw error;
+  });
+}
 let done = await unfinishedMessages(log, "reply");
 if (done === null) {
   // `reply` finished, and something after it failed: its `new_messages` hold what it did.
   await nodeViews(log, ({ nodeId, outputs }) => {
     const added = outputs.find(({ name }) => name === "new_messages");
-    if (nodeId === "reply" && added !== undefined) done = added.value as Message[] | null;
+    if (nodeId === "reply" && added !== undefined) done = added.value as Message[];
   });
 }
-if (done === null) throw new Error("can't read what the reply did");
-await runFlow(flow, { history: [...history, ...done], message }, { log: nextLog });
+await runFlow(flow, { history: [...history, ...done!], message }, { log: nextLog });
 ```
 
 | It gives | The agent | What you do |
 |---|---|---|
 | Messages | Failed, or was cut off | Add them to the history |
-| `[]` | Hadn't started, as in a loop's turn that hasn't come, or had done nothing yet | Go on |
+| `[]` | Hadn't started, as in a loop's turn that hasn't come, or had done nothing yet | Go on, if the id is right. A turn number that is too high gives `[]` too, and the next agent would do the work again |
 | `null` | Finished | Add its `new_messages`, as above, unless your history has them, as a chat's does once the turn ended. Without them, the next agent may do the work again, such as a payment |
 
-Pass the id of the agent whose history you keep, such as `chat#3/reply`. The failure's node can be
-another one, such as an agent that shortens the history.
+Pass the id of the agent whose history you keep, such as `chat#3/reply`, as the run's log or its events
+give it. The failure's node can be another one, such as an agent that shortens the history.
 
 An agent that saved a file, then asked for three calls and lost its process during the second, gives:
 
@@ -1213,20 +1217,19 @@ user        [this turn failed or was cut off here]
   run. Otherwise a call can run after you read it as not run, and then run twice. A run that failed
   has ended, so it needs no `cancel`.
 - If `cancel` throws a `RunBusyError`, another process still runs it: don't start the next run. A
-  `DeliveryRefused` with the reason `ended` is harmless.
+  `DeliveryRefused` is harmless: the run has `ended`, or it is `not_started`, as its process died while
+  it wrote the run's first records, so nothing had run.
 - To read before you `cancel`, make sure nothing moves the old run in between: no `advance`,
   `complete`, `release` or `send`.
-- It reads the log under the `YIAN_*` values the run recorded, whatever yours are, so it takes no
-  `env`. `cancel` and `nodeViews` do need the run's values. With others, `cancel` throws a
-  `DefaultsMismatchError`, and the view's `new_messages` have a `null` value with the reason in
-  `missing`. Both name the values to give in `env`.
+- `cancel` needs the `YIAN_*` values the run started with. With others it throws a
+  `DefaultsMismatchError` that names the ones to give in `env`. Reading the log needs none.
 - The list has no message the agent never read: those are in `unread`. It has no news of the agent's
   background calls either: before the `cancel`, read
   [what to tell the new agent of them](#background-calls-lifetime).
 - A message's files stay in the old run's folder: copy them with
   [`copyRunMedia`](#keep-runs-on-disk).
 
-It takes `nodeView`'s other options and replays the log once. It throws a `RangeError` for an id that
+It takes `nodeView`'s options and replays the log once. It throws a `RangeError` for an id that
 no agent of the flow has, such as `chat/reply` without its turn's number, and `foldRunLog`'s errors,
 such as a `LoadError` when the run's flow doesn't load. Then you can't tell what the agent did, so ask
 the person before another run does the work again.
@@ -2135,6 +2138,16 @@ leave out a server the run opens on first use, such as one a person turned off, 
 | `unfinishedMessages(log, nodeId)` | What an agent that failed or never ended had done, as messages for another run (see [Carry on an unfinished reply](#carry-on-an-unfinished-reply)) |
 | `updateRunIndex(runsDir)`, `readRunIndex(runsDir)` | An `index.sqlite` with one row per run folder, which you can delete and rebuild. An update rebuilds a damaged one with a warning, and a read gives `[]` until then. An update with nothing new takes no write lock, and one that writes commits every 200 runs; `{ runIds }` updates only those runs, as when one ends. `readRunIndex(runsDir, { result: false })` leaves out each row's `result` |
 
+These functions read a log under the `YIAN_*` values its run started with, whatever yours are, so none
+takes an `env`. If you pass a `flow`, load it under the run's values too: some, such as the retries, are
+part of a flow. One loaded under others is refused, and the message names the run's values. A log that
+recorded a value this yian doesn't know or accept can't be replayed: that is a `DefaultsMismatchError`.
+
+Rebuilding a run's values runs its flow's expressions under the run's own limits, which may be higher than
+yours, so do that only with logs you trust. `inspectRun` without a `flow`, `agentCalls`, `pendingCalls`,
+`backgroundCalls`, `owedNotes`, `iterRunRecords`, `iterRunRecordsBackwards`, `runRecordAt` and the run index
+run none, so they are safe for any log. The limit on a line's length, `maxLineBytes`, is always yours.
+
 `inspectRun(log).wakeAt` is the earliest deadline of a waiting run: a host that keeps runs
 waiting calls `advance` then.
 
@@ -2218,7 +2231,7 @@ for (const { author, parts } of request?.messages ?? []) {
 
 More reasons may come, so show one you don't know as it is.
 
-`nodeView(log, nodeId, attempt, { env, codeRoot })` reads one attempt of a node of any kind,
+`nodeView(log, nodeId, attempt, { codeRoot })` reads one attempt of a node of any kind,
 `attempt` counting its starts from 1 (a resume that restarts a node starts the next). A grown
 node goes by its own id, such as `count#1/step`, and the run, each call, map item, loop turn and
 agent's flow call has its own `__start__` and `__end__`. It gives:
@@ -2233,12 +2246,12 @@ agent's flow call has its own `__start__` and `__end__`. It gives:
   values rebuilt. A `call`, `map` or `loop` expands instead: its `__end__`, or the last turn's
   driver (`count~2`), writes its output.
 
-Values are yian's, an int as a `bigint`. `env` and `codeRoot` are the run's, as for `foldRunLog`,
-and a run whose flow was built in code needs it as `flow`. The view needs no provider key.
-When the recorded flow doesn't load (a CODE file is gone, or `env` lacks a `YIAN_*` value the run
-recorded), or compiles to another fingerprint than the run's (as after a yian upgrade), `missing`
-says why: `kind` and `inputs` are `null`, each `type` is `null`, and an output the log holds only
-as pointers has a `null` value with that reason. A log of another schema throws
+Values are yian's, an int as a `bigint`. `codeRoot` is the run's, as for `foldRunLog`, and a run whose
+flow was built in code needs it as `flow`. The view needs no provider key.
+When the recorded flow doesn't load (a CODE file is gone, or this yian doesn't know a `YIAN_*` value
+the run recorded), or compiles to another fingerprint than the run's (as after a yian upgrade),
+`missing` says why: `kind` and `inputs` are `null`, each `type` is `null`, and an output the log
+holds only as pointers has a `null` value with that reason. A log of another schema throws
 `RunLogSchemaError`. An agent's model calls are `agentCalls` and `agentCall`.
 
 Each `nodeView` call replays the log from its start, so to show many nodes, read them all in one replay:
@@ -2318,8 +2331,8 @@ for (let done = false; !done; ) {
 
 ## Environment and stopping
 
-- `env` is a function `(name) => string | undefined`. `loadFlow`, `runFlow`, `advance`,
-  `inspectRun` and the host calls read through it instead of `process.env`:
+- `env` is a function `(name) => string | undefined`. `loadFlow`, `runFlow`, `advance`
+  and the host calls read through it instead of `process.env`:
   provider keys, `HOME`, and every `YIAN_*` setting. Runs with different `env`s don't share
   settings. A resume refuses `YIAN_*` values that differ from the recorded ones.
 - `signal` stops `runFlow` or `advance`. An already-aborted signal rejects before anything is

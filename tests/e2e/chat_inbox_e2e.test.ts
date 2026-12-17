@@ -221,7 +221,7 @@ test("the Phase 2 chat end to end: steer, interrupt, pending call, crash and adv
   for (const end of ends) expect([end.value, end.from === null]).toEqual([null, false]);
   // The replies' messages commits hold their new messages: the steer, and the cut text then the
   // interrupt marker.
-  const folded = await foldRunLog(log, env);
+  const folded = await foldRunLog(log);
   const newMessages = (node: string) =>
     folded.records
       .find(

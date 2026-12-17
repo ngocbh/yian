@@ -1272,6 +1272,29 @@ describe("runOrChat", () => {
   );
 
   test(
+    "--resume under other YIAN_* values than the run's is refused before a key or a line is read, the log as it was",
+    async () => {
+      // Its agent's connection is gone too, which a resume says only after the values match.
+      const agent = turnFlow('      reply:\n        kind: agent\n        prompt: go\n        runs_after: [heard]\n');
+      for (const flow of [ECHO, `llm_config: {provider: xai, model: grok-4.3}\n${agent}`]) {
+        const log = join(mkdtempSync(join(tmp, "resumed-")), "log.jsonl");
+        const llmConfig = { provider: "xai", model: "grok-4.3" };
+        expect((await runFlow(await loadFlow(flow), {}, { log, llmConfig, env: NO_ENV })).status).toBe("waiting");
+        const before = readFileSync(log);
+        for (const tty of [true, false]) {
+          const resumed = await runOn(undefined, { resume: log, tty, typed: BYE, env: { YIAN_AGENT_RETRIES: "4" } });
+          expect([resumed.code, resumed.stdout]).toEqual([1, ""]);
+          expect(resumed.stderr).toBe(
+            "resume failed: YIAN_AGENT_RETRIES is 4 here, but this run started with the default 2; unset YIAN_AGENT_RETRIES to resume it\n",
+          );
+        }
+        expect(readFileSync(log)).toEqual(before);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "several inboxes run as before unless --inbox picks one; a name that isn't one is a usage error",
     async () => {
       const flow = flowFile(TWO_INBOXES, "two.yaml");

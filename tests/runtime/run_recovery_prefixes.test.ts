@@ -626,7 +626,7 @@ test("a pooled run frozen after both starts counts each, and its resume publishe
     ]);
     const expected = { status: "crashed" as const, inFlight: ["first", "second"], crashedAttempts: counts };
     expect(progressOf(inspectRun(path))).toEqual(expected);
-    expect(progressOf(inspectRun(path, { flow, env }))).toEqual(expected);
+    expect(progressOf(inspectRun(path, { flow }))).toEqual(expected);
 
     const seen: RunEvent[] = [];
     const result = await advance({ log: path, env, onEvent: (event) => seen.push(event) });

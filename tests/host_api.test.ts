@@ -2176,7 +2176,7 @@ output: "\${three.output}"
         const flow = await loadFlow(structured, { env: runEnv });
         const result = await runFlow(flow, {}, { log, env: runEnv, connections: own });
         expect([result.status, result.output], result.failure?.message).toEqual(["succeeded", "ok"]);
-        const view = await agentCall(log, agentCalls(log)[0]!, { env: runEnv });
+        const view = await agentCall(log, agentCalls(log)[0]!);
         expect([view.digestMismatch, view.request === null]).toEqual([false, false]);
       }),
     );

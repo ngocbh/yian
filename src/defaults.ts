@@ -694,12 +694,21 @@ export function fromRecorded(recorded: Readonly<Record<string, bigint | number>>
 }
 
 /**
- * Return an environment that sets what a run recorded and nothing else, for `withEnv`, which checks the
- * values' ranges: a log read under it reads the same whatever this process's values are.
+ * Return an environment that sets what a run recorded and nothing else, for `withEnv`: a log read under
+ * it reads the same whatever this process's values are.
  *
  * @param recorded Entry name to value, as a run recorded it; only own keys count.
+ * @throws {DefaultsMismatchError} Naming every recorded name that is not an entry and every value its
+ *   entry does not accept, in one message.
  */
 export function recordedEnv(recorded: Readonly<Record<string, bigint | number>>): Env {
+  const problems = unknownNames(recorded);
+  for (const each of ENTRIES) {
+    if (!Object.hasOwn(recorded, each.name)) continue;
+    const then = recorded[each.name]!;
+    if (!inRange(each, Number(then))) problems.push(invalidRecorded(each, then));
+  }
+  if (problems.length > 0) throw new DefaultsMismatchError(problems.join("\n"));
   const values = new Map(Object.entries(recorded).map(([name, value]) => [`YIAN_${name}`, String(value)]));
   return (variable) => values.get(variable);
 }
@@ -712,12 +721,17 @@ function unknownNames(recorded: Readonly<Record<string, bigint | number>>): stri
     .map((name) => `this run started with YIAN_${name}, which this version of yian does not know`);
 }
 
+/** Describe the value `then` a run recorded for `each`, which does not accept it. */
+function invalidRecorded(each: Entry, then: bigint | number): string {
+  return `this run recorded an invalid value ${each.variable}=${String(then)}; ${each.variable} accepts ${rangeText(each)}`;
+}
+
 /** An environment variable holds a value its entry does not accept. */
 export class DefaultsError extends YianRangeError {
   override name = "DefaultsError";
 }
 
-/** A run started with values that differ from the ones in effect now. */
+/** A run started with values that differ from the ones in effect now, or that this version does not accept. */
 export class DefaultsMismatchError extends YianRangeError {
   override name = "DefaultsMismatchError";
 }
@@ -851,10 +865,7 @@ export function checkRecorded(recorded: Readonly<Record<string, bigint | number>
     if (now === value) continue;
     if (value !== each.default && !inRange(each, value)) {
       // Advising `set YIAN_X=<then>` would name a value the variable refuses.
-      problems.push(
-        `this run recorded an invalid value ${each.variable}=${String(then)}; ` +
-          `${each.variable} accepts ${rangeText(each)}`,
-      );
+      problems.push(invalidRecorded(each, then));
     } else if (value === each.default) {
       problems.push(
         `${each.variable} is ${now} here, but this run started with the default ${String(then)}; ` +

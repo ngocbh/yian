@@ -54,6 +54,7 @@ import {
 } from "../run.ts";
 import type { LiveChannel } from "../runtime/live.ts";
 import {
+  checkRunSettings,
   type InboxClosedRecord,
   iterRunRecords,
   iterRunRecordsBackwards,
@@ -457,7 +458,7 @@ function valueText(value: unknown, message: boolean): string {
  * in code or no longer loads (located, with its stack under `engineTrace`), or its id isn't
  * `fillId` (`--fill-id`).
  *
- * @throws What `inspectRun` and `loadRecordedFlow` throw that isn't a load or setup error.
+ * @throws What `inspectRun`, `checkRunSettings` and `loadRecordedFlow` throw that isn't a load or setup error.
  */
 async function recordedFlow(
   log: string,
@@ -482,7 +483,8 @@ async function recordedFlow(
         ),
       );
     }
-    const flow = await loadRecordedFlow(log, { env: io.env });
+    checkRunSettings(log, io.env);
+    const flow = await loadRecordedFlow(log);
     if (flow === null) {
       return await failed(new YianRangeError("this run's flow was built in code; resume it with advance({log, flow})"));
     }
@@ -1802,7 +1804,8 @@ async function resumedChatFlow(
     const { status } = inspectRun(options.resume!);
     if (status === "succeeded" || status === "failed" || status === "cancelled" || status === "unstarted") return null;
     if (programRunRefusal(options.resume!) !== null) return null;
-    flow = await loadRecordedFlow(options.resume!, { env: io.env });
+    checkRunSettings(options.resume!, io.env);
+    flow = await loadRecordedFlow(options.resume!);
   } catch {
     return null;
   }

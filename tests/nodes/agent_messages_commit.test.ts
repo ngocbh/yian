@@ -173,7 +173,7 @@ function replayed(flow: ComposedFlow, log: string, k: number): RunState {
 
 /** The value the log at `log` folds to at seq `seq`, as plain messages. */
 async function foldedAt(log: string, seq: number): Promise<MessageValue[] | null> {
-  const folded = await foldRunLog(log, { env: retriesEnv(0) });
+  const folded = await foldRunLog(log);
   return (folded.records[seq]!.value?.toObject() ?? null) as MessageValue[] | null;
 }
 
@@ -418,7 +418,7 @@ test("replay rebuilds the same value", async () => {
   const state = replayRunLog(flow, MemoryRunLog.fromRecords(readRunLog(log)));
   // The run ended, so END's success forgot nothing of the pool.
   const value = state.pool.store.get("writer.new_messages")!;
-  expect(logJson(value.toWire())).toBe(logJson((await foldRunLog(log, { env: retriesEnv(0) })).records[seq]!.value!.toWire()));
+  expect(logJson(value.toWire())).toBe(logJson((await foldRunLog(log)).records[seq]!.value!.toWire()));
 });
 
 // --- growth --- //

@@ -275,7 +275,7 @@ async function seedFrom(
   io: CliIo,
 ): Promise<SessionSeed | null> {
   try {
-    return await sessionSeed(session, runsDir, io.env);
+    return await sessionSeed(session, runsDir);
   } catch (error) {
     // A bug isn't a log that can't be read.
     if (!(error instanceof Error) || error instanceof TypeError) throw error;
@@ -1224,7 +1224,7 @@ export async function chat(
         }
         let own: SessionSeed;
         try {
-          own = await sessionSeed({ runId: chatRunId, log: fresh.path, title: null, chosen }, runsDir, env);
+          own = await sessionSeed({ runId: chatRunId, log: fresh.path, title: null, chosen }, runsDir);
         } catch (error) {
           // A bug isn't a log that can't be read.
           if (!(error instanceof Error) || error instanceof TypeError) throw error;

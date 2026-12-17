@@ -399,7 +399,7 @@ test("under background_tools a declared tool shows yian's wait, replacing its ow
       },
     },
   });
-  expect((await agentCall(log, { nodeId: "loop#0/chat", n: 2 }, { env })).digestMismatch).toBe(false);
+  expect((await agentCall(log, { nodeId: "loop#0/chat", n: 2 })).digestMismatch).toBe(false);
   const off = new ScriptedModel([textReply("done")], CONFIG);
   await chat(chatLoop({ times: 1, background: false }), { tools: { build: build.tool }, models: serving(off) }, "go");
   expect((off.requests[0]!.tools[0]!.parameters["properties"] as Record<string, unknown>)["wait"]).toEqual({ type: "integer" });
@@ -745,7 +745,7 @@ test("under background_tools the three built-ins are granted after the tools, ne
   expect(on.requests[0]!.tools[2]!.parameters["properties"]).toMatchObject({ seconds: { type: "number", minimum: 0, maximum: 120 } });
   expect(on.requests[0]!.tools[2]!.description).toEndWith("A call whose end it returns gets no note.");
   expect(gated).toEqual([]);
-  expect((await agentCall(log, { nodeId: "loop#0/chat", n: 2 }, { env })).digestMismatch).toBe(false);
+  expect((await agentCall(log, { nodeId: "loop#0/chat", n: 2 })).digestMismatch).toBe(false);
   const off = new ScriptedModel([textReply("ok")], CONFIG);
   await chat(chatLoop({ times: 1, background: false }), { tools: { build: slowTool().tool }, models: serving(off) }, "go");
   expect(off.requests[0]!.tools.map((spec) => spec.name)).toEqual(["build"]);

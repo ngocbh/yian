@@ -128,7 +128,7 @@ describe("through the API", () => {
 
     // A replay compiles the recorded files to the run's fingerprint and gives the run's result.
     rmSync(join(tmp, "shared"), { recursive: true });
-    const recorded = await loadRecordedFlow(log, { env });
+    const recorded = await loadRecordedFlow(log);
     expect(flowFingerprint(recorded!.compiled)).toBe(flowFingerprint(flow.compiled));
     const again = await advance({ log, env });
     expect([again.status, again.output]).toEqual([result.status, result.output]);
@@ -148,7 +148,7 @@ describe("through the API", () => {
       ["company", 0, true],
     ]);
 
-    const recorded = await loadRecordedFlow(log, { env });
+    const recorded = await loadRecordedFlow(log);
     expect(flowFingerprint(recorded!.compiled)).toBe(flowFingerprint(host.compiled));
     expect((await advance({ log, env })).output).toEqual(result.output);
 

@@ -260,7 +260,7 @@ test("inspectRun, foldRunLog and agentCall need no memory", async () => {
   expect(inspectRun(log).status).toBe("succeeded");
   expect(foldRunLog(log)).toBeTruthy();
   const [first] = agentCalls(log);
-  const view = await agentCall(log, first!, { env: NO_ENV });
+  const view = await agentCall(log, first!);
   expect(view.toolResults).toHaveLength(1);
 });
 

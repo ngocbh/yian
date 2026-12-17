@@ -342,7 +342,7 @@ test(
     }
     // Each request the models got can be built again from the log.
     for (const each of agentCalls(log)) {
-      const view = await agentCall(log, each, { env });
+      const view = await agentCall(log, each);
       expect([view.request === null, view.digestMismatch], `${each.nodeId} ${each.n}`).toEqual([false, false]);
     }
     // No model saw any part of a spec. The log holds no secret, and a command's path or folder only

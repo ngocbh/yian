@@ -24,7 +24,7 @@ import {
   type RunState,
 } from "../../src/runtime/state.ts";
 import { applyWaitsRecord, decideWait, dueTimeouts, unreadEvents, wakeableNodes, WaitsState } from "../../src/runtime/waits.ts";
-import { NO_ENV, reducerSnapshot } from "../helpers/run_state_fixtures.ts";
+import { reducerSnapshot } from "../helpers/run_state_fixtures.ts";
 import {
   askPending,
   call,
@@ -85,7 +85,7 @@ describe.each(SCENARIOS.map((scenario) => [scenario.name, scenario] as const))(
       const started = envelopes.findIndex(({ record }) => record instanceof PoolCommitRecord && record.key === START_ID) + 1;
       for (let k = started; k <= envelopes.length; k++) {
         const path = cut(scenario, k);
-        expect([k, progress(inspectRun(path))]).toEqual([k, progress(inspectRun(path, { flow: scenario.composed, env: NO_ENV }))]);
+        expect([k, progress(inspectRun(path))]).toEqual([k, progress(inspectRun(path, { flow: scenario.composed }))]);
       }
     });
   },
@@ -172,7 +172,7 @@ test("f: a steer step consumes what it read; a send after it stays unread throug
 
 test("foldRunLog yields the steer step with inbox and from; each from seq's record is the send with its value", async () => {
   const f = plain("f");
-  const { records } = await foldRunLog(f.path, { flow: f.composed, env: NO_ENV });
+  const { records } = await foldRunLog(f.path, { flow: f.composed });
   const step = records[f.marks.steer!]!.entry.envelope.record as NodeStepRecord;
   expect(step.step).toEqual({ kind: "steer", inbox: "msgs", from: [BigInt(f.marks.sa!), BigInt(f.marks.sb!)] });
   expect(records[f.marks.sa!]!.value!.toObject()).toBe("a");
@@ -183,7 +183,7 @@ test("foldRunLog yields the steer step with inbox and from; each from seq's reco
 
 test("foldRunLog yields a send's value at its commit, and a take's at its commit once its success rebuilds it", async () => {
   const a = plain("a");
-  const { records } = await foldRunLog(a.path, { flow: a.composed, env: NO_ENV });
+  const { records } = await foldRunLog(a.path, { flow: a.composed });
   expect(records[a.marks.send!]!.value!.toObject()).toBe("hi");
   expect(records[a.marks.take!]!.value!.toObject()).toEqual({ events: ["hi"], closed: false });
 });

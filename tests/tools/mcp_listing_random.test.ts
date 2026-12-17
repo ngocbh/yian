@@ -137,7 +137,7 @@ output: \${worker.output}
     const notes = request!.messages[0]!.text().split("\n\n").filter((text) => text.includes(" tools of "));
     const note = `Not all tools of MCP server 'evil' are offered: ${refused.length} can't be used here.`;
     expect([shown, notes]).toEqual([shown, refused.length === 0 ? [] : [note]]);
-    for (const call of agentCalls(log)) expect((await agentCall(log, call, { env })).digestMismatch).toBe(false);
+    for (const call of agentCalls(log)) expect((await agentCall(log, call)).digestMismatch).toBe(false);
     expect((await advance({ log, env, tools: tools(), models })).failure).toBeNull();
   }
   expect(refusals).toBeGreaterThan(RUNS / 2);

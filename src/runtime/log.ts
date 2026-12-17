@@ -8,7 +8,7 @@
  * reducer, so the same validated carriers can back memory and JSONL logs without creating an
  * authority cycle.
  *
- * Knows about: diagnostics, llm_clients (a recorded connection and its faults' codes), memory/base
+ * Knows about: defaults (`checkRunSettings`), diagnostics, llm_clients (a recorded connection and its faults' codes), memory/base
  * (`Author`), nodes/base, nodes/contracts, platform,
  * tools/background (`RecordedBackground` and its seconds check), typesys.
  */
@@ -17,6 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { basename, dirname, join } from "node:path";
 
+import { checkRecorded, type Env, withEnv } from "../defaults.ts";
 import { compareCodeUnits, Failure, OriginRef, reprText } from "../diagnostics.ts";
 import { CONNECTION_FAULT_CODES, type ConnectionFaultCode } from "../llm_clients/auth/common.ts";
 import { type Connection, connectionForm } from "../llm_clients/connection.ts";
@@ -3396,6 +3397,21 @@ export function isRunLogLocked(path: string): boolean {
     throw error;
   }
   return isLocked(`${real}.lock`);
+}
+
+/**
+ * Check that `env` has the `YIAN_*` values the run at `log` recorded, for a caller about to go on with it:
+ * `advance` and `send` refuse other values too, but a command first reads lines or keys, and a press acts.
+ *
+ * @throws DefaultsError when a `YIAN_<NAME>` variable in `env` holds a value its entry doesn't accept.
+ * @throws DefaultsMismatchError when the run's values differ from `env`'s; and `iterRunRecords`' errors.
+ */
+export function checkRunSettings(log: string, env: Env): void {
+  for (const { envelope } of iterRunRecords(log)) {
+    const { record } = envelope;
+    if (record instanceof RunStartedRecord) withEnv(env, () => checkRecorded(record.defaults));
+    return;
+  }
 }
 
 /** Return a failure's wire object, shared by the failure-bearing records. */

@@ -644,8 +644,8 @@ test("a host stop records the end of the run's background calls, and their notes
   await advance({ ...opts, models: serving(model) });
   expect(JSON.stringify(model.requests[0])).toContain(`(handle \`${handle}\`) was cancelled after`);
   expect(model.requests).toHaveLength(1);
-  const flow = await loadRecordedFlow(log, { env: opts.env });
-  expect(inspectRun(log, { flow, env: opts.env }).background).toEqual(inspectRun(log).background);
+  const flow = await loadRecordedFlow(log);
+  expect(inspectRun(log, { flow }).background).toEqual(inspectRun(log).background);
 });
 
 test("a host stop while an advance sets up its segment records the end of the run's background calls too", async () => {
@@ -755,7 +755,7 @@ test.each([
   expect([h1, h2].map((handle) => request.includes(`(handle \`${handle}\`) was cancelled after`))).toEqual([true, true]);
   expect(cancelNotes(log)).toHaveLength(2);
   const flow = await loadFlow(SKIPS_ACTION_ONLY_TURNS);
-  expect(inspectRun(log, { flow, env }).background).toEqual(inspectRun(log).background);
+  expect(inspectRun(log, { flow }).background).toEqual(inspectRun(log).background);
 });
 
 test.each([
@@ -1900,7 +1900,7 @@ test("a run that ends lists the background calls its end cancelled, and inspectR
   expect(result.status).toBe("succeeded");
   expect(result.background.map((call) => [call.handle, call.outcome, call.state, call.delivered, call.live])).toEqual([[H, "cancelled", "settled", "none", false]]);
   expect(inspectRun(log).background.map((call) => [call.state, call.outcome])).toEqual([["settled", "cancelled"]]);
-  expect(inspectRun(log, { flow: await loadRecordedFlow(log, { env }), env }).background.map((call) => call.state)).toEqual(["settled"]);
+  expect(inspectRun(log, { flow: await loadRecordedFlow(log) }).background.map((call) => call.state)).toEqual(["settled"]);
   expect((await advance(drive)).background.map((call) => call.handle)).toEqual([H]); // an ended run's result, again
 });
 
@@ -2343,8 +2343,8 @@ test.each(["end", "cancel note"])("once the run ends, a call that still owes its
   const result = await advance(drive); // the hold still stands as the run ends
   expect([result.status, result.background]).toEqual(["succeeded", []]);
   expect(inspectRun(log).background.map((call) => [call.state, call.delivered])).toEqual([["held", owes === "end" ? "held" : "none"]]);
-  const flow = await loadRecordedFlow(log, { env });
-  expect(inspectRun(log, { flow, env }).background.map((call) => call.state)).toEqual(["held"]);
+  const flow = await loadRecordedFlow(log);
+  expect(inspectRun(log, { flow }).background.map((call) => call.state)).toEqual(["held"]);
   expect(backgroundCalls(log)).toEqual([]); // an ended run has nothing left to mind
   await hold.release(); // its note can never go now
   await until(() => readdirSync(dirname(log)).every((name) => !name.includes(".bg-")));

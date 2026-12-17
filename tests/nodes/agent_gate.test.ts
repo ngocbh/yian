@@ -207,7 +207,7 @@ test("the hook decides a whole group before any call starts; a refusal is record
   ]);
   // The note is for audit: a request rebuilt from the steps matches the one sent, and the
   // messages the agent leaves hold no note.
-  const view = await agentCall(log, { nodeId: "reply", n: replies(log).at(-1)! }, { env });
+  const view = await agentCall(log, { nodeId: "reply", n: replies(log).at(-1)! });
   expect(view.digestMismatch).toBe(false);
   const left = JSON.stringify(rebuildMessages(stepsOf(log), null).toObject());
   expect([left.includes("No team tools."), left.includes("rule 7")]).toEqual([true, false]);

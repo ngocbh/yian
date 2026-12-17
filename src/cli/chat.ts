@@ -432,6 +432,8 @@ function runList(
           status: () => runs.status(child.id),
           progress: () => progress.rows(scheduler.now()),
           pendingCalls: () => pendingCalls(child.status.log),
+          answerType: (call) => owner.answerType(child.id, call),
+          checkAnswer: (type, value) => owner.checkAnswer(PERSON, type, value),
           press: (tool, args) => owner.press(tool, args, { person: PERSON }),
         },
         out,

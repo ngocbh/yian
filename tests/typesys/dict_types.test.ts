@@ -98,6 +98,11 @@ describe("labels and levels", () => {
 
   test("shownTypeLabel names the built-in Message", () => {
     expect(shownTypeLabel(typeFor("dict(str, Message)", NONE))).toBe("dict(str,Message)");
+    expect(shownTypeLabel(typeFor("Optional(Message)", NONE))).toBe("Optional(Message)");
+    // Written out, the 20 messages would be past the length a label is cut at.
+    const many = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`m${i + 10}`, "list(Message)"]));
+    const shown = `{${Object.keys(many).map((name) => `"${name}":list(Message)`).join(",")}}`;
+    expect(shownTypeLabel(typeFor("Many", readTypedefs({ Many: many })))).toBe(shown);
   });
 
   test("a dict is a level", () => {

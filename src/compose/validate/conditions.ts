@@ -186,7 +186,12 @@ function known(typ: Type | null): Type | null {
 
 /** Whether a value of type `typ` is always null or an empty record, or has a part that is, at any depth. */
 function hasNothing(typ: Type | null): boolean {
-  if (typ === null) return false;
-  if (typ.kind === ValueKind.NONE || typ.fields?.size === 0) return true;
-  return hasNothing(typ.element ?? null) || [...(typ.fields?.values() ?? [])].some(hasNothing);
+  // Each type once, however often it stands in `typ`: a set gives the items added while it is read.
+  const seen = new Set(typ === null ? [] : [typ]);
+  for (const { kind, fields, element } of seen) {
+    if (kind === ValueKind.NONE || fields?.size === 0) return true;
+    for (const field of fields?.values() ?? []) seen.add(field);
+    if (element !== undefined) seen.add(element);
+  }
+  return false;
 }

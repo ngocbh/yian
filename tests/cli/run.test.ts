@@ -1730,7 +1730,7 @@ describe("check", () => {
     expect(stderr()).toBe("");
   });
 
-  test("text: an input of 30 nested unions, whose label would double at each level, is checked quickly", async () => {
+  test("an input of 30 nested unions, whose label doubles at each level, is checked quickly and its type cut", async () => {
     const levels = Array.from({ length: 30 }, (_, i) => [
       `  P${i}: {p: int, x: U${i + 1}}`, `  Q${i}: {q: int, x: U${i + 1}}`, `  U${i}: Union(P${i};Q${i})`,
     ]).flat();
@@ -1738,6 +1738,9 @@ describe("check", () => {
     const { io, stdout } = testIo();
     expect(await main(["check", flow], io)).toBe(0);
     expect(stdout()).toBe(`${flow}: ok\n`);
+    const { code, flows } = await checkJson([flow]);
+    expect(code).toBe(0);
+    expect(flows[0].inputs[0].type).toMatch(/^Union\(.{9990,}… \(\d+ more characters\)$/);
   });
 
   test("text: the ok line lists the tools left for run start, with the closest name the file defines", async () => {

@@ -74,7 +74,7 @@ import {
   resolveOutputBindingContract,
   type TypeFn,
 } from "../../compile/output_contracts.ts";
-import { anySourceHint, namedTypeLabel, suggestTag, yamlQuoted } from "../helpers/tags.ts";
+import { anySourceHint, namedTypeLabel, suggestTag, unlikeTypeLabels, yamlQuoted } from "../helpers/tags.ts";
 import { type FindEmptyKey, readingInput } from "../helpers/value_nesting.ts";
 import { formerBooleanFix, valueFits } from "../helpers/yaml_words.ts";
 import { type BuildResult, siteKey } from "../nodes/base.ts";
@@ -620,9 +620,8 @@ function contractMismatch(
   const source = proven.nullable && !childType.nullable && nonNull ? proven.replace({ nullable: false }) : proven;
   if (typesCompatible(source, childType)) return null;
   return () => {
-    let message =
-      `child expects ${reprText(canonicalTypeLabel(childType))}, source is ` +
-      reprText(canonicalTypeLabel(source));
+    const [expected, given] = unlikeTypeLabels(childType, source, registry);
+    let message = `child expects ${reprText(expected)}, source is ${reprText(given)}`;
     const hint = anySourceHint(decl.name, source, childType, { registry, narrows: dictKey === null });
     if (hint !== null) message += `; ${hint}`;
     else if (dictKey !== null && source.nullable && typesCompatible(source.replace({ nullable: false }), childType)) {

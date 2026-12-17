@@ -54,7 +54,7 @@ import {
   NOT_LITERAL,
   resolveOutputBindingContract,
 } from "../../compile/output_contracts.ts";
-import { anySourceHint, namedTypeLabel, suggestTag, tagText } from "../helpers/tags.ts";
+import { anySourceHint, namedTypeLabel, suggestTag, tagText, unlikeTypeLabels } from "../helpers/tags.ts";
 import { type BuildResult, siteKey } from "../nodes/base.ts";
 import { carriedFieldTypes, loopEntryInputs } from "../nodes/loop.ts";
 
@@ -164,10 +164,10 @@ export function checkLoopTypeContract(
           literal === NOT_LITERAL
             ? "a returned field must keep its carried type"
             : "a `while:` false at the start outputs the seeds; a returned field must keep its carried type";
+        const [returnedLabel, sourceLabel] = unlikeTypeLabels(bodyField, source, registry);
         let message =
           `loop node ${reprText(nodeId)}: carried field ${reprText(fieldName)} — body output is ` +
-          `${reprText(canonicalTypeLabel(bodyField))}, ${sourceText} ` +
-          `${reprText(canonicalTypeLabel(source))} (${reason})`;
+          `${reprText(returnedLabel)}, ${sourceText} ${reprText(sourceLabel)} (${reason})`;
         const hint = anySourceHint(fieldName, source, bodyField, { registry });
         if (hint !== null) message += `; ${hint}`;
         throw diagnostics.error(message, { range });
@@ -266,8 +266,7 @@ function checkReturnedFields(
     const nonNullFits = typesCompatible(bodyField.replace({ nullable: false }), entryType);
     // The next iteration's input check rejects a null.
     if (typed && nonNullFits) continue;
-    const returnedLabel = canonicalTypeLabel(bodyField);
-    const parameterLabel = canonicalTypeLabel(parameter.type);
+    const [returnedLabel, parameterLabel] = unlikeTypeLabels(bodyField, parameter.type, registry);
     const shownSeed = seedText(bindingSource(seed));
     let message: string;
     if (options.bodyLabel !== null) {

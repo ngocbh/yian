@@ -59,6 +59,7 @@ import {
   ValueKind,
   type Value,
   valueRepr,
+  wholeTypeLabel,
 } from "../../typesys/values.ts";
 import type { SourceCatalogBuilder } from "../source/catalog.ts";
 import type { ScalarStyle } from "../source/common.ts";
@@ -514,7 +515,7 @@ function directTagText(typ: Type, registry: TypeRegistry): string | null {
   } else {
     // A flat list, bounded number, or plain scalar has no part a tag can't spell except its
     // own characters, checked below.
-    text = canonicalTypeLabel(new Type({ kind: typ.kind, bounds: typ.bounds }));
+    text = wholeTypeLabel(new Type({ kind: typ.kind, bounds: typ.bounds }));
   }
   if (typ.nullable) text = `Optional(${text})`;
   return writableAsTag(text) ? text : null;
@@ -531,6 +532,16 @@ function directTagText(typ: Type, registry: TypeRegistry): string | null {
  */
 export function namedTypeLabel(typ: Type, registry: TypeRegistry): string {
   return namedRecord(typ, registry) ?? canonicalTypeLabel(typ);
+}
+
+/**
+ * Label two types that don't fit each other, for one message: each by `canonicalTypeLabel`, or by
+ * `namedTypeLabel` when both labels are cut to the same text.
+ */
+export function unlikeTypeLabels(a: Type, b: Type, registry: TypeRegistry | null): [string, string] {
+  const [first, second] = [canonicalTypeLabel(a), canonicalTypeLabel(b)];
+  if (first !== second || registry === null) return [first, second];
+  return [namedTypeLabel(a, registry), namedTypeLabel(b, registry)];
 }
 
 /** Spell a record or union type (or a list or dict of one) by its typedef, else `null`. */

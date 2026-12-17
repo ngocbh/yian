@@ -199,7 +199,9 @@ export const ENTRIES = Object.freeze([
   // as the message and inside the traceback.
   entry("MAX_FAILURE_CHARS", {
     default: 10_000,
-    description: "Longest message or traceback a failure records; a longer one is cut and says how much was cut",
+    description:
+      "Longest message or traceback a failure records, and longest type a message names; " +
+      "a longer one is cut and says how much was cut",
     group: "limit",
     minimum: 1,
   }),

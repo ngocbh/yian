@@ -1923,12 +1923,31 @@ function boundEquals(a: Bound, b: Bound): boolean {
  * flat-list type renders from its storage kind (`list(str)`), and a `LIST_ANY` with no element as
  * `list(Optional(Any))`. A union lists its members in canonical order.
  *
+ * A label past `YIAN_MAX_FAILURE_CHARS` is cut as `cutText` cuts it, without writing the rest: the
+ * label of nested types that share a typedef doubles at each level.
+ *
  * Example: `Optional(int(1..12))`.
  *
  * @throws RangeError or TypeError when a numeric range's bounds are malformed.
  */
 export function canonicalTypeLabel(typ: Type): string {
+  return new TypeText().cutLabel(typ, current().maxFailureChars);
+}
+
+/** Return `typ`'s canonical label uncut, for text that is read back as a type. */
+export function wholeTypeLabel(typ: Type): string {
   return new TypeText().label(typ);
+}
+
+/** A non-null record type and the name a label gives it. */
+interface NamedType {
+  readonly name: string;
+  readonly type: Type;
+}
+
+/** Return `typ`'s canonical label with the record type `named` written by its name wherever it stands. */
+export function typeLabelNaming(typ: Type, named: NamedType): string {
+  return new TypeText(named).cutLabel(typ, current().maxFailureChars);
 }
 
 /**
@@ -1963,9 +1982,15 @@ function pushReversed<T>(stack: T[], pieces: readonly T[]): void {
  * type's next place in the text.
  */
 class TypeText {
+  readonly #named: NamedType | null;
   readonly #ordered = new Map<readonly Type[], readonly Type[]>();
   readonly #equalKeys = new TypePairs<true>();
   readonly #lengths = new Map<Type, number>();
+
+  /** @param named A record type each label gives by its name. */
+  constructor(named: NamedType | null = null) {
+    this.#named = named;
+  }
 
   /** Return `typ`'s whole label. */
   label(typ: Type): string {
@@ -2066,6 +2091,8 @@ class TypeText {
     }
 
     if (typ.fields !== undefined) {
+      const named = spelling === "label" ? this.#named : null;
+      if (named !== null && typeEquals(typ.nullable ? typ.replace({ nullable: false }) : typ, named.type)) return [named.name];
       const pieces: (string | Type)[] = ["{"];
       for (const name of [...typ.fields.keys()].sort(compareCodeUnits)) {
         const quoted = JSON.stringify(name);

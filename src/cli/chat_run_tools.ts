@@ -81,7 +81,7 @@ import { ensureProviderKeys } from "./startup.ts";
 import { CommandEnv } from "./utils.ts";
 
 /** The approval answers the group's `start` offers: the first two start, the last (Ctrl-C's) doesn't. */
-const START_CHOICES = ["Approve", "Approve this flow for this chat", "Reject"] as const;
+const START_CHOICES = ["Approve", "Always approve this flow in this chat", "Reject"] as const;
 
 /** What the group's `start` starts in the chat, as its description begins. */
 const START =

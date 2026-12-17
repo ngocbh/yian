@@ -88,7 +88,7 @@ export interface ApproveRequest {
   signal?: AbortSignal;
   /** Draw the body and diff as a framed card (`diffCard`), rather than as plain lines. */
   frame?: boolean;
-  /** The choice preselected, one of `choices`; the first when absent. */
+  /** The choice preselected, one of `choices`; `APPROVAL_INITIAL` when absent. */
   preselect?: string;
 }
 
@@ -289,10 +289,16 @@ function labelPreface(mark: string, label: string): string {
  * `count` rows, wrapping.
  */
 function moved(key: Key, index: number, count: number): number {
+  const by = step(key);
+  if (by === -1) return (index <= 0 ? count : index) - 1;
+  return by === 1 ? (index + 1) % count : index;
+}
+
+/** The rows `key` moves by: -1 for an up key, 1 for a down key (`moved`), 0 for any other. */
+function step(key: Key): -1 | 0 | 1 {
   const up = key.ctrl ? key.name === "p" : !key.meta && (key.name === "up" || key.name === "k");
   const down = key.ctrl ? key.name === "n" : !key.meta && (key.name === "down" || key.name === "j");
-  if (up) return (index <= 0 ? count : index) - 1;
-  return down ? (index + 1) % count : index;
+  return up ? -1 : down ? 1 : 0;
 }
 
 /** The collapsed line `? <label> <answer>`, with nothing after the label when `answer` is empty. */
@@ -304,6 +310,11 @@ function collapsed(mark: string, label: string, answer: string): string {
 /** Whether `key` types text: printable characters, no control or meta modifier. */
 function printable(key: Key): key is Key & { str: string } {
   return key.str !== undefined && key.str !== "" && !key.ctrl && !key.meta && !/[\x00-\x1f\x7f]/.test(key.str);
+}
+
+/** Whether `key` is Enter, as either name a terminal's bytes give it. */
+function isEnter(key: Key): boolean {
+  return key.name === "return" || key.name === "enter";
 }
 
 /** A paste longer than this many lines goes into a `LineEditor` as one token. */
@@ -577,7 +588,7 @@ const YIELD_GRACE_MS = 400;
  * How long a question is on the screen, in milliseconds, before an Enter counts: longer than a held
  * key takes to repeat (0.5 to 0.66 s by default).
  */
-const ENTER_WAIT_MS = 750;
+export const ENTER_WAIT_MS = 750;
 
 /**
  * How long after an Enter that didn't count, in milliseconds, the next one may: longer than a held
@@ -587,6 +598,12 @@ const ENTER_GAP_MS = 250;
 
 /** The soonest a held key first comes again, in milliseconds (after 0.5 to 0.66 s by default). */
 const ENTER_REPEAT_MS = 450;
+
+/**
+ * The choice an approval that names none selects at first: the first one, which an Enter alone then
+ * takes. With null, nothing is selected until the user types a choice or moves to one.
+ */
+const APPROVAL_INITIAL: number | null = 0;
 
 /**
  * A line typed in a framed box `columns()` wide: a box holding `> ` and the text, folded onto as
@@ -668,6 +685,11 @@ export class LineEditor {
   /** The text typed, each pasted token expanded to its paste. */
   text(): string {
     return this.#text.text();
+  }
+
+  /** Whether an Enter now would do something here: the box holds text, or a list row has the keys. */
+  inUse(): boolean {
+    return this.#text.units().length > 0 || this.focus() !== null;
   }
 
   /** The text typed and the pasted tokens, in order. */
@@ -1276,6 +1298,14 @@ interface Menu {
   names: readonly string[];
   /** The choice selected at first; null for none, so that an Enter alone answers nothing. */
   initial: number | null;
+  /**
+   * What text does. `choose` moves to the choice its letters begin (`pointed`), the default with
+   * nothing selected at first; `refuse` selects nothing, since it is meant for something else, and
+   * neither may the moves be: the first one goes to the last choice, and no move wraps. With either,
+   * `initial` is selected only until a key comes that is neither Enter nor a move. `ignore`, the
+   * default with a choice selected at first, leaves what is selected, `j` and `k` moving it.
+   */
+  text?: "choose" | "refuse" | "ignore";
   /** Draw `●`/`○` before each title. */
   indicator?: boolean;
   /** Esc ends it as Ctrl-C does. */
@@ -1290,6 +1320,9 @@ interface Pointed {
 
 /** What a menu says to an Enter that names no choice. */
 const UNSELECTED = "Nothing is selected: type a choice, or move to one with the arrow keys";
+
+/** What a menu that refuses text says to it, and to an Enter with nothing selected. */
+const REFUSED = "Nothing is selected: move to a choice with the arrow keys";
 
 /** The index of the one of `labels` that `text` is, as it is or else the spaces around it aside; -1 for none or several. */
 function spelled(text: string, labels: readonly string[]): number {
@@ -1351,36 +1384,50 @@ function menuLines(label: string, instruction: string, typed: string, rows: read
   return [head, ...rows, ...(hint === "" ? [] : [style("31", hint)])];
 }
 
-/**
- * A menu answering the chosen index, so equal titles stay apart. With nothing selected at first, a
- * choice is typed (`pointed`) or moved to.
- */
-function selectWidget({ label, titles, names, initial, indicator, escapes }: Menu): Widget<number> {
+/** A menu answering the chosen index, so equal titles stay apart. A choice is typed (`Menu.text`) or moved to. */
+function selectWidget(menu: Menu): Widget<number> {
+  const { label, titles, names, initial, text = initial === null ? "choose" : "ignore", indicator, escapes } = menu;
   let at: Pointed = { index: initial === null ? -1 : initial, typed: "" };
   let hint = "";
+  // Whether `initial` is selected and nobody has touched the menu.
+  let untouched = true;
   const row = (title: string, i: number): string => {
     if (i !== at.index) return `   ${indicator ? "○ " : ""}${title}`;
     return ` ${style("1;36", "»")} ${style("36", `${indicator ? "● " : ""}${title}`)}`;
   };
-  const instruction = initial === null ? "(Type a choice or use arrow keys)" : "(Use arrow keys)";
+  const instruction = text === "choose" ? "(Type a choice or use arrow keys)" : "(Use arrow keys)";
+  const none = text === "refuse" ? REFUSED : UNSELECTED;
   return {
     preface: labelPreface("?", label),
     lines: () => menuLines(label, instruction, at.typed, titles.map(row), hint),
     cursor: () => null,
     key(key) {
-      // A paste reaches questionary's select as one paste event, which it ignores.
-      if (key.paste) return undefined;
       hint = "";
-      if (key.name === "return" || key.name === "enter") {
+      if (isEnter(key)) {
         if (at.index !== -1) return { value: at.index };
-        hint = UNSELECTED;
+        hint = none;
         return undefined;
       }
       // questionary binds Ctrl-Q like Ctrl-C in its pickers.
       if (key.ctrl && key.name === "q") return { stop: "interrupt" };
       if (escapes && key.name === "escape") return { stop: "interrupt" };
-      if (initial === null) at = pointed(key, at, names);
-      else at.index = moved(key, at.index, titles.length);
+      if (text === "ignore") {
+        // Nothing but the arrow keys and their like moves, a paste neither.
+        at.index = moved(key, at.index, titles.length);
+        return undefined;
+      }
+      const by = step(key);
+      if (key.paste || (text === "refuse" && (by === 0 || printable(key)))) {
+        at = { index: -1, typed: "" };
+        hint = none;
+      } else if (text === "refuse") {
+        const last = titles.length - 1;
+        at = { index: at.index === -1 ? last : Math.min(Math.max(at.index + by, 0), last), typed: "" };
+      } else {
+        const to = pointed(key, at, names);
+        at = untouched && to.typed === "" && to.index === at.index ? { index: -1, typed: "" } : to;
+      }
+      untouched = false;
       return undefined;
     },
     idle: () => at.index === -1,
@@ -1541,6 +1588,8 @@ interface Turn {
    * collapsed to, the host's rows printed above a prompt) are what Ctrl-L draws again with it.
    */
   printed: number;
+  /** Whether one of its widgets got a key. */
+  keyed: boolean;
 }
 
 /** Runs one widget inside a turn: its answer, or a throw when it stops, fails or the turn aborts. */
@@ -1548,10 +1597,10 @@ type RunWidget = <T>(widget: Widget<T>) => Promise<T>;
 
 /**
  * Tells of each Enter on a question that shows from now (`now()`) whether it counts: once the question
- * has been on the screen for `ENTER_WAIT_MS`, and `ENTER_GAP_MS` after the last one that didn't. One
- * that may be that last one held, coming again for the first time, doesn't count either.
+ * has been on the screen for `ENTER_WAIT_MS`, and `wait` after the last one that didn't. One that may
+ * be that last one held, coming again for the first time, doesn't count either.
  */
-export function enterWait(now: () => number): () => boolean {
+export function enterWait(now: () => number, wait: number = ENTER_GAP_MS): () => boolean {
   const from = now();
   let dropped = -Infinity;
   let repeated = false;
@@ -1560,7 +1609,7 @@ export function enterWait(now: () => number): () => boolean {
     const gap = at - dropped;
     // A held key's next repeat comes fast, so a third Enter that doesn't is pressed.
     repeated = !repeated && gap >= ENTER_REPEAT_MS && gap < ENTER_WAIT_MS;
-    if (at - from >= ENTER_WAIT_MS && gap >= ENTER_GAP_MS && !repeated) return true;
+    if (at - from >= ENTER_WAIT_MS && gap >= wait && !repeated) return true;
     dropped = at;
     return false;
   };
@@ -1570,19 +1619,21 @@ export function enterWait(now: () => number): () => boolean {
  * `widget`, a question that opens now (`now()`), without the Enters that come too soon to count
  * (`enterWait`): it asks for another under its rows, until the next key. One that can't answer anyway
  * (`idle`) says so at once. What is typed stays, for the person to read and change; a `plain` terminal,
- * whose tty can't change a line entered, asks for the line again.
+ * whose tty can't change a line entered, asks for the line again. On an `approval`, each one that
+ * comes too soon starts the whole wait again, since a wrong answer there costs more.
  */
-function withoutEarlyEnter<T>(widget: Widget<T>, now: () => number, plain: boolean): Widget<T> {
-  const counts = enterWait(now);
+function withoutEarlyEnter<T>(widget: Widget<T>, now: () => number, plain: boolean, approval = false): Widget<T> {
+  const counts = enterWait(now, approval ? ENTER_WAIT_MS : ENTER_GAP_MS);
+  const hint = approval ? "That was too soon: wait a second, then press Enter again" : "Press Enter again to answer";
   /** Whether the last key was an Enter that came too soon. */
   let early = false;
   let refused: string | undefined;
   return {
     ...widget,
-    lines: () => (early ? [...widget.lines(), style("31", "Press Enter again to answer")] : widget.lines()),
+    lines: () => (early ? [...widget.lines(), style("31", hint)] : widget.lines()),
     key(key) {
       const again = early;
-      early = (key.name === "return" || key.name === "enter") && !widget.idle?.() && !counts();
+      early = isEnter(key) && !widget.idle?.() && !counts();
       if (!early) return widget.key(key);
       if (plain) {
         widget.set?.("");
@@ -1597,6 +1648,27 @@ function withoutEarlyEnter<T>(widget: Widget<T>, now: () => number, plain: boole
       return why;
     },
   };
+}
+
+/**
+ * An approval's menu, opening now (`now()`), which no key meant for the input box may answer. When it
+ * opens over a box in use (`inUse`), nothing is selected and only the arrow keys choose, the last
+ * choice first (`Menu.text`), so the rest of a line and its Enter do nothing, nor does a move to a row
+ * of the box's list and its Enter approve. An Enter that comes too soon is dropped (`withoutEarlyEnter`).
+ * So is any other key in the first `ENTER_WAIT_MS`, as it was pressed before the card could be read,
+ * and it shows that the box is in use.
+ */
+function approvalWidget(menu: Menu, inUse: boolean, now: () => number): Widget<number> {
+  const overBox = () => selectWidget({ ...menu, initial: null, text: "refuse" });
+  let widget = inUse ? overBox() : selectWidget({ ...menu, text: "choose" });
+  const until = now() + ENTER_WAIT_MS;
+  const key = (key: Key) => {
+    // An Enter that gets here counts, or finds nothing selected and says so.
+    if (isEnter(key) || now() >= until) return widget.key(key);
+    widget = overBox();
+    return undefined;
+  };
+  return withoutEarlyEnter({ ...widget, key, lines: () => widget.lines(), idle: () => widget.idle!() }, now, false, true);
 }
 
 /** Run `action`, dropping what it throws: a cleanup step or host hook never replaces an outcome. */
@@ -1649,6 +1721,7 @@ export class Terminal {
     | {
         onKey: (key: "escape" | "interrupt") => void;
         edit: ((key: Key) => boolean) | null;
+        inUse: () => boolean;
         wasRaw: boolean;
       }
     | undefined;
@@ -1675,6 +1748,13 @@ export class Terminal {
   readonly #now: () => number;
   /** Set when a `readLine` yields: the next turn to start took its place. */
   #yielded = false;
+  /** Whether the box was in use when it was last up, as a `readLine` yielded or a watch ended; false once one is up. */
+  #boxInUse = false;
+  /**
+   * Whether the last key went to a prompt that wanted an answer and was withdrawn before it got one:
+   * what the user types on is meant for that prompt, not for the next.
+   */
+  #withdrawn = false;
   /** The turn that drops keys until `#graceUntil` (`#now` time), having taken a line's place. */
   #graced: Turn | undefined = undefined;
   #graceUntil = 0;
@@ -1825,6 +1905,7 @@ export class Terminal {
       });
       if ("aborted" in read && yielding.signal.aborted && options.signal?.aborted !== true) {
         this.#yielded = true;
+        this.#boxInUse = options.editor?.inUse() ?? read.draft !== "";
         return { yielded: true, draft: read.draft };
       }
       return read;
@@ -1887,6 +1968,7 @@ export class Terminal {
       ended = await this.#runTurn(
         signal,
         (run) => {
+          this.#boxInUse = false;
           onUp?.();
           return run(widget);
         },
@@ -2030,11 +2112,12 @@ export class Terminal {
   /**
    * Ask the user to approve an action: write `body` and the unified `diff` when there is one (with
    * `frame`, as a card: `diffCard`), then select among `choices` under `title`, `preselect` (or
-   * the first) preselected. All the text is drawn through
-   * `sanitize`, its escape sequences shown rather than dropped. Returns the chosen choice; the
-   * last one (the reject) for Ctrl-C, which leaves the terminal open; null without drawing or
-   * reading when the terminal is plain, closed or its input isn't a TTY, and null when the input
-   * ends or `signal` aborts.
+   * `APPROVAL_INITIAL`) preselected. Letters move to the choice they begin, and keys meant for the
+   * input box it opens over answer nothing (`approvalWidget`). All the text is drawn through
+   * `sanitize`, its escape sequences shown rather than dropped. Returns the chosen choice; the last
+   * one (the reject) for Ctrl-C, which leaves the terminal open; null without drawing or reading
+   * when the terminal is plain, closed or its input isn't a TTY, and null when the input ends or
+   * `signal` aborts.
    */
   async approve(request: ApproveRequest): Promise<string | null> {
     const { choices, signal } = request;
@@ -2059,16 +2142,20 @@ export class Terminal {
       const named = JSON.stringify(request.preselect);
       throw new YianRangeError(`approve's preselect ${named} is not one of the choices`);
     }
-    const initial = request.preselect === undefined ? 0 : choices.indexOf(request.preselect);
+    const initial = request.preselect === undefined ? APPROVAL_INITIAL : choices.indexOf(request.preselect);
+    // Asked behind a screen, the card opens once the user leaves the screen, not the box.
+    const behindScreen = this.#onScreen;
     let ended: { value: number } | { stop: StopReason };
     try {
       ended = await this.#runTurn(
         signal,
         (run) => {
           this.#print(card);
-          return run(selectWidget({ label, titles, names: titles, initial }));
+          const inUse = this.#withdrawn || (!behindScreen && (this.#watch?.inUse() ?? this.#boxInUse));
+          return run(approvalWidget({ label, titles, names: titles, initial }, inUse, this.#now));
         },
-        { keepOpen: true },
+        // The menu itself drops the keys that come too soon, since they show the box is in use.
+        { keepOpen: true, grace: false },
       );
     } catch (error) {
       if (signal?.aborted && error === signal.reason) return null;
@@ -2208,21 +2295,23 @@ export class Terminal {
    * and Ctrl-C `onKey("interrupt")`, rather than raising SIGINT, since the input is raw; other keys
    * wait for the next prompt. Given `edit`, every key but Ctrl-C goes to it first, and only one it
    * doesn't take (returns false for) goes on as above; bracketed paste is then on while the watch
-   * runs, so a paste reaches it as one key holding the text, its newlines kept. Started with no
-   * prompt up, the watch first takes the keys that came since the last prompt ended, in order and
-   * the same way, before it returns. A prompt meanwhile takes the keys as usual, and the watch goes
-   * on after it. Does nothing on a plain terminal or an input that isn't a TTY.
+   * runs, so a paste reaches it as one key holding the text, its newlines kept. `inUse` says whether
+   * the box it edits is in use (`LineEditor.inUse`), which an `approve` that opens over it asks.
+   * Started with no prompt up, the watch first takes the keys that came since the last prompt ended,
+   * in order and the same way, before it returns. A prompt meanwhile takes the keys as usual, and the
+   * watch goes on after it. Does nothing on a plain terminal or an input that isn't a TTY.
    */
   watchKeys(
     signal: AbortSignal,
     onKey: (key: "escape" | "interrupt") => void,
     edit: ((key: Key) => boolean) | null = null,
+    inUse: () => boolean = () => false,
   ): void {
     const input = this.#input;
     if (this.#plain || this.#closed || signal.aborted) return;
     if (input.isTTY !== true || typeof input.setRawMode !== "function") return;
     this.#attach();
-    const watch = { onKey, edit, wasRaw: this.#held?.wasRaw ?? input.isRaw === true };
+    const watch = { onKey, edit, inUse, wasRaw: this.#held?.wasRaw ?? input.isRaw === true };
     this.#watch = watch;
     const output = this.#output;
     // A `process.exit()` elsewhere skips the restore below.
@@ -2235,7 +2324,10 @@ export class Terminal {
     if (edit !== null && this.#turn === undefined) quietly(() => output.write(PASTE_ON));
     input.resume();
     const end = (): void => {
-      if (this.#watch === watch) this.#watch = undefined;
+      if (this.#watch === watch) {
+        this.#watch = undefined;
+        this.#boxInUse = inUse();
+      }
       quietly(() => process.removeListener("exit", onExit));
       // A turn holding the terminal restores it when it ends.
       if (this.#turn !== undefined) return;
@@ -2333,7 +2425,7 @@ export class Terminal {
       this.#live.rerender();
       this.#live.flush();
     } else if (watch !== undefined && key.ctrl && key.name === "c") watch.onKey("interrupt");
-    else if (watch?.edit?.(key) === true) return;
+    else if (watch?.edit?.(key) === true) this.#withdrawn = false;
     else if (watch !== undefined && key.name === "escape") watch.onKey("escape");
     else this.#buffer.push(key);
   }
@@ -2407,6 +2499,7 @@ export class Terminal {
       wake: () => {},
       wasRaw: false,
       printed: 0,
+      keyed: false,
     };
     const { promise: queuedAbort, resolve: leaveQueue } = Promise.withResolvers<void>();
     const onAbort = (): void => {
@@ -2468,6 +2561,7 @@ export class Terminal {
       signal?.removeEventListener("abort", onAbort);
       if (started) {
         this.#turn = undefined;
+        this.#withdrawn = turn.ending === "aborted" && (turn.keyed ? wants : this.#withdrawn);
         // Each step runs on its own, cooked mode first, so a failing one never skips the rest.
         // Pausing here, in a promise continuation rather than inside the key dispatch, keeps a
         // piped stdin from being restarted by its read-ahead.
@@ -2601,6 +2695,7 @@ export class Terminal {
         if (this.#redraws(key)) return draw(true);
         // A screen the terminal was resized under is drawn again first: the key meets that frame.
         if (widget.screen && !this.#plain && drawnAt !== size()) draw();
+        turn.keyed = true;
         const ended = widget.key(key);
         if (ended !== undefined) return "value" in ended ? finish(ended) : stop(ended.stop);
         const refused = this.#piped ? widget.refused?.() : undefined;

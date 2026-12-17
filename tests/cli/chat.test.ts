@@ -198,6 +198,9 @@ async function runChat(
   return { code, log };
 }
 
+/** Wait until the card that just showed has been on the screen long enough for an Enter to count. */
+const readable = () => new Promise((resolve) => setTimeout(resolve, 800));
+
 /** Resolve once `check` holds, polling each turn of the event loop. */
 async function until(check: () => boolean): Promise<void> {
   while (!check()) await new Promise((resolve) => setTimeout(resolve, 5));
@@ -425,6 +428,7 @@ describe("the MCP servers of ~/.yian/mcp.json", () => {
       await until(() => screen().includes("You:"));
       stdin.write(`run say${ENTER}`);
       await until(() => screen().includes("MCP servers it can reach: fake ("));
+      await readable();
       stdin.write(ENTER);
       await until(() => stdout().includes("done"));
       stdin.write(`/exit${ENTER}`);
@@ -456,6 +460,7 @@ describe("the MCP servers of ~/.yian/mcp.json", () => {
       await until(() => screen().includes("You:"));
       stdin.write(`run go${ENTER}`);
       await until(() => screen().includes("Run go.yaml"));
+      await readable();
       stdin.write(ENTER);
       await until(() => stdout().includes("done"));
       stdin.write(`/exit${ENTER}`);
@@ -525,6 +530,7 @@ describe("the MCP servers of ~/.yian/mcp.json", () => {
       await until(() => stdout().includes("hello"));
       stdin.write(`run go${ENTER}`);
       await until(() => screen().includes("Run go.yaml"));
+      await readable();
       stdin.write(ENTER);
       await until(() => stdout().includes("done"));
       stdin.write(`/exit${ENTER}`);
@@ -737,6 +743,7 @@ test(
     await until(() => screen().includes("You:"));
     stdin.write(`run hello for Ada${ENTER}`);
     await until(() => screen().includes("Run hello.yaml"));
+    await readable();
     stdin.write(ENTER);
     await until(() => stdout().includes("done"));
     stdin.write(`/exit${ENTER}`);
@@ -791,6 +798,7 @@ test(
         await until(() => screen().includes("You:"));
         stdin.write(`run say${ENTER}`);
         await until(() => screen().includes("Run say.yaml"));
+        await readable();
         stdin.write(ENTER);
         await until(() => stdout().includes("done"));
         stdin.write(`/exit${ENTER}`);
@@ -841,6 +849,7 @@ output: "\${b.output}"
         await until(() => screen().includes("You:"));
         stdin.write(`run two${ENTER}`);
         await until(() => screen().includes("Run two.yaml"));
+        await readable();
         stdin.write(ENTER);
         await until(() => existsSync(child()) && inspectRun(child()).status === "stopped");
         stdin.write(`/exit${ENTER}`);
@@ -921,6 +930,7 @@ test(
     await until(() => screen().includes("You:"));
     stdin.write(`remember${ENTER}`);
     await until(() => screen().includes("Run remember.yaml"));
+    await readable();
     stdin.write(ENTER);
     await until(() => stdout().includes("done"));
     stdin.write(`/exit${ENTER}`);
@@ -955,6 +965,7 @@ test(
     await until(() => screen().includes("You:"));
     stdin.write(`run region${ENTER}`);
     await until(() => screen().includes("Run region.yaml"));
+    await readable();
     stdin.write(ENTER);
     // Once the assistant has seen it start, the run asks.
     await until(() => gotResult(model, "flows_start"));
@@ -1038,8 +1049,11 @@ async function gatedChat(answer: (request: Request) => Response | Gated) {
   await until(() => screen().includes("You:"));
   stdin.write(`start both${ENTER}`);
   await until(() => screen().split("Run gated.yaml").length === 2);
+  await readable();
   stdin.write(ENTER);
-  await until(() => screen().split("Run gated.yaml").length === 3);
+  // The first card, what it was answered, and the second card.
+  await until(() => screen().split("Run gated.yaml").length === 4);
+  await readable();
   stdin.write(ENTER);
   await until(() => chatIoParts.stdout().includes("Started both."));
   return { ...chatIoParts, model, chatting };
@@ -1165,6 +1179,7 @@ test(
     await until(() => screen().includes("You:"));
     stdin.write(`start it${ENTER}`);
     await until(() => screen().includes("Run twice.yaml"));
+    await readable();
     stdin.write(ENTER);
     await until(() => gotResult(model, "flows_start"));
     await new Promise((resolve) => setTimeout(resolve, 300));
@@ -1211,6 +1226,7 @@ test(
     await until(() => screen().includes("You:"));
     stdin.write(`run region${ENTER}`);
     await until(() => screen().includes("Run region.yaml"));
+    await readable();
     stdin.write(ENTER);
     // Once the assistant has seen it start, the run asks.
     await until(() => gotResult(model, "flows_start"));
@@ -1251,6 +1267,7 @@ test(
     await until(() => screen().includes("You:"));
     stdin.write(`run it${ENTER}`);
     await until(() => screen().includes("Run ask.yaml"));
+    await readable();
     stdin.write(ENTER);
     // The stop reaches the assistant in a turn of its own.
     const why = "run r1 stopped: its connection 'work' is missing, so it can't go on. Only a person can fix that: tell the user";
@@ -1300,6 +1317,7 @@ test(
     await until(() => screen().includes("You:"));
     stdin.write(`run it${ENTER}`);
     await until(() => screen().includes("Run ask.yaml"));
+    await readable();
     stdin.write(ENTER);
     // The answer is taken: the child runs the pass that never ends.
     await until(() => gotResult(model, "flows_answer"));
@@ -1357,6 +1375,7 @@ test.each<[string, string, number]>([
       await until(() => screen().includes("You:"));
       stdin.write(`run say${ENTER}`);
       await until(() => screen().includes("Run say.yaml"));
+      await readable();
       stdin.write(ENTER);
       await asked.promise;
       // The prompt is back after the approval.
@@ -1504,7 +1523,7 @@ test(
     expect(screen()).not.toContain("File it with gh");
     // An Enter meant for the input box, typed as the card takes its place, files nothing.
     stdin.write(ENTER);
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    await readable();
     expect(existsSync(join(home, ".yian", "reports"))).toBe(false);
     // Save it only is preselected.
     stdin.write(ENTER);
@@ -1697,10 +1716,13 @@ test(
     await until(() => screen().includes("You:"));
     stdin.write(`go${ENTER}`);
     await until(() => cards() === 1);
+    await readable();
     stdin.write(ENTER);
     await until(() => stdout().includes("one done"));
     stdin.write(`/model${ENTER}3${ENTER}go${ENTER}`);
-    await until(() => cards() === 2);
+    // The first card, what it was answered, and the second card.
+    await until(() => cards() === 3);
+    await readable();
     stdin.write(ENTER);
     await until(() => stdout().includes("two done"));
     stdin.write(`/exit${ENTER}`);
@@ -1754,6 +1776,7 @@ test(
     await until(() => screen().includes("You:"));
     stdin.write(`go${ENTER}`);
     await until(() => screen().includes("Run ask.yaml"));
+    await readable();
     stdin.write(ENTER);
     await until(() => stdout().includes("done"));
     stdin.write(`/exit${ENTER}`);
@@ -2240,7 +2263,9 @@ describe("a connection /provider adds during a chat, its calls over HTTP", () =>
       await type("anthropic API key:", `key-of-b${ENTER}`);
       await type("Number (Enter for none):", `2${ENTER}`);
       await type("You:", `run say${ENTER}`);
-      await type("Run say.yaml", ENTER);
+      await type("Run say.yaml", "");
+      await readable();
+      await type("", ENTER);
       await until(() => stdout().includes("from b"));
       await type("You:", `/exit${ENTER}`);
       expect((await chatting).code).toBe(0);
@@ -2662,6 +2687,7 @@ describe("a chat whose connection is lost", () => {
         });
         stdin.write(`start it${ENTER}`);
         await until(() => screen().includes("Run gated.yaml"));
+        await readable();
         stdin.write(ENTER);
         await until(() => model.requests.length === 3);
         await rest();
@@ -2868,6 +2894,7 @@ describe("a chat whose connection is lost", () => {
         await save("work");
         stdin.write(ENTER);
         await until(() => screen().includes("Run f.yaml"));
+        await readable();
         stdin.write(ENTER);
         await until(() => stdout().includes("done"));
         stdin.write(`/exit${ENTER}`);
@@ -3042,6 +3069,7 @@ describe("a chat whose connection is lost", () => {
       });
       stdin.write(`run f${ENTER}`);
       await until(() => screen().includes("Run f.yaml"));
+      await readable();
       stdin.write(ENTER);
       await until(() => stdout().includes("done"));
       stdin.write(`/exit${ENTER}`);
@@ -3275,6 +3303,7 @@ describe("a chat whose connection is lost", () => {
       });
       stdin.write(`start it${ENTER}`);
       await until(() => screen().includes("Run gated.yaml"));
+      await readable();
       stdin.write(ENTER);
       await until(() => model.requests.length === 3);
       await rest();
@@ -3650,6 +3679,7 @@ describe("a chat whose connection is lost", () => {
       back = true;
       stdin.write(ENTER);
       await until(() => screen().includes("Run one.yaml"));
+      await readable();
       stdin.write(ENTER);
       const runs = join(home, ".yian", "runs");
       const child = () => join(runs, readdirSync(runs).find((name) => name.endsWith("-r1")) ?? "", "log.jsonl");
@@ -3685,6 +3715,7 @@ describe("a chat whose connection is lost", () => {
       stdin.write(`start them${ENTER}`);
       for (const flow of ["gated", "ask"]) {
         await until(() => screen().includes(`Run ${flow}.yaml`));
+        await readable();
         stdin.write(ENTER);
       }
       const runs = join(home, ".yian", "runs");
@@ -3728,6 +3759,7 @@ describe("a chat whose connection is lost", () => {
       });
       stdin.write(`ask it${ENTER}`);
       await until(() => screen().includes("Run ask.yaml"));
+      await readable();
       stdin.write(ENTER);
       await until(() => model.requests.some((request) => askedCall(request) !== null));
       await rest();

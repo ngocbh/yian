@@ -125,6 +125,7 @@ import {
   checkStopped,
   type HoldFields,
   interruptRequested,
+  type ToolResultFields,
   type YieldFields,
   recordedResponse,
   RequestDigest,
@@ -472,42 +473,43 @@ export function honorUnstarted(start: InterruptedStart): boolean {
 
 /**
  * Write the agent's record of registered call `index`, which the run settled (`view`) and which
- * has no result: the answer its flow's scope gave, or its closer (`closeRecorded`). A flow call's
- * end is announced.
+ * has no result: its `settledResult`, a hold's as a skipped call's. A flow call's end is announced.
  *
- * @returns The text the model reads; `null` when the record isn't the agent's to write here: the
- *   call is open, a host answered it, or it is released, for the agent to run.
+ * @returns The text the model reads; `null` when the record isn't the agent's to write here.
  */
 function recordSettled(turn: ToolTurn, call: ToolCallPart, index: number, view: CallView): CallText | null {
-  if (view.state === "closed") return { content: closeRecorded(turn, call, index, view), reported: true };
-  // A host's answer is its own record; the agent records the answer the run shaped for a flow call.
-  if (view.state !== "answered" || view.scope === null || view.result === null) return null;
-  const output = view.result["output"] as string;
-  const isError = view.result["is_error"] === true;
-  turn.steps.toolResult({ callId: call.id, startedAt: null, output, isError });
-  observeFlowCallFinished(turn.live, identityOf(turn, call, index), { result: output });
+  const result = settledResult(call.name, view, SKIPPED_TOOL_RESULT);
+  if (result === null) return null;
+  const { output, isError, closed } = result;
+  turn.steps.toolResult({ callId: call.id, startedAt: null, ...result });
+  if (view.scope !== null) {
+    observeFlowCallFinished(turn.live, identityOf(turn, call, index), closed === undefined ? { result: output } : { error: closed });
+  }
   return { content: output, reported: isError };
 }
 
+/** What a call's `tool_result` step holds for the model, and the `closed` word of one yian writes in its place. */
+type SettledResult = Pick<ToolResultFields, "output" | "isError" | "closed">;
+
 /**
- * Write the closer of call `index`, which a record closed (`view`), with that record's word; a
- * flow call's end is announced. A failed flow call's closer gives its failure. A hold never ran,
- * so the model reads it as skipped.
+ * Return the result of registered call `name`, which the run settled (`view`): the answer its
+ * flow's scope gave, or the closer of the record that closed it, with that record's word. A failed
+ * flow call's closer gives its failure. A hold never ran, so the model reads `notRun`.
  *
- * @returns The text the model reads.
+ * @returns `null` when the run doesn't give the result: the call is open, a host answered it, or it
+ *   is released, for the agent to run.
  */
-function closeRecorded(turn: ToolTurn, call: ToolCallPart, index: number, view: CallView): string {
-  if (view.closedReason === "failed" && view.failure !== null) {
-    const output = flowFailureText(call.name, view.scope, view.failure);
-    turn.steps.toolResult({ callId: call.id, startedAt: null, output, isError: true, closed: "failed" });
-    if (view.scope !== null) observeFlowCallFinished(turn.live, identityOf(turn, call, index), { error: "failed" });
-    return output;
+function settledResult(name: string, view: CallView, notRun: string): SettledResult | null {
+  // A host's answer is its own record; the agent records the answer the run shaped for a flow call.
+  if (view.state === "answered" && view.scope !== null && view.result !== null) {
+    return { output: view.result["output"] as string, isError: view.result["is_error"] === true };
   }
-  const closer = closerResult(closerReason(view.closedReason));
-  const output = view.held ? SKIPPED_TOOL_RESULT : closer.output;
-  turn.steps.toolResult({ callId: call.id, startedAt: null, output, isError: true, closed: closer.closed });
-  if (view.scope !== null) observeFlowCallFinished(turn.live, identityOf(turn, call, index), { error: closer.closed });
-  return output;
+  if (view.state !== "closed") return null;
+  if (view.closedReason === "failed" && view.failure !== null) {
+    return { output: flowFailureText(name, view.scope, view.failure), isError: true, closed: "failed" };
+  }
+  const { output, closed } = closerResult(closerReason(view.closedReason));
+  return { output: view.held ? notRun : output, isError: true, closed };
 }
 
 /** The closer word for a call closed for `reason`: a deadline's or an interrupt's, else `crashed` (its outcome is unknown). */

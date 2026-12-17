@@ -693,6 +693,17 @@ export function fromRecorded(recorded: Readonly<Record<string, bigint | number>>
   return Object.freeze(values) as Defaults;
 }
 
+/**
+ * Return an environment that sets what a run recorded and nothing else, for `withEnv`, which checks the
+ * values' ranges: a log read under it reads the same whatever this process's values are.
+ *
+ * @param recorded Entry name to value, as a run recorded it; only own keys count.
+ */
+export function recordedEnv(recorded: Readonly<Record<string, bigint | number>>): Env {
+  const values = new Map(Object.entries(recorded).map(([name, value]) => [`YIAN_${name}`, String(value)]));
+  return (variable) => values.get(variable);
+}
+
 /** Describe each recorded name that is not an entry, sorted by name. */
 function unknownNames(recorded: Readonly<Record<string, bigint | number>>): string[] {
   return Object.keys(recorded)

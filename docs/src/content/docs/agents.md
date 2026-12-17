@@ -926,7 +926,8 @@ output: ${worker.output :- "(stopped)"}
   succeeds, so the flow can route on null as above, and its `new_messages` end with a user message
   that says it was interrupted, which a host finds with
   [`endedByInterrupt`](/embedding/#tell-whether-an-interrupt-ended-a-turn). Any other output fails
-  the node with `agent.interrupted`.
+  the node with `agent.interrupted`; a host can still
+  [read what the agent did](/embedding/#carry-on-an-unfinished-reply).
 
 The host sends steers and interrupts through the run log; see [Inboxes and waiting](/inboxes/)
 and [Embedding yian](/embedding/).

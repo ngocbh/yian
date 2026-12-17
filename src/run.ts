@@ -32,8 +32,10 @@
  * rebuilt from its `from` pointers, a take's from the sends it consumed and an AGENT's new messages
  * from its steps, with `PoolCommitRecord` (`runtime/log.ts`) to read the records
  * it returns, and the built-in message value (`Message`, `MessagePart`, `checkMessage`, which reads
- * a decoded `Message` back with its files, `checkConversation`, `ConversationError` and
- * `endedByInterrupt`, from `nodes/agent/messages.ts`). For hosts that show an AGENT's model calls it exports `agentCalls`,
+ * a decoded `Message` back with its files, `checkConversation`, `ConversationError`,
+ * `endedByInterrupt` and `endedUnfinished`, from `nodes/agent/messages.ts`), and `unfinishedMessages`,
+ * which gives what an AGENT that failed or was cut off had done as messages for another run. For
+ * hosts that show an AGENT's model calls it exports `agentCalls`,
  * which lists a log's calls from its steps, and `agentCall`, which rebuilds one call's request and
  * reads its attempts, reply and tool results, and re-exports `actionText` (`llm/body.ts`), the text
  * the model read for an `action` part; for hosts that show one node of any kind, `nodeView`,
@@ -94,6 +96,7 @@ import {
   fromRecorded,
   nonDefaults,
   processEnv,
+  recordedEnv,
   withEnv,
 } from "./defaults.ts";
 import { closeness, compareCodeUnits, type Failure, getCloseMatches, noteCleanup, reprText } from "./diagnostics.ts";
@@ -232,6 +235,7 @@ import {
   applyWaitsRecord,
   type Call,
   dueTimeouts,
+  nodeCalls,
   unreadAtEnd,
   type WaitInfo,
   WaitsState,
@@ -243,6 +247,7 @@ import {
 import {
   acceptedCommits,
   addCrashedAttempts,
+  callView,
   chosenSends,
   commitInitialPool,
   commitPrepared,
@@ -346,6 +351,7 @@ export {
   checkMessage,
   ConversationError,
   endedByInterrupt,
+  endedUnfinished,
   type Message,
   type MessagePart,
 } from "./nodes/agent/messages.ts";
@@ -4189,15 +4195,7 @@ export async function foldRunLog(
   log: string,
   options: { env?: Env | null; flow?: ComposedFlow | null; codeRoot?: string | null; maxLineBytes?: number | null } = {},
 ): Promise<FoldedRun> {
-  const env = options.env ?? processEnv;
-  const root = resolvedRoot(options.codeRoot);
-  const entries = [...iterRunRecords(log, { maxLineBytes: options.maxLineBytes ?? null })];
-  const start = startRecord(entries[0]?.envelope);
-  const flow = await withEnv(env, () => {
-    checkRecorded(start.defaults);
-    checkCodeRoot(log, start, root);
-    return resumedFlow(log, start, options.flow ?? null);
-  });
+  const { env, entries, flow } = await loadLog(log, options);
   const values = new Map<number, TypedValue>();
   withEnv(env, () =>
     replayRunLog(flow, MemoryRunLog.fromRecords(entries.map((entry) => entry.envelope)), {
@@ -4207,6 +4205,25 @@ export async function foldRunLog(
     }),
   );
   return { flow, records: entries.map((entry, seq) => ({ entry, value: values.get(seq) ?? null })) };
+}
+
+/**
+ * Read the run log at `log` and load the flow it ran, with the environment to replay it under: the host's, or with
+ * `recorded` one of the run's own `YIAN_*` values.
+ *
+ * @throws `foldRunLog`'s errors.
+ */
+async function loadLog(log: string, options: NodeViewOptions, recorded = false) {
+  const root = resolvedRoot(options.codeRoot);
+  const entries = [...iterRunRecords(log, { maxLineBytes: options.maxLineBytes ?? null })];
+  const start = startRecord(entries[0]?.envelope);
+  const env = recorded ? recordedEnv(start.defaults) : (options.env ?? processEnv);
+  const flow = await withEnv(env, () => {
+    checkRecorded(start.defaults);
+    checkCodeRoot(log, start, root);
+    return resumedFlow(log, start, options.flow ?? null);
+  });
+  return { env, entries, start, flow };
 }
 
 /**
@@ -4584,15 +4601,7 @@ export async function agentCall(
   refuseRemovedOptions(options);
   const { nodeId, n } = call;
   const missing = () => new YianRangeError(`run log ${log} has no model call ${n} of node ${reprText(nodeId)}`);
-  const env = options.env ?? processEnv;
-  const root = resolvedRoot(options.codeRoot);
-  const entries = [...iterRunRecords(log, { maxLineBytes: options.maxLineBytes ?? null })];
-  const start = startRecord(entries[0]?.envelope);
-  const flow = await withEnv(env, () => {
-    checkRecorded(start.defaults);
-    checkCodeRoot(log, start, root);
-    return resumedFlow(log, start, options.flow ?? null);
-  });
+  const { env, entries, start, flow } = await loadLog(log, options);
   const isStep = (record: RunRecord): record is NodeStepRecord =>
     record instanceof NodeStepRecord && record.nodeId === nodeId;
   // Replayed up to the node's last step, so the state still holds its steps (a settled node's
@@ -4900,6 +4909,57 @@ export async function nodeViews(
       },
     }),
   );
+}
+
+/**
+ * Read what an AGENT that failed, or never ended, had done, as messages another run's agent can read:
+ * each steer it read, each finished reply and each tool result, as its `new_messages` would hold them.
+ *
+ * Each tool call has a result. One with none in the log says its outcome is unknown, when it started or
+ * waits for its answer, or that it never ran. The last message is a `user` one that says the turn failed
+ * or was cut off, which `endedUnfinished` knows; an agent an interrupt stopped ends as its `new_messages`
+ * would, which `endedByInterrupt` knows. A reply still streaming isn't in the log, so it isn't here, and
+ * neither is an agent's structured output, which it hadn't accepted.
+ *
+ * It only reads, so a run that can go on still can: cancel it, then read, then start another run with the
+ * messages. A call that ran after the read would be in them as not run, and could run twice. The log is
+ * replayed once, over the recorded flow, up to the agent's end, under the `YIAN_*` values the run recorded:
+ * this process's don't matter.
+ *
+ * @param log The JSONL run log.
+ * @param nodeId The agent, as a run of the flow names it. All its starts count, as each goes on from the one before.
+ * @param options As `nodeView`'s, without `env`.
+ * @returns The messages: `[]` when the agent hasn't started, in a LOOP turn or a call that hasn't come too, or
+ *   read no steer and got no reply; `null` when it finished, as `nodeViews` then gives its `new_messages`.
+ * @throws RangeError when no run of the flow has an agent `nodeId`; and `foldRunLog`'s errors, with
+ *   DefaultsMismatchError only for a recorded value this version doesn't know.
+ *
+ * @example
+ * const did = await unfinishedMessages(log, "reply");
+ * show(did ?? "it finished: its new_messages are in its view");
+ */
+export async function unfinishedMessages(
+  log: string,
+  nodeId: string,
+  options: Omit<NodeViewOptions, "env"> = {},
+): Promise<MessageValue[] | null> {
+  const { env, entries, flow } = await loadLog(log, options, true);
+  if (nodeNamed(flow.compiled, nodeId)?.producesMessages !== true) {
+    throw new YianRangeError(`run log ${log}: its flow has no agent ${reprText(nodeId)}`);
+  }
+  const last = attemptRecords(entries).findLast((attempt) => attempt.nodeId === nodeId);
+  if (last === undefined) return [];
+  if (last.success !== null) return null;
+  // Up to the agent's end, which drops its steps from the state.
+  const records = entries.slice(0, last.end?.seq).map((entry) => entry.envelope);
+  return withEnv(env, () => {
+    const state = replayRunLog(flow, MemoryRunLog.fromRecords(records));
+    const node = state.flow.nodes.get(nodeId)!;
+    const calls = nodeCalls(state.waits, nodeId).map((call) => callView(state, call));
+    const interrupted = state.waits.interrupts.has(nodeId);
+    const steps = stepsWithSteerValues(state, nodeId);
+    return node.rebuildUnfinished(steps, calls, interrupted, localTypes(state.flow, node)).value as unknown as MessageValue[];
+  });
 }
 
 /** The outputs the success of `attempt` accepts, which `prepared` is when it has one: its output, then an AGENT's new messages. */
@@ -6024,6 +6084,32 @@ function memoryInputNames(flow: CompiledFlow): Set<string> {
     for (const param of node.params ?? []) if (isMemoryType(param.contract?.type)) names.add(param.name);
   }
   return names;
+}
+
+/**
+ * Return the node of `flow` that a run names `nodeId`, whether or not it grew it yet; `null` when no run has that id.
+ *
+ * `staticPathOf` drops an id's numbers. This needs each one: with a LOOP `chat`, `chat#3/reply` is its node `reply`
+ * in any turn, and `chat/reply` names none.
+ */
+function nodeNamed(flow: Flow, nodeId: string): Node | null {
+  if (nodeId.includes("#/")) return null;
+  // Any number will do, so `chat#3/reply` and the path built below are both `chat#/reply`.
+  const wanted = nodeId.replace(/#(?:0|[1-9]\d*)\//g, "#/");
+  const find = (graph: Flow, under: string): Node | null => {
+    for (const [id, node] of graph.nodes) {
+      if (under + id === wanted) return node;
+      for (const { segment, flow: child } of nodeChildren(node)) {
+        // A CALL runs its flow once; a MAP, a LOOP and an AGENT's flow tool number theirs.
+        const callsite = segment === null ? (node.kind === NodeKind.CALL ? id : `${id}#`) : `${id}/${segment}#`;
+        const inside = `${under}${callsite}/`;
+        const found = wanted.startsWith(inside) ? find(child, inside) : null;
+        if (found !== null) return found;
+      }
+    }
+    return null;
+  };
+  return find(flow, "");
 }
 
 /** Append each node of `graph` under `path`, then its child flows', to `found`; with `agentFlows` false, not the flows an AGENT grants. */

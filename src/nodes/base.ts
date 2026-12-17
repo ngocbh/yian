@@ -1369,6 +1369,25 @@ export abstract class Node {
   }
 
   /**
+   * Rebuild what this node had done when it failed or was cut off, as messages another run can read.
+   * No record holds them: a host reads them from a log.
+   *
+   * @param _steps The node's recorded steps across its starts, in order.
+   * @param _calls The node's registered calls.
+   * @param _interrupted Whether the run holds an interrupt of the node.
+   * @param _localTypes As `rebuildMessages`'.
+   * @throws TypeError for a node that doesn't produce messages.
+   */
+  rebuildUnfinished(
+    _steps: readonly ValueRecord[],
+    _calls: readonly CallView[],
+    _interrupted: boolean,
+    _localTypes: ReadonlyMap<string, Type | null> | null = null,
+  ): TypedValue {
+    throw new YianTypeError(`node ${reprText(this.id)} produces no messages`);
+  }
+
+  /**
    * Reject malformed node-owned execution setup before the body runs.
    *
    * The base requires a kind's own `forward`, then parses every condition through

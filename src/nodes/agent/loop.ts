@@ -103,7 +103,8 @@ import { type CheckedCall, ToolSet } from "../../tools/registry.ts";
 import { YianRangeError } from "../../typesys/errors.ts";
 import type { JsonObject } from "../../typesys/json.ts";
 import { formatRecordTime, parseDuration } from "../../typesys/temporal.ts";
-import { type Type, TypeCheckError, type ValueRecord } from "../../typesys/values.ts";
+import { newMessagesType } from "../../typesys/types.ts";
+import { buildValueAs, type Type, TypeCheckError, type TypedValue, type ValueRecord } from "../../typesys/values.ts";
 import {
   CapabilityFault,
   credentialFault,
@@ -116,7 +117,7 @@ import {
   type SteerInbox,
   storageFault,
 } from "../base.ts";
-import type { CallView } from "../contracts.ts";
+import { CALLS_STARTED_STEP, type CallView } from "../contracts.ts";
 import {
   AgentLoopError,
   type AgentRunContext,
@@ -167,12 +168,25 @@ import {
   reportedText,
   SKIPPED_TOOL_RESULT,
   TOOL_INTERRUPTED_OUTCOME,
+  TOOL_OUTCOME_UNKNOWN,
   TOOL_STEERED_OUTCOME,
   toolLimitText,
   toolText,
   unavailableText,
+  UNFINISHED_TOOL_RESULT,
 } from "./results.ts";
-import { foldSteps, type SteerRender, steerMessages, steerValues } from "./messages.ts";
+import {
+  foldSteps,
+  INTERRUPTED_MARKER,
+  markerMessage,
+  messageSteps,
+  type Message as NewMessage,
+  rebuildMessages,
+  type SteerRender,
+  steerMessages,
+  steerValues,
+  UNFINISHED_MARKER,
+} from "./messages.ts";
 import { keepsSentTools, type StructuredTarget } from "../../llm/structured.ts";
 import { generateStructured, OutputTruncatedError, rebuildStructuredRequests, typeToSchema } from "./structured.ts";
 
@@ -641,6 +655,76 @@ export async function rebuildStepRequests(
     }
   }
   return { requests, digestOk };
+}
+
+/**
+ * Rebuild what an AGENT that failed, or never ended, had done from the steps it recorded: its new
+ * messages as an interrupt there would leave them (`rebuildMessages`), then a note of how it ended.
+ *
+ * Each call of its last reply that has no result gets one (`unfinishedResult`). Left out are a
+ * structured reply, which the agent hadn't accepted, and a reply it refuses whole
+ * (`rejectInvalidReply`).
+ *
+ * @param steps The agent's steps across its starts, each steer step with its values.
+ * @param options `calls` are the agent's registered calls; `interrupted` is whether the run holds an
+ *   interrupt of the agent, which then ends as an interrupted one does, as once it honored one;
+ *   `renderSteer` is the agent's steer render.
+ * @returns The `list(Message)` value; empty when the agent read no steer and got no reply.
+ */
+export function rebuildUnfinished(
+  steps: readonly ValueRecord[],
+  options: { calls: readonly CallView[]; interrupted: boolean; renderSteer?: SteerRender | null },
+): TypedValue {
+  const { exchanges, honored } = foldSteps(steps);
+  const interrupted = options.interrupted || honored !== null;
+  const last = exchanges.at(-1);
+  const reply = last?.attempts.at(-1);
+  const calls = reply === undefined ? [] : runnableCalls(reply.step);
+  const refused = new Set(calls.map(({ id }) => id)).size < calls.length;
+  const leftOut = (step: ValueRecord): boolean =>
+    step === honored?.step || (step["kind"] === "model_call" && (step["purpose"] !== "chat" || (refused && step === reply!.step)));
+  const kept = messageSteps(steps)
+    .map((n) => steps[n - 1]!)
+    .filter((step) => !leftOut(step));
+  if (!refused) {
+    const notRun = interrupted ? SKIPPED_TOOL_RESULT : UNFINISHED_TOOL_RESULT;
+    for (const [index, { id, name }] of calls.entries()) {
+      if (last!.results.has(id)) continue;
+      const { output, isError } = unfinishedResult(name, { steps, reply: reply!.n, index, calls: options.calls, notRun });
+      kept.push({ kind: "tool_result", call_id: id, output, is_error: isError });
+    }
+  }
+  const messages = rebuildMessages(kept, null, options.renderSteer ?? null).value as unknown as NewMessage[];
+  if (messages.length === 0) return buildValueAs(newMessagesType(), []);
+  return buildValueAs(newMessagesType(), [...messages, markerMessage(interrupted ? INTERRUPTED_MARKER : UNFINISHED_MARKER)]);
+}
+
+/** The tool calls of a `model_call` step the agent acts on: none of a failed attempt or a structured reply. */
+function runnableCalls(step: ValueRecord): ToolCallPart[] {
+  if (Object.hasOwn(step, "error") || step["purpose"] !== "chat") return [];
+  return recordedResponse(step).message.parts.filter((part) => part instanceof ToolCallPart);
+}
+
+/**
+ * Return the result of a call of an agent that won't give it one, call `index` of the reply of step
+ * `reply`, by the rules `runToolCalls` and `closeRest` close it: the run's, when the run settled it
+ * (`settledResult`); else an unknown outcome, when it started or waits for its answer; else `notRun`.
+ */
+function unfinishedResult(
+  name: string,
+  of: { steps: readonly ValueRecord[]; reply: number; index: number; calls: readonly CallView[]; notRun: string },
+): SettledResult {
+  const { index, notRun } = of;
+  const steps = of.steps.filter((step) => Number(step["reply"]) === of.reply);
+  const pended = steps.findLast((step) => step["kind"] === "pending" && Number(step["index"]) === index);
+  const view = pended === undefined ? undefined : of.calls.find(({ callId }) => callId === pended["call_id"]);
+  const settled = view === undefined ? null : settledResult(name, view, notRun);
+  if (settled !== null) return settled;
+  const started = steps.some(
+    (step) => step["kind"] === CALLS_STARTED_STEP && (step["calls"] as unknown[]).some((each) => Number(each) === index),
+  );
+  const waits = view?.state === "open" && !view.held;
+  return { output: started || waits ? TOOL_OUTCOME_UNKNOWN : notRun, isError: true };
 }
 
 /** What running one reply's tool calls reads and appends to. */

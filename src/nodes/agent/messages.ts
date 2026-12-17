@@ -489,6 +489,25 @@ export function checkModelConversation(messages: readonly ConversationMessage[])
 export const INTERRUPTED_MARKER = "[interrupted by the user]";
 
 /**
+ * The message that ends what an AGENT that failed, or was cut off, had done (`unfinishedMessages`).
+ * `endedUnfinished` must know each text it has ever had, as `endedByInterrupt` must.
+ */
+export const UNFINISHED_MARKER = "[this turn failed or was cut off here]";
+
+/** Whether `marker`, as yian adds it (`markerMessage`), is the last of `messages`. */
+function endedWith(messages: readonly Message[], marker: string): boolean {
+  const last = messages.at(-1);
+  if (last?.role !== "user" || last.author != null || last.parts.length !== 1) return false;
+  const part = last.parts[0]!;
+  return part.type === "text" && part.text === marker;
+}
+
+/** The message `marker` ends an AGENT's messages with: a `user` one with no author, as it is nobody's words. */
+export function markerMessage(marker: string): Message {
+  return fromModelMessage(new ModelMessage({ role: "user", parts: [new TextPart(marker)] }));
+}
+
+/**
  * Whether an interrupt ended `messages`, a turn's or one AGENT's new messages: the last one is the
  * `user` message yian ends an interrupted AGENT's with, by its one text and its missing author. An
  * empty list gives `false`.
@@ -498,10 +517,16 @@ export const INTERRUPTED_MARKER = "[interrupted by the user]";
  * run's log tells exactly: the AGENT it stopped has an `interrupted` step.
  */
 export function endedByInterrupt(messages: readonly Message[]): boolean {
-  const last = messages.at(-1);
-  if (last?.role !== "user" || last.author != null || last.parts.length !== 1) return false;
-  const part = last.parts[0]!;
-  return part.type === "text" && part.text === INTERRUPTED_MARKER;
+  return endedWith(messages, INTERRUPTED_MARKER);
+}
+
+/**
+ * Whether `messages` end as those `unfinishedMessages` gives of an AGENT that failed or was cut off:
+ * the last one is the `user` message yian adds, by its one text and its missing author. It is exact as
+ * `endedByInterrupt` is, which knows the end of an AGENT an interrupt stopped.
+ */
+export function endedUnfinished(messages: readonly Message[]): boolean {
+  return endedWith(messages, UNFINISHED_MARKER);
 }
 
 /** A recorded AGENT step and its `n`, its place among the node's steps (numbered from 1). */
@@ -589,7 +614,7 @@ function isStructured(purpose: unknown): boolean {
  * @param steps The agent's recorded steps across its starts; step `n` is `steps[n - 1]`.
  * @param older Pick as an older yian did: an interrupted agent's last structured reply too.
  */
-export function messageSteps(steps: readonly Readonly<JsonObject>[], older = false): number[] {
+export function messageSteps(steps: readonly Readonly<Record<string, unknown>>[], older = false): number[] {
   const answered = older || !steps.some((step) => step["kind"] === "interrupted");
   const last = answered ? steps.findLastIndex((step) => step["kind"] === "model_call") : -1;
   const picked: number[] = [];
@@ -669,8 +694,6 @@ export function rebuildMessages(
     if (reply !== null) flush(reply, exchange.results);
   }
   // The honor is the node's last step: it follows the cut reply and its results.
-  if (honored !== null) {
-    messages.push(fromModelMessage(new ModelMessage({ role: "user", parts: [new TextPart(INTERRUPTED_MARKER)] })));
-  }
+  if (honored !== null) messages.push(markerMessage(INTERRUPTED_MARKER));
   return buildValueAs(newMessagesType(), messages);
 }

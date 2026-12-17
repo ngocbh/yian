@@ -202,6 +202,38 @@ call it waits on is answered or past its deadline; otherwise it appends nothing 
 lines again. It doesn't wait for a deadline itself. An `ask` never waits in `yian run`: it prompts
 at the terminal. See [Inboxes and waiting](/inboxes/).
 
+### Answering questions
+
+At a terminal, options are a menu with nothing selected. Type an option or move to it with the arrow
+keys, then press Enter. With `multi_select:`, Space ticks an option and Enter answers; tick `None of
+these` for none.
+
+Enter answers once the question has been on the screen for 0.75 seconds. One pressed sooner only asks
+you to press it again, so a line typed ahead stays for you to read and change. A script that drives a
+terminal waits for the question and then at least a second, or pipes the answers, which needs no wait.
+
+When stdin or stderr isn't a terminal, as in `yian run trip.yaml 2>&1 | tee trip.txt`, each question
+of an `ask`, or of an agent's `ask_user`, is printed on stderr and takes one line of stdin:
+
+```sh
+printf 'Rome\n2\n' | yian run plan_trip.yaml
+```
+
+| Question | Its line |
+|---|---|
+| No options | The answer, as written |
+| Options | An option's text, or its number in the printed list. Anything else is your own answer |
+| Options with `multi_select:` | Any of those, separated by commas, or `None of these` |
+
+An option's text goes before another option's number. When an option starts with a number, as
+`2 nights` or `$5` does, the list has no numbers and the line is only text.
+
+For options, a blank line is refused, and so is one with a key that isn't text, such as an arrow key.
+At a terminal you are asked again; from a pipe the run reads no more lines, as if stdin had ended. A
+question left without an answer stops the run: it prints `run cancelled` and exits 1, and
+`yian run --resume LOG` asks again, a set of `questions:` from its first. A last line without a newline
+isn't read.
+
 ### When a connection is lost
 
 An agent may need a [connection](/models/#connections) that is gone or is another one now, or your saved logins

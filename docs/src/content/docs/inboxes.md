@@ -269,9 +269,9 @@ output: ${plan.output}
 - `asserts:` apply to the answer. `retries:` is a load error.
 - `call: ask_user` is the same as `ask`.
 
-`yian run` asks at the terminal and waits for your answer there, so `timeout:` has no effect in
-it. A host's handler may hold the question instead; then the run waits until the host
-answers it (see [Embedding yian](/embedding/)).
+`yian run` asks at the terminal, or [reads your answers from a pipe](/cli/#answering-questions), and
+waits for them there, so `timeout:` has no effect in it. A host's handler may hold the question
+instead; then the run waits until the host answers it (see [Embedding yian](/embedding/)).
 
 An agent can also ask a person, only when its model chooses to, through the `ask_user` tool (see
 [Agents](/agents/)).

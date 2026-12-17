@@ -1081,7 +1081,7 @@ export function resumeKeyCheck(context: ResumeKeyContext): LlmConfigsCheck {
  * (`leftOutServers`) go to stderr; the log path always does. A warning raised during the run prints
  * as a `warning:` line on stderr, above the spinners. On a TTY stdin, each input not supplied is prompted for on stderr, and a cancelled
  * prompt prints `run cancelled` and exits 1. Off a terminal (stdin or stderr isn't a TTY), each
- * prompt, an `ask` node's included, is written once, with no escape codes. `connection`, `provider` and
+ * prompt, an `ask` node's included, is written once, with no escape codes, and one line answers it. `connection`, `provider` and
  * `model`, those given, are the run's outermost `llmConfig` layer (`cliLayer`). Before the log exists, every key the
  * agents need is checked (`ensureProviderKeys`), prompted for on a TTY stdin; a missing one is
  * printed and exits 1. The log is `log`, else `~/.yian/runs/<run id>/log.jsonl` in a fresh folder.

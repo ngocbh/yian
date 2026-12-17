@@ -579,8 +579,13 @@ output: \${add.output.path}
     "an ask prompts at the terminal while the run moves",
     async () => {
       const { io, stdin, stdout, stderr } = chatIo({ tty: true });
-      stdin.write("hi" + ENTER + "yes" + ENTER);
-      const { code } = await runChat(flowFile(ASK_ONCE), io);
+      stdin.write("hi" + ENTER + "yes");
+      const chatting = runChat(flowFile(ASK_ONCE), io);
+      await until(() => (io.stderrStream as FakeOutput).text.includes("Sure about hi?"));
+      // An Enter answers a question that has been on the screen for 0.75 seconds.
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      stdin.write(ENTER);
+      const { code } = await chatting;
       expect([code, stderr()]).toEqual([0, expect.stringContaining("session ended")]);
       expect(stdout()).toBe("echo: hi (yes)\n");
       expect((io.stderrStream as FakeOutput).text).toContain("Sure about hi?");

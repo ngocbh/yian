@@ -1325,6 +1325,55 @@ test("an ask off a terminal writes its prompt with no escape codes", async () =>
   expect(output.text).not.toContain("\x1b");
 });
 
+/** Run `yian run argv` with `lines` piped in, then the pipe's end. */
+async function runPiped(argv: readonly string[], lines: string) {
+  const { io, stdout, stderr } = testIo();
+  const input = new FakeInput({ tty: false });
+  input.end(lines);
+  const output = new FakeOutput({ tty: false });
+  const code = await main(["run", ...argv], { ...io, stdin: input, stderrStream: output });
+  return { code, stdout: stdout(), stderr: stderr(), drawn: output.text };
+}
+
+const DAY_FLOW =
+  "id: ask\nname: ask\nnodes:\n  day:\n    kind: call\n    call: ask\n    input:\n      questions:\n" +
+  "        - {question: Which day?, header: day, options: [{label: Friday}, {label: Saturday}]}\n" +
+  "output: ${day.output.day}\n";
+
+/**
+ * `runOnTty`, with `keys` typed a second apart, the last again and again: an Enter answers a question
+ * that has been on the screen for 0.75 seconds.
+ */
+async function typeOnTty(body: string, ...keys: readonly string[]) {
+  let typed = 0;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const type = (input: FakeInput) => input.write(keys[Math.min(typed++, keys.length - 1)]!);
+  const run = runOnTty(body, [], (input) => {
+    type(input);
+    timer = setInterval(() => type(input), 1_000);
+  });
+  return run.finally(() => clearInterval(timer));
+}
+
+test("an option is typed or moved to at a TTY, and an Enter pressed before it shows answers nothing", async () => {
+  for (const [keys, answer] of [["Saturday\r", "Saturday"], ["\r\rSaturday\r", "Saturday"], ["\x1b[B\r", "Friday"]] as const) {
+    const { code, stdout } = await typeOnTty(DAY_FLOW, keys, "\r");
+    expect([code, stdout]).toEqual([0, `${answer}\n`]);
+    rmSync(join(tmp, "run.jsonl"));
+  }
+});
+
+test("a piped line answers an ask with options", async () => {
+  const flow = file("flow.yaml", DAY_FLOW);
+  for (const [line, answer] of [["Sunday", "Sunday"], ["2", "Saturday"]] as const) {
+    const log = join(tmp, `${line}.jsonl`);
+    const { code, stdout, drawn } = await runPiped([flow, "-q", "--log", log], `${line}\n`);
+    expect(stdout).toBe(`${answer}\n`);
+    expect(code).toBe(0);
+    expect(drawn).not.toContain("arrow keys");
+  }
+});
+
 test("a value for an inbox input is a usage error, as in chat", async () => {
   const flow =
     "id: f\nname: f\ninput:\n  messages: !Inbox(str)\nnodes:\n" +

@@ -226,7 +226,10 @@ function setup(
 ): { input: FakeInput; output: FakeOutput; terminal: Terminal; view: () => Screen; exitHooks: number } {
   const input = new FakeInput({ tty: options.tty });
   const output = new FakeOutput({ columns: options.columns, throwOn: options.throwOn });
+  // Each look at the clock finds a second gone, so no key comes too soon after a prompt opened.
+  let clock = 0;
   const terminal = new Terminal({
+    now: () => (clock += 1000),
     input,
     output,
     onStop: options.onStop,
@@ -1008,13 +1011,78 @@ async function aPlainTerminalWritesNoEscapesAndSetsNoRawMode(): Promise<void> {
   const line = terminal.readLine("You:");
   input.write("hi" + ENTER);
   assert.deepEqual(await line, { value: "hi" });
-  const choice = terminal.askChoice("Pick", ["a", "b"]);
-  input.write(DOWN + ENTER);
+  const choice = terminal.askChoice("Pick", ["a", "b"], { initial: "a" });
+  // A TTY's line can be asked for again, so a wrong one, or an Enter alone, ends nothing.
+  input.write("c" + ENTER + ENTER + "b" + ENTER);
   assert.equal(await choice, "b");
   assert.deepEqual(input.rawCalls, []);
   assert.ok(!/[\x1b\r]/.test(output.text), JSON.stringify(output.text));
   // Each prompt is written once, as it opens.
-  assert.equal(output.text, "> You: \n? Pick (Use arrow keys)\n » a\n   b\n");
+  const refused = "That line isn't a choice's text or number\n";
+  assert.equal(output.text, `> You: \n? Pick\n  1. a\n  2. b\nA choice's text or number: \n${refused}${refused}`);
+}
+
+async function aPlainTtysLineAnswersAQuestionWithOptionsAndAnEnterAloneDoesnt(): Promise<void> {
+  const input = new FakeInput();
+  const output = new FakeOutput();
+  let clock = 0;
+  const terminal = new Terminal({ input, output, plain: true, now: () => clock });
+  const asked = request({ question: "Which?", options: ["red", "blue"] });
+  let answer = terminal.askUser(asked, toolContext());
+  // Pressed before the question shows: it says so once, however long Enter is held.
+  input.write("\n\n\n");
+  await tick();
+  const list = "? Which?\n  1. red\n  2. blue\nAn option's text or number, or your own answer: \n";
+  const soon = "That line came too soon to have read the question: enter it again\n";
+  assert.equal(output.text, `${list}${soon}`);
+  // The terminal can't take back a line entered too soon, so it is asked for again.
+  input.write("red\t\n");
+  await tick();
+  const early = `${soon}${soon}`;
+  assert.equal(output.text, `${list}${early}`);
+  clock += 750;
+  input.write("\n");
+  await tick();
+  assert.equal(output.text, `${list}${early}A blank line answers nothing\n`);
+  // A line that used a menu's keys holds less than was typed.
+  input.write(`${DOWN}\nblue\t\n`);
+  await tick();
+  const keys = "That line holds a key that isn't text\n";
+  assert.equal(output.text, `${list}${early}A blank line answers nothing\n${keys}${keys}`);
+  input.write("blue\n");
+  assert.equal(await answer, "blue");
+  answer = terminal.askUser(asked, toolContext());
+  await tick();
+  clock += 750;
+  input.write("mauve\n");
+  assert.equal(await answer, "mauve");
+}
+
+async function aPlainTtysLineAnswersAnInputsMenu(): Promise<void> {
+  const input = new FakeInput();
+  const output = new FakeOutput();
+  const terminal = new Terminal({ input, output, plain: true });
+  const mode = literal(["slow", "fast"]);
+  const decls = [
+    decl("ok", BOOL, { required: true }),
+    decl("mode", mode, { required: true }),
+    decl("pace", mode),
+    decl("last", mode, { hasDefault: true, default: "slow" }),
+  ];
+  const answer = terminal.promptInputs(decls, {});
+  // The whole line answers: the rest of `yes`, and its newline, don't go to the next input.
+  input.write("maybe\nyes\n" + "\nslow\n" + "\n" + "2\n");
+  assert.deepEqual(await answer, { ok: true, mode: "slow", last: "fast" });
+  const choice = "A choice's text or number";
+  assert.equal(
+    output.text,
+    "? ok (bool) * (y/N) \nAnswer y or n\n" +
+      `? mode (Literal(fast, slow)) *\n  1. fast\n  2. slow\n${choice}: \nThat line isn't a choice's text or number\n` +
+      "? pace (Literal(fast, slow)) [optional]\n  1. ↩ Omit input\n  2. Set value: fast\n  3. Set value: slow\n" +
+      `${choice}, or a blank line for "↩ Omit input": \n` +
+      '? last (Literal(fast, slow)) [default: slow]\n  1. ↩ Use declared default\n  2. Set value: fast\n' +
+      `  3. Set value: slow\n${choice}, or a blank line for "↩ Use declared default": \n`,
+  );
 }
 
 async function aPlainTerminalSetsRawModeForASecretPrompt(): Promise<void> {
@@ -1066,6 +1134,204 @@ async function aNonTtyReadLineReadsOneLinePerCall(): Promise<void> {
   assert.deepEqual(input.rawCalls, []);
   input.end();
   assert.deepEqual(await terminal.readLine("You:"), { eof: true });
+}
+
+/** A plain terminal over a pipe holding `lines`, then its end; what it stopped for. */
+function piped(lines: string): { output: FakeOutput; terminal: Terminal; stops: string[] } {
+  const input = new FakeInput({ tty: false });
+  const output = new FakeOutput({ tty: false });
+  const stops: string[] = [];
+  const terminal = new Terminal({ input, output, plain: true, onStop: (reason) => stops.push(reason) });
+  input.end(lines);
+  return { output, terminal, stops };
+}
+
+async function aPipedLineIsTheAnswerToAQuestionWithOptions(): Promise<void> {
+  const days = ["Friday", "Saturday"];
+  for (const [line, options, answer] of [
+    ["Saturday", days, "Saturday"],
+    ["2", days, "Saturday"],
+    [" Saturday ", days, "Saturday"],
+    // Not an option's text or number: the user's own words, as they wrote them.
+    ["Sunday", days, "Sunday"],
+    ["saturday", days, "saturday"],
+    [" any day ", days, " any day "],
+    ["0", days, "0"],
+    ["3", days, "3"],
+    ["j", days, "j"],
+    // An option as it is goes before one with other spaces around it.
+    ["a", ["a ", "a", "A"], "a"],
+    ["a ", ["a", "a "], "a "],
+    [" a", ["b", "a "], "a "],
+    ["yes", [" yes", "yes "], "yes"],
+  ] as const) {
+    const { output, terminal, stops } = piped(`${line}\nnext\n`);
+    const asked = request({ question: "Which day?", options: [...options] });
+    assert.equal(await terminal.askUser(asked, toolContext()), answer, JSON.stringify(line));
+    const rows = options.map((option, i) => `  ${i + 1}. ${option}\n`).join("");
+    assert.equal(output.text, `? Which day?\n${rows}An option's text or number, or your own answer: \n`);
+    // The next question gets the next line.
+    assert.equal(await terminal.askUser(request({ question: "And?" }), toolContext()), "next");
+    assert.deepEqual(stops, []);
+  }
+}
+
+async function aNumberIsOnlyTextOnceAnOptionStartsWithOne(): Promise<void> {
+  for (const [line, options, answer] of [
+    ["3", ["2", "4", "6"], "3"],
+    ["4", ["2", "4", "6"], "4"],
+    ["1", ["few", "10"], "1"],
+    ["2", ["1.5", "2.5"], "2"],
+    ["1", ["2 nights", "1 night"], "1"],
+    ["1", ["$2", "$1"], "1"],
+    ["2", ["a few", "3 to 5"], "2"],
+    ["2", ["one", "Room 5"], "Room 5"],
+  ] as const) {
+    const { output, terminal } = piped(`${line}\n`);
+    const asked = request({ question: "How many?", options: [...options] });
+    assert.equal(await terminal.askUser(asked, toolContext()), answer, line);
+    const numbers = options[0] === "one";
+    const rows = options.map((option, i) => `  ${numbers ? `${i + 1}. ` : ""}${option}\n`).join("");
+    const ask = `An option's ${numbers ? "text or number" : "text"}, or your own answer`;
+    assert.equal(output.text, `? How many?\n${rows}${ask}: \n`);
+  }
+  const { output, terminal } = piped("3\n");
+  assert.equal(await terminal.askChoice("Stars", ["2", "4", "6"]), null);
+  assert.equal(output.text, "? Stars\n  2\n  4\n  6\nA choice's text: \nThat line isn't a choice's text\n");
+}
+
+async function aBlankPipedLineIsNoAnswerToAQuestionWithOptions(): Promise<void> {
+  for (const line of ["", "  "]) {
+    const { output, terminal, stops } = piped(`${line}\nFriday\n`);
+    const asked = request({ question: "Which day?", options: ["Friday"] });
+    assertStopped(await thrown(terminal.askUser(asked, toolContext())), "eof");
+    assert.ok(output.text.endsWith("A blank line answers nothing\n"), output.text);
+    assert.deepEqual(stops, ["eof"]);
+  }
+}
+
+async function aPipedLineThatUsedAMenusKeysIsRefused(): Promise<void> {
+  const questions = (multi: boolean) =>
+    parseQuestions([{ question: "Which?", header: "x", options: [{ label: "a" }, { label: "b" }], multi_select: multi }]);
+  const ask = (multi: boolean) => (terminal: Terminal) => terminal.askUser(request({ questions: questions(multi) }), toolContext());
+  const mode = decl("mode", literal(["slow", "fast"]));
+  const cases: [string, (terminal: Terminal) => Promise<unknown>][] = [
+    ...[DOWN, `${DOWN}b`, `b${UP}`, `b\t`, `${ESCAPE}b`, `b${CTRL_N}`, `b${CTRL_D}`].flatMap(
+      (line) => [[line, ask(false)], [line, ask(true)]] as [string, (terminal: Terminal) => Promise<unknown>][],
+    ),
+    [SPACE, ask(true)],
+    [`${SPACE}${DOWN}${SPACE}`, ask(true)],
+    [DOWN, (terminal) => terminal.promptInputs([mode], {})],
+    [SPACE, (terminal) => terminal.promptInputs([mode], {})],
+    [DOWN, (terminal) => terminal.askChoice("Pick", ["a", "b"])],
+    [DOWN, (terminal) => terminal.promptInputs([decl("ok", BOOL, { required: true })], {})],
+    [SPACE, (terminal) => terminal.promptInputs([decl("ok", BOOL, { required: true })], {})],
+  ];
+  for (const [line, asked] of cases) {
+    const { output, terminal, stops } = piped(`${line}\na\n`);
+    const answer = await asked(terminal).then(
+      (value) => value,
+      (error: unknown) => (assertStopped(error, "eof"), null),
+    );
+    assert.equal(answer, null, JSON.stringify(line));
+    const why = /\S/.test(line) ? "That line holds a key that isn't text\n" : "";
+    assert.ok(output.text.endsWith(why), JSON.stringify([line, output.text]));
+    assert.deepEqual(stops, ["eof"]);
+  }
+}
+
+async function aPipedLineAnswersAMultiSelectWithItsPartsBetweenCommas(): Promise<void> {
+  const options = ["API", "UI", "Docs, all"].map((label) => ({ label }));
+  for (const [line, answer] of [
+    ["UI", ["UI"]],
+    ["UI, 1", ["UI", "API"]],
+    ["API,3", ["API", "Docs, all"]],
+    ["Docs, all", ["Docs, all"]],
+    ["UI, Docs, all,API", ["UI", "Docs, all", "API"]],
+    ["Docs, some", ["Docs", "some"]],
+    // `a` and `i` are keys of the menu.
+    ["a maintainers' guide, UI", ["a maintainers' guide", "UI"]],
+    ["1, API, , 1", ["API"]],
+    ["None of these", []],
+    ["4", []],
+    ["none", ["none"]],
+  ] as const) {
+    const { output, terminal } = piped(`${line}\n`);
+    const questions = parseQuestions([{ question: "Which parts?", header: "parts", multi_select: true, options }]);
+    assert.deepEqual(await terminal.askUser(request({ questions }), toolContext()), { parts: answer }, line);
+    const asked =
+      "? Which parts?\n  1. API\n  2. UI\n  3. Docs, all\n  4. None of these\n" +
+      "Options by their text or number, or your own answers, separated by commas: \n";
+    assert.ok(output.text.endsWith(asked), output.text);
+  }
+  // An option of that name is an option, and the row has another.
+  for (const [line, answer] of [["none of these", ["none of these"]], ["2", []], ["None of these (leave empty)", []]] as const) {
+    const { terminal } = piped(`${line}\n`);
+    const named = [{ question: "Which?", header: "x", multi_select: true, options: [{ label: "none of these" }] }];
+    assert.deepEqual(await terminal.askUser(request({ questions: parseQuestions(named) }), toolContext()), { x: answer });
+  }
+  for (const [line, why] of [
+    ["", "A blank line answers nothing"],
+    ["  ", "A blank line answers nothing"],
+    [" , ,", "A blank line answers nothing"],
+    ["UI, None of these", '"None of these" goes with no other answer'],
+  ] as const) {
+    const { output, terminal, stops } = piped(`${line}\nUI\n`);
+    const questions = parseQuestions([{ question: "Which parts?", header: "parts", multi_select: true, options }]);
+    assertStopped(await thrown(terminal.askUser(request({ questions }), toolContext())), "eof");
+    assert.ok(output.text.endsWith(`${why}\n`), output.text);
+    assert.deepEqual(stops, ["eof"]);
+  }
+}
+
+async function eachQuestionOfAPipedSetReadsOneLine(): Promise<void> {
+  const { output, terminal } = piped("my own\n2\nthanks\n");
+  const options = [{ label: "Friday", description: "cheap" }, { label: "Saturday" }];
+  const questions = parseQuestions([
+    { question: "Which day?", header: "day", options },
+    { question: "Back on?", header: "back", options },
+    { question: "Notes?", header: "notes" },
+  ]);
+  const answer = await terminal.askUser(request({ questions }), toolContext());
+  assert.deepEqual(answer, { day: "my own", back: "Saturday", notes: "thanks" });
+  assert.ok(output.text.includes("\n  1. Friday  —  cheap\n  2. Saturday\n"), output.text);
+}
+
+async function theEndOfAPipeLeavesAQuestionWithOptionsUnanswered(): Promise<void> {
+  const { terminal, stops } = piped("");
+  const asked = request({ question: "Q?", options: ["a", "b"] });
+  assertStopped(await thrown(terminal.askUser(asked, toolContext())), "eof");
+  assert.deepEqual(stops, ["eof"]);
+}
+
+async function aPipedLineNamesAChoiceOrEndsTheTerminalWithAnError(): Promise<void> {
+  const asked = "? Pick\n  1. a\n  2. b\nA choice's text or number: \n";
+  for (const [line, answer] of [["b", "b"], ["2", "b"], ["a", "a"]] as const) {
+    const { output, terminal, stops } = piped(`${line}\n`);
+    assert.equal(await terminal.askChoice("Pick", ["a", "b"]), answer);
+    assert.equal(output.text, asked);
+    assert.deepEqual(stops, []);
+  }
+  // An empty line doesn't take the choice a menu preselects.
+  for (const line of ["zz", "", "3"]) {
+    for (const cancellable of [false, true]) {
+      const { output, terminal } = piped(`${line}\nb\n`);
+      assert.equal(await terminal.askChoice("Pick", ["a", "b"], { initial: "b", cancellable }), null);
+      assert.equal(output.text, `${asked}That line isn't a choice's text or number\n`);
+      // The line after it was for the next prompt, so no prompt reads it as this one's.
+      assert.equal(await terminal.askText("Next:"), null);
+      assert.equal(output.text, `${asked}That line isn't a choice's text or number\n`);
+    }
+  }
+}
+
+async function aPipedLineNamesAPickersChoice(): Promise<void> {
+  const asked = "? Pick\n  1. Fix the parser · 2h ago · 4 messages\n  2. Write the docs · 3d ago · 2 messages\n";
+  for (const [line, index] of [["2", 1], ["Write the docs", 1], ["1", 0], ["zz", null]] as const) {
+    const { output, terminal } = piped(`${line}\n`);
+    assert.equal(await terminal.askPick("Pick", CHATS.slice(0, 2), { initial: 1 }), index);
+    assert.ok(output.text.startsWith(asked), output.text);
+  }
 }
 
 async function aThrowingOnStopStillRestoresTheTerminal(): Promise<void> {
@@ -2394,18 +2660,18 @@ async function aPickerAnswersNullOnEscOrCtrlCAndStaysOpen(): Promise<void> {
   await assert.rejects(terminal.askPick("Pick", []), RangeError);
 }
 
-async function aPlainTerminalsPickerIsANumberlessChoice(): Promise<void> {
+async function aPlainTerminalsPickerIsAList(): Promise<void> {
   const input = new FakeInput();
   const output = new FakeOutput();
   const terminal = new Terminal({ input, output, plain: true });
   const answer = terminal.askPick("Pick", CHATS.slice(0, 2));
-  input.write(DOWN + ENTER);
+  input.write("2" + ENTER);
   assert.equal(await answer, 1);
-  // No search box: the titles and their details, as a choice.
+  // No search box: the titles and their details, as a list.
   assert.equal(
     output.text,
-    "? Pick (Use arrow keys)\n » Fix the parser · 2h ago · 4 messages\n" +
-      "   Write the docs · 3d ago · 2 messages\n",
+    "? Pick\n  1. Fix the parser · 2h ago · 4 messages\n  2. Write the docs · 3d ago · 2 messages\n" +
+      "A choice's text or number: \n",
   );
 }
 
@@ -2711,17 +2977,24 @@ const COUNT_RECORD = new Type({
   required: new Set(["count"]),
 });
 
-/** A select as the screen shows it: its label, its choice titles and the marked one. */
+/** What a menu with nothing selected at first says, and what it says to an Enter that names no choice. */
+const MENU_HELP = "(Type a choice or use arrow keys)";
+const UNSELECTED = "Nothing is selected: type a choice, or move to one with the arrow keys";
+/** What a question says to an Enter that came too soon to count. */
+const ENTER_AGAIN = "Press Enter again to answer";
+
+/** A select as the screen shows it: its label, its choice titles and the marked one (-1 for none). */
 type Picker = { label: string; titles: string[]; marked: number };
 
 /** The active select, read off the screen. */
 function frame(view: () => Screen): Picker {
   const rows = view().rows;
-  const head = rows.findLastIndex((row) => row.endsWith(" (Use arrow keys)"));
+  const help = [" (Use arrow keys)", ` ${MENU_HELP}`];
+  const head = rows.findLastIndex((row) => help.some((each) => row.endsWith(each)));
   assert.ok(head >= 0, `no select on the screen: ${JSON.stringify(rows)}`);
   const choices = rows.slice(head + 1);
   return {
-    label: rows[head]!.slice(2, -" (Use arrow keys)".length),
+    label: rows[head]!.slice(2).replace(/ \([^(]*arrow keys\)$/, ""),
     titles: choices.map((row) => row.slice(3)),
     marked: choices.findIndex((row) => row.startsWith(" » ")),
   };
@@ -2757,8 +3030,12 @@ async function aRequiredBoolLiteralAndStringAreAskedInOneTurn(): Promise<void> {
   assert.deepEqual(view().rows, ["? flag (bool) * (y/N)"]);
   input.write("n");
   const mode = await select(view);
-  assert.deepEqual(mode, { label: "mode (Literal(fast, slow)) *", titles: ["fast", "slow"], marked: 0 });
-  await choose(input, view, "slow");
+  assert.deepEqual(mode, { label: "mode (Literal(fast, slow)) *", titles: ["fast", "slow"], marked: -1 });
+  // Enter alone picks nothing.
+  input.write(ENTER);
+  await tick();
+  assert.equal(view().rows.at(-1), UNSELECTED);
+  input.write("slow" + ENTER);
   input.write(ENTER);
   assert.deepEqual(await answer, { flag: false, mode: "slow", note: "" });
   assert.deepEqual(view().rows, ["? flag (bool) * No", "? mode (Literal(fast, slow)) * slow", "? note (str) *"]);
@@ -3196,7 +3473,6 @@ async function aNonNullableBoolOrLiteralOffersNoSetNull(): Promise<void> {
 async function aRequiredNullCapableSelectPreselectsASafeChoice(): Promise<void> {
   const cases: [Parameter, unknown, string][] = [
     [decl("flag", nullable(ValueKind.BOOLEAN), { required: true }), false, "false"],
-    [decl("mode", literal(["null", "alpha"], { nullable: true }), { required: true }), "alpha", "Set value: alpha"],
     [decl("nothing", Type.scalar(ValueKind.NONE), { required: true }), null, "Set null"],
   ];
   for (const [parameter, expected, title] of cases) {
@@ -3206,6 +3482,18 @@ async function aRequiredNullCapableSelectPreselectsASafeChoice(): Promise<void> 
     assert.equal(palette.titles[palette.marked], title);
     input.write(ENTER);
     assert.deepEqual(await answer, { [parameter.name]: expected });
+  }
+}
+
+async function aRequiredLiteralThatMayBeNullPreselectsNothing(): Promise<void> {
+  for (const [keys, value] of [["alpha", "alpha"], ["null", "null"], ["set null", null], [DOWN, null]] as const) {
+    const { input, terminal, view } = setup();
+    const mode = literal(["null", "alpha"], { nullable: true });
+    const answer = terminal.promptInputs([decl("mode", mode, { required: true })], {});
+    const { titles, marked } = await select(view);
+    assert.deepEqual([titles, marked], [["Set null", "Set value: alpha", "Set value: null"], -1]);
+    input.write(keys + ENTER);
+    assert.deepEqual(await answer, { mode: value });
   }
 }
 
@@ -3221,6 +3509,11 @@ async function aLiteralTagThatLooksLikeAControlIsAValue(): Promise<void> {
   assert.deepEqual(palette.titles, [collision, "Set value: ordinary", `Set value: ${collision}`]);
   await choose(input, view, `Set value: ${collision}`);
   assert.deepEqual(await answer, { mode: collision });
+  for (const [line, value] of [["Set null", null], ["Set value: Set null", "Set null"], ["plain", "plain"]] as const) {
+    const { terminal } = piped(`${line}\n`);
+    const mode = decl("mode", literal(["Set null", "plain"], { nullable: true }), { required: true });
+    assert.deepEqual(await terminal.promptInputs([mode], {}), { mode: value }, line);
+  }
 }
 
 async function literalTagsAreSortedByCodePoint(): Promise<void> {
@@ -3229,7 +3522,7 @@ async function literalTagsAreSortedByCodePoint(): Promise<void> {
   const answer = terminal.promptInputs([decl("mode", literal(["😀", "～", "b", "a"]), { required: true })], {});
   const palette = await select(view);
   assert.deepEqual(palette.titles, ["a", "b", "～", "😀"]);
-  input.write(ENTER);
+  input.write(DOWN + ENTER);
   assert.deepEqual(await answer, { mode: "a" });
 }
 
@@ -3402,7 +3695,7 @@ function rule(title: string, columns = 80): string {
 }
 
 const OTHER = "✎ Other (write your own)";
-const CHECKBOX_HELP = "(Use arrow keys to move, <space> to select, <a> to toggle, <i> to invert)";
+const CHECKBOX_HELP = "(Type a choice or use arrow keys, <space> to select)";
 
 // test_multi_select_assembly, test_structured_prompt_metadata_reaches_handler_unchanged
 async function aQuestionSetShowsThePanelAndARulePerQuestion(): Promise<void> {
@@ -3438,13 +3731,14 @@ async function aQuestionSetShowsThePanelAndARulePerQuestion(): Promise<void> {
     "",
     rule("Question 1 of 2 · Areas", 120),
     `? Choose areas ${CHECKBOX_HELP}`,
-    " » ○ API",
+    "   ○ API",
     "   ○ UI",
     `   ○ ${OTHER}`,
+    "   ○ None of these",
   ]);
-  input.write(SPACE + DOWN + SPACE);
+  input.write(DOWN + SPACE + DOWN + SPACE);
   await tick();
-  assert.deepEqual(view().rows.slice(-3), ["   ● API", " » ● UI", `   ○ ${OTHER}`]);
+  assert.deepEqual(view().rows.slice(-4, -1), ["   ● API", " » ● UI", `   ○ ${OTHER}`]);
   input.write(ENTER);
   await tick();
   assert.deepEqual(view().rows.slice(panel.length), [
@@ -3487,12 +3781,12 @@ async function aSingleSelectShowsDescriptionsAndReturnsTheBareLabel(): Promise<v
     "╰─────────────────────────────────────────╯",
     "",
     rule("Question 1 of 1 · Framework"),
-    "? Which framework? (Use arrow keys)",
-    " » ● React  —  A UI library",
+    `? Which framework? ${MENU_HELP}`,
+    "   ○ React  —  A UI library",
     "   ○ Vue",
     `   ○ ${OTHER}`,
   ]);
-  input.write(DOWN + DOWN + DOWN + ENTER);
+  input.write(DOWN + DOWN + DOWN + DOWN + ENTER);
   assert.deepEqual(await answer, { Framework: "React" });
   assert.deepEqual(view().rows.slice(-1), ["? Which framework? React  —  A UI library"]);
 }
@@ -3520,11 +3814,11 @@ async function otherAndTextQuestionsFillARecordKeyedByHeader(): Promise<void> {
   assert.deepEqual(view().rows.slice(-5), [
     "",
     rule("Question 2 of 3"),
-    "? Pick (Use arrow keys)",
-    " » ● A",
+    `? Pick ${MENU_HELP}`,
+    "   ○ A",
     `   ○ ${OTHER}`,
   ]);
-  input.write(DOWN + ENTER);
+  input.write("other" + ENTER);
   await tick();
   assert.deepEqual(view().rows.slice(-2), [`? Pick ${OTHER}`, "✎ Your answer"]);
   input.write("mine" + ENTER);
@@ -3552,64 +3846,93 @@ async function otherAndTextQuestionsFillARecordKeyedByHeader(): Promise<void> {
   ]);
 }
 
-async function aCheckboxTogglesInvertsAndReturnsChoiceOrder(): Promise<void> {
+async function aCheckboxTicksWhatIsTypedOrMovedToAndReturnsChoiceOrder(): Promise<void> {
   const { input, terminal, view } = setup({ columns: 120 });
-  const ask = (): Promise<unknown> =>
-    terminal.askUser(
-      request({
-        questions: [
-          {
-            question: "Pick",
-            header: "P",
-            options: [{ label: "API", description: "" }, { label: "UI", description: "" }],
-            multiSelect: true,
-          },
-        ],
-      }),
-      toolContext(),
-    );
-  const rows = (): string[] => view().rows.slice(-3);
+  const ask = (...labels: string[]): Promise<unknown> => {
+    const options = labels.map((label) => ({ label }));
+    const questions = parseQuestions([{ question: "Pick", header: "P", options, multi_select: true }]);
+    return terminal.askUser(request({ questions }), toolContext());
+  };
+  const none = "None of these";
+  const rows = async (): Promise<string[]> => (await tick(), view().rows.slice(-5));
 
-  let answer = ask();
-  await tick();
-  input.write(SPACE);
-  await tick();
-  assert.deepEqual(rows(), [" » ● API", "   ○ UI", `   ○ ${OTHER}`]);
-  input.write("a");
-  await tick();
-  assert.deepEqual(rows(), [" » ● API", "   ● UI", `   ● ${OTHER}`]);
-  input.write("a");
-  await tick();
-  assert.deepEqual(rows(), [" » ○ API", "   ○ UI", `   ○ ${OTHER}`]);
-  input.write("i");
-  await tick();
-  assert.deepEqual(rows(), [" » ● API", "   ● UI", `   ● ${OTHER}`]);
-  input.write(SPACE + UP);
-  await tick();
-  assert.deepEqual(rows(), ["   ○ API", "   ● UI", ` » ● ${OTHER}`]);
-  input.write("j" + "k" + ENTER);
+  let answer = ask("API", "UI");
+  // Space ticks what is moved to, and unticks it.
+  input.write(SPACE + DOWN + SPACE);
+  assert.deepEqual(await rows(), [`? Pick ${CHECKBOX_HELP}`, " » ● API", "   ○ UI", `   ○ ${OTHER}`, `   ○ ${none}`]);
+  input.write(SPACE + UP + UP);
+  assert.deepEqual((await rows()).slice(1), ["   ○ API", "   ○ UI", ` » ○ ${OTHER}`, `   ○ ${none}`]);
+  // Letters move to the choice they begin, and Enter ticks it; `a` and `i` are letters too.
+  input.write("u");
+  assert.deepEqual(await rows(), ["? Pick u", "   ○ API", " » ○ UI", `   ○ ${OTHER}`, `   ○ ${none}`]);
+  input.write("i" + ENTER + "other" + SPACE);
+  assert.deepEqual(await rows(), [`? Pick ${CHECKBOX_HELP}`, "   ○ API", "   ● UI", ` » ● ${OTHER}`, `   ○ ${none}`]);
+  input.write(ENTER);
   await tick();
   assert.deepEqual(view().rows.slice(-2), ["? Pick done (2 selections)", "✎ Your answer"]);
   input.write("mine" + ENTER);
   assert.deepEqual(await answer, { P: ["UI", "mine"] });
 
   // Picked in reverse, the answer still follows the choice order, Other's text in its place.
-  answer = ask();
-  await tick();
-  input.write(UP + SPACE + DOWN + SPACE + ENTER + "typed" + ENTER);
+  answer = ask("API", "UI");
+  input.write(UP + UP + SPACE + DOWN + DOWN + SPACE + ENTER + "typed" + ENTER);
   assert.deepEqual(await answer, { P: ["API", "typed"] });
 
-  answer = ask();
+  // A space is a letter while an option goes on with it.
+  answer = ask("no", "no wine");
+  input.write("no wine" + ENTER + ENTER);
+  assert.deepEqual(await answer, { P: ["no wine"] });
   await tick();
-  input.write(DOWN + SPACE + ENTER);
-  assert.deepEqual(await answer, { P: ["UI"] });
-  assert.deepEqual(view().rows.slice(-1), ["? Pick [UI]"]);
+  assert.deepEqual(view().rows.slice(-1), ["? Pick [no wine]"]);
+}
 
-  answer = ask();
+async function aCheckboxNeverAnswersWithWhatIsntTicked(): Promise<void> {
+  const { input, terminal, view } = setup();
+  const ask = (): Promise<unknown> => {
+    const options = [{ label: "Cheese" }, { label: "Olives" }];
+    const questions = parseQuestions([{ question: "Extras?", header: "x", options, multi_select: true }]);
+    return terminal.askUser(request({ questions }), toolContext());
+  };
+  const last = async (): Promise<string> => (await tick(), view().rows.at(-1)!);
+  const unticked = "Nothing is ticked: type a choice, or tick one with <space>";
+  let answer = ask();
+  // However often Enter comes, letters that begin no option aren't an answer, nor is none.
+  input.write("mauve" + ENTER + ENTER + ENTER);
+  assert.equal(await last(), UNSELECTED);
+  input.write(CTRL_U + ENTER + ENTER + ENTER);
+  assert.equal(await last(), unticked);
+  input.write(DOWN + ENTER + ENTER);
+  assert.equal(await last(), unticked);
+  // None has a row of its own.
+  input.write("none" + ENTER);
   await tick();
+  assert.deepEqual(view().rows.slice(-4), ["   ○ Cheese", "   ○ Olives", `   ○ ${OTHER}`, " » ● None of these"]);
   input.write(ENTER);
-  assert.deepEqual(await answer, { P: [] });
-  assert.deepEqual(view().rows.slice(-1), ["? Pick done"]);
+  assert.deepEqual(await answer, { x: [] });
+  await tick();
+  assert.deepEqual(view().rows.slice(-1), ["? Extras? [None of these]"]);
+
+  // It goes with no other, whichever is ticked last.
+  answer = ask();
+  input.write("cheese" + ENTER + "olives" + ENTER + "none" + ENTER);
+  await tick();
+  assert.deepEqual(view().rows.slice(-4), ["   ○ Cheese", "   ○ Olives", `   ○ ${OTHER}`, " » ● None of these"]);
+  input.write("cheese" + ENTER);
+  await tick();
+  assert.deepEqual(view().rows.slice(-4), [" » ● Cheese", "   ○ Olives", `   ○ ${OTHER}`, "   ○ None of these"]);
+  input.write(ENTER);
+  assert.deepEqual(await answer, { x: ["Cheese"] });
+
+  // An option of that name is an option, and the row has another.
+  for (const [keys, value] of [["none of these" + ENTER, ["None of these"]], [UP + SPACE, []]] as const) {
+    const options = [{ label: "None of these" }];
+    const questions = parseQuestions([{ question: "Which?", header: "x", options, multi_select: true }]);
+    const answer = terminal.askUser(request({ questions }), toolContext());
+    input.write(keys);
+    assert.equal(await last(), `   ○ None of these (leave empty)`.replace("   ○", value.length === 0 ? " » ●" : "   ○"));
+    input.write(ENTER);
+    assert.deepEqual(await answer, { x: value });
+  }
 }
 
 async function ctrlQInterruptsACheckbox(): Promise<void> {
@@ -3635,8 +3958,8 @@ async function optionsAreOneSelectWithOtherAndNoPanel(): Promise<void> {
   const { input, output, terminal, view } = setup();
   let answer = terminal.askUser(request({ question: "Which?", options: ["A", "B"] }), toolContext());
   await tick();
-  assert.deepEqual(view().rows, ["? Which? (Use arrow keys)", " » ● A", "   ○ B", `   ○ ${OTHER}`]);
-  input.write(DOWN + ENTER);
+  assert.deepEqual(view().rows, [`? Which? ${MENU_HELP}`, "   ○ A", "   ○ B", `   ○ ${OTHER}`]);
+  input.write(DOWN + DOWN + ENTER);
   assert.equal(await answer, "B");
   assert.deepEqual(view().rows, ["? Which? B"]);
   answer = terminal.askUser(request({ question: "Which?", options: ["A", "B"] }), toolContext());
@@ -3645,6 +3968,197 @@ async function optionsAreOneSelectWithOtherAndNoPanel(): Promise<void> {
   assert.deepEqual(view().rows, ["? Which? B", `? Which? ${OTHER}`, "✎ Your answer C"]);
   assert.ok(!output.text.includes("human input"));
   assert.ok(!output.text.includes("Question"));
+}
+
+async function anOptionIsTypedOrMovedToAndAnEnterAlonePicksNone(): Promise<void> {
+  const options = ["red", "blue", "Blue green", "Grey"];
+  const menu = (head: string, marked: number, ...after: string[]): string[] => [
+    `? Which? ${head}`,
+    ...[...options, OTHER].map((title, i) => (i === marked ? ` » ● ${title}` : `   ○ ${title}`)),
+    ...after,
+  ];
+  const { input, terminal, view } = setup();
+  const rows = async (): Promise<string[]> => (await tick(), view().rows);
+  const answer = terminal.askUser(request({ question: "Which?", options }), toolContext());
+  input.write(ENTER);
+  assert.deepEqual(await rows(), menu(MENU_HELP, -1, UNSELECTED));
+  // Letters that begin several options, or none, select nothing.
+  input.write("b");
+  assert.deepEqual(await rows(), menu("b", -1));
+  input.write("lue g");
+  assert.deepEqual(await rows(), menu("blue g", 2));
+  input.write("old" + ENTER);
+  assert.deepEqual(await rows(), menu("blue gold", -1, UNSELECTED));
+  input.write(BACKSPACE.repeat(3));
+  assert.deepEqual(await rows(), menu("blue g", 2));
+  input.write(CTRL_U);
+  assert.deepEqual(await rows(), menu(MENU_HELP, -1));
+  input.write("blue g");
+  await tick();
+  // An arrow key moves from there, and the letters start over.
+  input.write(DOWN);
+  assert.deepEqual(await rows(), menu(MENU_HELP, 3));
+  input.write(SPACE + ENTER);
+  assert.equal(await answer, "Grey");
+
+  for (const [keys, picked, among] of [
+    ["blue" + ENTER, "blue"],
+    ["GREY" + ENTER, "Grey"],
+    ["r" + ENTER, "red"],
+    ["j" + CTRL_U + "red" + ENTER, "red"],
+    [UP + UP + ENTER, "Grey"],
+    ["other" + ENTER + "mauve" + ENTER, "mauve"],
+    // A whole option goes before those it begins, and one in the same case before another.
+    ["yes" + ENTER, "Yes", ["Yes, later", "Yes"]],
+    ["a" + ENTER, "a", ["A", "a"]],
+    // A number isn't the start of a longer one.
+    ["1" + ENTER + CTRL_U + "20" + ENTER, "20", ["10", "20"]],
+    ["1" + ENTER + CTRL_U + "2.5" + ENTER, "2.5", ["1.5", "2.5"]],
+    ["1" + ENTER + CTRL_U + "2," + ENTER, "2,000", ["1,000", "2,000"]],
+    ["1" + ENTER, "1 night", ["10 nights", "1 night"]],
+    ["1" + ENTER, "1. One", ["1. One", "2. Two"]],
+    ["room 1" + ENTER + "2" + ENTER, "Room 12", ["Room 12", "Suite"]],
+    // Two options alike but for the spaces around them are told apart by an arrow key only.
+    ["yes" + ENTER + DOWN + ENTER, " yes", [" yes", "yes "]],
+  ] as [string, string, string[]?][]) {
+    const { input, terminal } = setup();
+    const asked = request({ question: "Which?", options: among ?? options });
+    const answer = terminal.askUser(asked, toolContext());
+    input.write(keys);
+    assert.equal(await answer, picked, JSON.stringify(keys));
+  }
+}
+
+async function anEnterCountsOnceAQuestionHasBeenOnTheScreen(): Promise<void> {
+  const options = [{ label: "red" }, { label: "blue" }];
+  const questions = parseQuestions([{ question: "Which?", header: "x", options, multi_select: true }]);
+  const cases: [Partial<AskUserRequest>, string, string, unknown][] = [
+    [{ question: "Name?" }, "Ann", "? Name? Ann", "Ann"],
+    [{ question: "Which?", options: ["red", "blue"] }, "blue", " » ● blue", "blue"],
+    [{ questions }, "blue" + SPACE, " » ● blue", { x: ["blue"] }],
+  ];
+  // The times of the Enters, and whether the last one answers.
+  const enters: [number[], boolean][] = [
+    // Pressed ahead, or pressed once and too soon.
+    [[0, 0], false],
+    [[749], false],
+    [[750], true],
+    // Held since the last question: it comes again after 0.66 seconds, then 10 times a second.
+    [[0, ...Array.from({ length: 50 }, (_, i) => 660 + i * 100)], false],
+    // Held since a press that came too soon itself.
+    [[300, ...Array.from({ length: 50 }, (_, i) => 960 + i * 100)], false],
+    [[300, ...Array.from({ length: 50 }, (_, i) => 800 + i * 30)], false],
+    // Let go and pressed again.
+    [[660, 760, 1009], false],
+    [[660, 760, 1010], true],
+    // Tapped every 0.3 seconds.
+    [[0, 300, 600], false],
+    [[0, 300, 600, 900], true],
+    [[500, 800], true],
+    // Tapped slowly, the second may be the first one held.
+    [[500, 1100], false],
+    [[500, 1100, 1700], true],
+  ];
+  for (const [asked, keys, shown, answer] of cases) {
+    for (const [times, counts] of enters) {
+      let clock = 0;
+      const { input, terminal, view } = setup({ now: () => clock });
+      // What is typed ahead stays, to be read and changed.
+      input.write(keys);
+      const asking = terminal.askUser(request(asked), toolContext());
+      let answered = false;
+      void asking.then(() => (answered = true));
+      await tick();
+      for (const at of times) {
+        assert.equal(answered, false, `${keys} before ${at}`);
+        clock = at;
+        input.write(ENTER);
+        await tick();
+      }
+      await tick();
+      assert.equal(answered, counts, `${keys} at ${times}`);
+      if (!counts) {
+        assert.ok(view().rows.includes(shown), view().rows.join("\n"));
+        assert.equal(view().rows.at(-1), ENTER_AGAIN);
+        assert.ok(!view().rows.some((row) => row.startsWith("Nothing is")), view().rows.join("\n"));
+        clock += 750;
+        input.write(ENTER);
+      }
+      assert.deepEqual(await asking, answer);
+      assert.ok(!view().rows.includes(ENTER_AGAIN));
+    }
+  }
+  // With nothing selected or ticked an Enter can't answer, so it says what to do at once.
+  const unticked = "Nothing is ticked: type a choice, or tick one with <space>";
+  for (const [asked, keys, hint] of [
+    [{ question: "Which?", options: ["red", "blue"] }, "", UNSELECTED],
+    [{ question: "Which?", options: ["red", "blue"] }, "mauve", UNSELECTED],
+    [{ questions }, "", unticked],
+    [{ questions }, "mauve", UNSELECTED],
+    [{ questions }, DOWN, unticked],
+  ] as [Partial<AskUserRequest>, string, string][]) {
+    let clock = 0;
+    const { input, terminal, view } = setup({ now: () => clock });
+    const asking = terminal.askUser(request(asked), toolContext());
+    input.write(keys + ENTER);
+    await tick();
+    assert.equal(view().rows.at(-1), hint, keys);
+    // A choice named after it needs its own Enter, pressed once the question was read.
+    input.write(CTRL_U + "blue" + ENTER);
+    await tick();
+    assert.equal(view().rows.at(-1), ENTER_AGAIN, keys);
+    clock += 750;
+    input.write(ENTER + ENTER);
+    assert.deepEqual(await asking, "questions" in asked ? { x: ["blue"] } : "blue");
+  }
+  // A key that isn't Enter doesn't make an Enter count sooner, and is never dropped.
+  let clock = 0;
+  const { input, terminal, view } = setup({ now: () => clock });
+  const asking = terminal.askUser(request({ question: "Name?" }), toolContext());
+  input.write("Bo" + ENTER);
+  await tick();
+  clock += 100;
+  input.write("b");
+  await tick();
+  // The hint goes with the next key.
+  assert.deepEqual(view().rows, ["? Name? Bob"]);
+  input.write(ENTER);
+  await tick();
+  assert.deepEqual(view().rows, ["? Name? Bob", ENTER_AGAIN]);
+  clock += 750;
+  // Then an Enter alone is an empty text.
+  input.write(CTRL_U + ENTER);
+  assert.equal(await asking, "");
+}
+
+async function eachQuestionOfASetNeedsItsOwnTimeOnTheScreen(): Promise<void> {
+  let clock = 0;
+  const { input, terminal, view } = setup({ now: () => clock });
+  const questions = parseQuestions([
+    { question: "Pick", header: "p", options: [{ label: "A" }] },
+    { question: "Name?", header: "n" },
+    { question: "Why?", header: "w" },
+  ]);
+  const asking = terminal.askUser(request({ questions }), toolContext());
+  const last = async (): Promise<string> => (await tick(), await tick(), view().rows.at(-1)!);
+  await tick();
+  clock += 750;
+  // The Enter that takes Other is no Enter on the text it asks for, nor is that one on the next question.
+  const asks = async (question: string): Promise<void> => {
+    assert.equal(await last(), ENTER_AGAIN);
+    assert.equal(view().rows.at(-2), question);
+  };
+  input.write("other" + ENTER + "mine" + ENTER);
+  await asks("✎ Your answer mine");
+  clock += 750;
+  input.write(ENTER + ENTER);
+  await asks("? Name?");
+  clock += 750;
+  input.write("Ann" + ENTER);
+  assert.equal(await last(), "? Why?");
+  clock += 750;
+  input.write(ENTER);
+  assert.deepEqual(await asking, { p: "mine", n: "Ann", w: "" });
 }
 
 async function anAskShowsControlCharactersInsteadOfSendingThem(): Promise<void> {
@@ -3661,7 +4175,7 @@ async function anAskShowsControlCharactersInsteadOfSendingThem(): Promise<void> 
     }),
     toolContext(),
   );
-  input.write(ENTER);
+  input.write(DOWN + ENTER);
   // The answer keeps the label and the header as the request wrote them.
   assert.deepEqual(await answer, { "H\x1b[1A": link });
   const text = terminal.askUser(request({ question: "Name\x1b]0;owned\x07?" }), toolContext());
@@ -4010,7 +4524,7 @@ async function ctrlNAndCtrlPMoveInASelectAndACheckbox(): Promise<void> {
   const options = [{ label: "API", description: "" }, { label: "UI", description: "" }];
   const question = { question: "Pick", header: "P", options, multiSelect: true };
   const picked = terminal.askUser(request({ questions: [question] }), toolContext());
-  input.write(CTRL_N + SPACE + CTRL_P + CTRL_P + SPACE + ENTER + "x" + ENTER);
+  input.write(CTRL_N + CTRL_N + SPACE + CTRL_P + CTRL_P + CTRL_P + SPACE + ENTER + "x" + ENTER);
   assert.deepEqual(await picked, { P: ["UI", "x"] });
 }
 
@@ -4023,7 +4537,7 @@ async function aNonTtyTurnStillHasTheExitHook(): Promise<void> {
   assert.equal(added.length, 1);
   added[0]!(0);
   assert.deepEqual(screen(output.text).modes.slice(-2).sort(), ["?2004l", "?25h"]);
-  input.write(ENTER);
+  input.write("a" + ENTER);
   assert.equal(await answer, "a");
   assert.equal(process.listenerCount("exit"), exitHooks);
 }
@@ -4520,6 +5034,16 @@ export const SCENARIOS: Readonly<Record<string, () => Promise<void>>> = {
   "Ctrl-C at readLine keeps the terminal open": ctrlCAtReadLineKeepsTheTerminalOpen,
   "an aborted readLine keeps later keys": anAbortedReadLineKeepsLaterKeys,
   "a non-TTY readLine reads one line per call": aNonTtyReadLineReadsOneLinePerCall,
+  "a piped line is the answer to a question with options": aPipedLineIsTheAnswerToAQuestionWithOptions,
+  "a number is only text once an option starts with one": aNumberIsOnlyTextOnceAnOptionStartsWithOne,
+  "a piped line that used a menu's keys is refused": aPipedLineThatUsedAMenusKeysIsRefused,
+  "a blank piped line is no answer to a question with options": aBlankPipedLineIsNoAnswerToAQuestionWithOptions,
+  "a piped line answers a multi-select with its parts between commas":
+    aPipedLineAnswersAMultiSelectWithItsPartsBetweenCommas,
+  "each question of a piped set reads one line": eachQuestionOfAPipedSetReadsOneLine,
+  "the end of a pipe leaves a question with options unanswered": theEndOfAPipeLeavesAQuestionWithOptionsUnanswered,
+  "a piped line names a choice or ends the terminal with an error": aPipedLineNamesAChoiceOrEndsTheTerminalWithAnError,
+  "a piped line names a picker's choice": aPipedLineNamesAPickersChoice,
   "an aborted readLine returns its draft for the next prompt": anAbortedReadLineReturnsItsDraftForTheNextPrompt,
   "a yielding readLine gives way to a prompt queued behind it":
     aYieldingReadLineGivesWayToAPromptQueuedBehindIt,
@@ -4544,6 +5068,9 @@ export const SCENARIOS: Readonly<Record<string, () => Promise<void>>> = {
   "a prompt during a watch takes the keys, then watching resumes": aPromptDuringWatchTakesTheKeysThenWatchingResumes,
   "watchKeys on a plain or non-TTY terminal does nothing": watchKeysOnAPlainOrNonTtyTerminalDoesNothing,
   "a plain terminal writes no escapes and sets no raw mode": aPlainTerminalWritesNoEscapesAndSetsNoRawMode,
+  "a plain TTY's line answers a question with options, and an Enter alone doesn't":
+    aPlainTtysLineAnswersAQuestionWithOptionsAndAnEnterAloneDoesnt,
+  "a plain TTY's line answers an input's menu": aPlainTtysLineAnswersAnInputsMenu,
   "a plain terminal sets raw mode for a secret prompt": aPlainTerminalSetsRawModeForASecretPrompt,
   "a plain terminal refuses a line before the next one in the same chunk":
     aPlainTerminalRefusesALineBeforeTheNextOneInTheSameChunk,
@@ -4643,7 +5170,7 @@ export const SCENARIOS: Readonly<Record<string, () => Promise<void>>> = {
   "a paste into a picker drops control characters": aPasteIntoAPickerDropsControlCharacters,
   "a picker answers null on Esc or Ctrl-C and stays open":
     aPickerAnswersNullOnEscOrCtrlCAndStaysOpen,
-  "a plain terminal's picker is a numberless choice": aPlainTerminalsPickerIsANumberlessChoice,
+  "a plain terminal's picker is a list": aPlainTerminalsPickerIsAList,
   "equal titles map back by index": equalTitlesMapBackByIndex,
   "a prompt queued while another is raw restores cooked mode": aPromptQueuedWhileAnotherIsRawRestoresCookedMode,
   "concurrent prompts draw one after the other": concurrentPromptsDrawOneAfterTheOther,
@@ -4690,6 +5217,7 @@ export const SCENARIOS: Readonly<Record<string, () => Promise<void>>> = {
   "a Literal tag named null stays the string": aLiteralTagNamedNullStaysTheString,
   "a non-nullable bool or Literal offers no Set null": aNonNullableBoolOrLiteralOffersNoSetNull,
   "a required null-capable select preselects a safe choice": aRequiredNullCapableSelectPreselectsASafeChoice,
+  "a required Literal that may be null preselects nothing": aRequiredLiteralThatMayBeNullPreselectsNothing,
   "a Literal tag that looks like a control is a value": aLiteralTagThatLooksLikeAControlIsAValue,
   "Literal tags are sorted by code point": literalTagsAreSortedByCodePoint,
   "Ctrl-C in a bool select returns null": ctrlCInABoolSelectReturnsNull,
@@ -4706,9 +5234,14 @@ export const SCENARIOS: Readonly<Record<string, () => Promise<void>>> = {
   "a question set shows the panel and a rule per question": aQuestionSetShowsThePanelAndARulePerQuestion,
   "a single select shows descriptions and returns the bare label": aSingleSelectShowsDescriptionsAndReturnsTheBareLabel,
   "Other and text questions fill a record keyed by header": otherAndTextQuestionsFillARecordKeyedByHeader,
-  "a checkbox toggles, inverts and returns choice order": aCheckboxTogglesInvertsAndReturnsChoiceOrder,
+  "a checkbox ticks what is typed or moved to and returns choice order":
+    aCheckboxTicksWhatIsTypedOrMovedToAndReturnsChoiceOrder,
+  "a checkbox never answers with what isn't ticked": aCheckboxNeverAnswersWithWhatIsntTicked,
   "Ctrl-Q interrupts a checkbox": ctrlQInterruptsACheckbox,
   "options are one select with Other and no panel": optionsAreOneSelectWithOtherAndNoPanel,
+  "an option is typed or moved to, and an Enter alone picks none": anOptionIsTypedOrMovedToAndAnEnterAlonePicksNone,
+  "an Enter counts once a question has been on the screen": anEnterCountsOnceAQuestionHasBeenOnTheScreen,
+  "each question of a set needs its own time on the screen": eachQuestionOfASetNeedsItsOwnTimeOnTheScreen,
   "a plain ask is a text prompt": aPlainAskIsATextPrompt,
   "an ask shows control characters instead of sending them": anAskShowsControlCharactersInsteadOfSendingThem,
   "a choice shows control characters and answers the choice as given":

@@ -1341,7 +1341,7 @@ export function checkFieldReads(
     }
     const render = steerRenderSite(level, nodeId, result);
     if (render !== null) {
-      const [where, text, range, roots] = render;
+      const [[where, text, range], roots] = render;
       const error = firstFieldReadError(text, roots, registry, typeFn);
       if (error !== null) throw diagnostics.error(`${where}: ${error.message}`, { range, code: error.code });
     }
@@ -1393,19 +1393,14 @@ function steerRenderSite(
   level: FieldReadLevel,
   nodeId: string,
   result: BuildResult,
-): [where: string, text: string, range: SourceRange | null, roots: ReadRoots] | null {
-  const node = result.node;
-  if (!(node instanceof AgentNode) || node.steerRender === null) return null;
+): [site: LocalSite, roots: ReadRoots] | null {
+  const site = steerRender(nodeId, result);
+  if (site === null) return null;
   const path = directReferencePath(level.flowWiring.get(nodeId)?.get(STEER_INBOX_KEY) ?? null);
   const names = path?.split(".") ?? [];
   if (names.length !== 2 || names[0] !== "input") return null;
   const element = level.narrowing.inputs.get(names[1]!)?.type.element;
   if (element === undefined) return null;
-  const where = `${result.siteName(nodeId, "steer_inbox")} render`;
-  const range =
-    result.fieldRanges.get(siteKey("field", "steer_inbox.render")) ??
-    result.fieldRanges.get(siteKey("field", STEER_INBOX_KEY)) ??
-    result.nodeRange;
   const roots: ReadRoots = {
     contracts: (root) => (root === "event" ? [new ValueContract(element)] : undefined),
     baseContract: (root) => (root === "event" ? new ValueContract(element) : undefined),
@@ -1415,13 +1410,27 @@ function steerRenderSite(
     untyped: (_root, fields) => untypedAt(new ValueContract(element), fields),
     routing: () => null,
   };
-  return [where, node.steerRender, range, roots];
+  return [site, roots];
 }
 
-/** Return each node-local template of a node (its prompts) with its site label and range. */
-function localSites(nodeId: string, result: BuildResult): [where: string, text: string, range: SourceRange | null][] {
+/** One template a node renders over its own names: its site label, text and range. */
+export type LocalSite = readonly [where: string, text: string, range: SourceRange | null];
+
+/** Return an AGENT's `steer_inbox.render:`, else `null`. */
+export function steerRender(nodeId: string, result: BuildResult): LocalSite | null {
   const node = result.node;
-  const sites: [string, string, SourceRange | null][] = [];
+  if (!(node instanceof AgentNode) || node.steerRender === null) return null;
+  const range =
+    result.fieldRanges.get(siteKey("field", "steer_inbox.render")) ??
+    result.fieldRanges.get(siteKey("field", STEER_INBOX_KEY)) ??
+    result.nodeRange;
+  return [`${result.siteName(nodeId, "steer_inbox")} render`, node.steerRender, range];
+}
+
+/** Return each prompt of a node. */
+export function localSites(nodeId: string, result: BuildResult): LocalSite[] {
+  const node = result.node;
+  const sites: LocalSite[] = [];
   if (!(node instanceof AgentNode)) return sites;
   const franges = result.fieldRanges;
   const promptRange = franges.get(siteKey("field", "prompt")) ?? result.nodeRange;

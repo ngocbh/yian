@@ -153,13 +153,11 @@ import { TypeCheckError } from "../../typesys/values.ts";
 import {
   collectConstructorNames,
   collectIsinstanceNames,
-  expressionTrees,
   resolveConstructorType,
   resolveIsinstanceType,
 } from "../helpers/isinstance_types.ts";
 import { nth } from "../helpers/source.ts";
-import { checkConditions, type Condition } from "../validate/conditions.ts";
-import { builtinFieldErrors, constructorErrors, fieldReadErrors } from "../validate/constructors.ts";
+import { checkConditions, type Condition, promptSpans } from "../validate/conditions.ts";
 import { rejectCycles } from "../validate/cycles.ts";
 import { checkCaseHandles } from "../validate/handles.ts";
 import {
@@ -1563,38 +1561,14 @@ function fillTypeTables(
   };
 
   /**
-   * Resolve `names` as `table` does, then reject a constructor call in `source` that can never
-   * succeed whatever the references hold, or a field read on a builtin's result its type can't
-   * have.
-   *
-   * Only for condition sites, each kept in `conditions`: `validateReferences` already checked every
-   * binding's constructor calls and builtin field reads, with the references typed. Every
-   * caller parses its source as a condition. `tree` is the condition as `checkConditions` reads it,
-   * when `source` was rewritten, and `null` for one it doesn't read.
+   * Resolve the `names` of the condition `tree` at `site` as `table` does, and keep it for
+   * `checkConditions`. It keeps none for a `null` tree: a value, or a source that won't parse, which
+   * an earlier pass reports.
    */
-  const checked = (
-    names: TypeNames,
-    source: unknown,
-    site: Omit<Condition, "tree">,
-    tree?: ExprNode | null,
-  ): Map<string, Type> => {
-    const { where, range } = site;
-    const resolvedNames = table(names, where, range);
-    let trees: ExprNode[];
-    try {
-      trees = expressionTrees(source, { condition: true });
-    } catch (error) {
-      // An earlier pass reports a source that won't parse.
-      if (error instanceof ExpressionError) return resolvedNames;
-      throw error;
-    }
-    for (const each of trees) {
-      const problems = names[1].length > 0 ? constructorErrors(each, registry) : [];
-      problems.push(...builtinFieldErrors(each), ...fieldReadErrors(each));
-      if (problems.length > 0) throw diagnostics.error(`${where}: ${problems[0]}`, { range });
-      if (tree !== null) conditions.push({ ...site, tree: tree ?? each });
-    }
-    return resolvedNames;
+  const checked = (names: TypeNames, site: Omit<Condition, "tree">, tree: ExprNode | null): Map<string, Type> => {
+    const types = table(names, site.where, site.range);
+    if (tree !== null) conditions.push({ ...site, tree });
+    return types;
   };
 
   /** The `isinstance` and constructor names `source` uses; earlier passes report a source that won't parse. */
@@ -1613,7 +1587,7 @@ function fillTypeTables(
     const where = `flow assert ${reprText(assertion.display)}`;
     const names = namesIn(assertion.expression, { condition: true });
     const site = { kind: "assert", node: null, where, range: flowAssertionRanges[index] ?? null } as const;
-    checked(names, assertion.expression, site, parseQualified(assertion.expression, flowInputs));
+    checked(names, site, parseQualified(assertion.expression, flowInputs));
   });
 
   for (const [nodeId, node] of nodes) {
@@ -1656,9 +1630,8 @@ function fillTypeTables(
       const where = `node ${reprText(nodeId)} assert ${reprText(expression)}`;
       const range = siteRange(nth(assertRanges, index), fieldRanges, "asserts", nodeRange);
       const names = namesIn(expression, { condition: true });
-      for (const [name, typ] of checked(names, expression, { kind: "assert", node, where, range })) {
-        types.set(name, typ);
-      }
+      const site = { kind: "assert", node, where, range } as const;
+      for (const [name, typ] of checked(names, site, parsedWhen(expression))) types.set(name, typ);
     });
     if (node.kind === NodeKind.START || node.kind === NodeKind.END) {
       // START/END evaluate the lowered flow asserts, whose names were located above.
@@ -1677,10 +1650,8 @@ function fillTypeTables(
         const where = `case node ${reprText(nodeId)} cases[${index}].when`;
         const range = siteRange(nth(whenRanges, index), fieldRanges, "cases", nodeRange);
         const names = namesIn(branch.when, { condition: true });
-        const tree = parsedWhen(searched[index]?.["when"]);
-        for (const [name, typ] of checked(names, branch.when, { kind: "when", node, where, range }, tree)) {
-          types.set(name, typ);
-        }
+        const site = { kind: "when", node, where, range } as const;
+        for (const [name, typ] of checked(names, site, parsedWhen(searched[index]?.["when"]))) types.set(name, typ);
       });
     }
     if (node instanceof LoopNode && typeof node.predicate === "string") {
@@ -1688,9 +1659,8 @@ function fillTypeTables(
       const where = `loop node ${reprText(nodeId)} ${keyword}`;
       const range = siteRange(null, fieldRanges, keyword, nodeRange);
       const names = namesIn(node.predicate, { condition: true });
-      for (const [name, typ] of checked(names, node.predicate, { kind: "predicate", node, where, range })) {
-        types.set(name, typ);
-      }
+      const site = { kind: "predicate", node, where, range } as const;
+      for (const [name, typ] of checked(names, site, parsedWhen(node.predicate))) types.set(name, typ);
     }
     node.types = types;
   }
@@ -3053,9 +3023,9 @@ export function assemble(options: AssembleOptions): ComposedFlow {
     flowId: options.flowId ?? null,
   });
   compiled.flowLlmValueTypes = built.flowLlmValueTypes;
-  checkConditions(compiled, closed.conditions, {
-    narrowing: routed.narrowing,
-    localContracts: checked.localContracts,
+  checkConditions(compiled, [...closed.conditions, ...promptSpans(built.buildResults)], {
+    skips: checked.skips,
+    registry,
     typeFn: ctx.constructorType,
     diagnostics: ctx.diagnostics,
   });

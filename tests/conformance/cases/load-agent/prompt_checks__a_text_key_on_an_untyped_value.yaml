@@ -1,0 +1,23 @@
+# Only a value declared a dict takes a text key, so the error asks for that type.
+kind: load
+flow: |
+  id: p
+  name: p
+  input:
+    opts: !Any
+  nodes:
+    greet:
+      kind: agent
+      input:
+        opts: ${input.opts}
+      prompt: Be ${opts['tone'] :- 'brief'}.
+      output: !str
+  output: ${greet.output}
+expect:
+  load:
+    diagnostics:
+    - code: compose.load
+      message: "node 'greet' prompt: an index takes int, got Literal(tone); to read a dict's key, declare the value as a dict, such as `!dict(str;int)`"
+      frames:
+      - label: flow.yaml
+        range: [10, 13, 10, 43]

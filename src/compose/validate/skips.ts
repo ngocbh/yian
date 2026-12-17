@@ -265,13 +265,14 @@ export class SkipModel {
    * @param producers Node ids. An id outside the level never skips.
    * @param consumer The node that must run. `null` (or an id outside the level) is a consumer
    *   that always runs, such as the flow's END.
-   * @returns `true` when one assignment of CASE choices does so. `false` for an empty set, a
-   *   cyclic level, or when the search hits its bound.
+   * @param onLimit The answer when the search hits its bound (default `false`).
+   * @returns `true` when one assignment of CASE choices does so. `false` for an empty set or a
+   *   cyclic level.
    */
-  maySkipWhileRunning(producers: Iterable<string>, consumer: string | null): boolean {
+  maySkipWhileRunning(producers: Iterable<string>, consumer: string | null, onLimit = false): boolean {
     const targets = new Set(producers);
     if (!this.queryable(targets)) return false;
-    return this.search(targets, consumer !== null && this.known.has(consumer) ? consumer : null, false);
+    return this.search(targets, consumer !== null && this.known.has(consumer) ? consumer : null, onLimit);
   }
 
   /**

@@ -77,7 +77,7 @@ class FlowProducers extends Map<string, OutputContract> {
 }
 
 /** The producer and flow-input contracts of `flow`: `FlowProducers`, and the root START's typed params by name. */
-function flowContracts(flow: Flow): [Map<string, OutputContract>, Map<string, ValueContract>] {
+export function flowContracts(flow: Flow): [Map<string, OutputContract>, Map<string, ValueContract>] {
   const inputs = new Map<string, ValueContract>();
   for (const param of flow.nodes.get(flow.startId)?.params ?? []) {
     if (param.contract !== null) inputs.set(param.name, param.contract);

@@ -1,0 +1,38 @@
+# A subscript of null is null, and so is a `?.` read. So a part that only a null takes loads where the
+# value may be one: an optional input, or the output of a node that a `case` may skip.
+kind: run
+flow: |
+  id: p
+  name: p
+  input:
+    go: !bool
+    limit: !Optional(int)
+  asserts:
+  - x.output != null or x.output['k'] == null
+  - input.limit != null or input.limit[0] == null
+  nodes:
+    pick:
+      kind: case
+      cases:
+      - when: input.go
+        then: x
+      else: e
+    x:
+      kind: code
+      output: !list(int)
+      code: return [1]
+    e:
+      kind: code
+      input:
+        xs: ${x.output :- null}
+      asserts:
+      - (xs[0])?.f == null
+      code: return 'e'
+  output: ${e.output}
+inputs:
+  go: false
+  limit: null
+expect:
+  output:
+    status: succeeded
+    output: e

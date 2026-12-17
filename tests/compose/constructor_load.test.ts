@@ -31,6 +31,9 @@ import {
 } from "../helpers/declarations.ts";
 import { outputTag } from "../helpers/output_tags.ts";
 
+/** What an error adds where a text key is read on a value of unknown kind. */
+const DECLARE = "; to read a dict's key, declare the value as a dict, such as `!dict(str;int)`";
+
 const dir = mkdtempSync(join(tmpdir(), "yian-constructor-load-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const env = hostEnv(dir);
@@ -671,6 +674,14 @@ output: \${c.output | e.output}
   });
 
   test.each([
+    ["a key on what isn't read by name", "${(input.m :- 1)['a']}", "an index takes int, got Literal(a)"],
+    ["an index of another kind", "${input.m[1.5]}", "an index takes int, got float(1.5..1.5)"],
+  ])("declaring a dict wouldn't help with %s, so the error doesn't say it", (_name, binding, problem) => {
+    const text = `id: p\nname: p\ninput: {m: !Any }\nnodes:\n  c: {kind: code, input: {v: "${binding}"}, code: return 1}\noutput: \${c.output}\n`;
+    expect(loadError(() => loadedNodes(text)).message).toEndWith(` from: ${problem}`);
+  });
+
+  test.each([
     ["an untyped node's output", "  x: {kind: code, code: 'return {}'}\n", '${x.output["a"] :- 0}', "Literal(a)"],
     ["a union's field that only one member types as a dict", "", '${input.w.m["k"]}', "Literal(k)"],
   ])("a text index on a reference of unknown type is refused in a binding: %s", (_name, node, binding, label) => {
@@ -688,7 +699,7 @@ ${node}  c: {kind: code, input: {v: '${binding}'}, code: return inputs}
 output: \${c.output}
 `;
     expect(loadError(() => loadedNodes(text)).message).toBe(
-      `flow has expressions that can never succeed:\n  node 'c' input 'v' from: an index takes int, got ${label}`,
+      `flow has expressions that can never succeed:\n  node 'c' input 'v' from: an index takes int, got ${label}${DECLARE}`,
     );
   });
 });
@@ -790,6 +801,32 @@ output: \${c.output}
     }
   });
 
+  test("a dict in one member's record, that another member's lacks, is left to the run", async () => {
+    const reads = (binding: string) => `id: p
+name: p
+typedefs:
+  F: {f: "${D}"}
+  Z: {z: int}
+  P: {is: Literal(p), h: F}
+  Q: {is: Literal(q), h: Z}
+  U: Union(P, Q)
+input: {q: !U }
+nodes:
+  c: {kind: code, input: {x: "${binding}"}, code: return inputs.x}
+output: \${c.output}
+`;
+    const p = { q: { is: "p", h: { f: { a: 1n } } } };
+    expect(await ok(reads("${input.q.h.f['a']}"), p)).toBe(1n);
+    expect(await ok(reads("${1 in input.q.h.f}"), p)).toBe(false);
+    for (const read of ["[0]", "[0:1]"]) expect(() => loadedNodes(reads(`\${input.q.h.f${read}}`))).not.toThrow();
+    for (const [read, problem] of [
+      ["[1.5]", "an index takes int, got float(1.5..1.5)"],
+      ["['a':]", "slice bounds take int, got Literal(a)"],
+    ] as const) {
+      expect(loadError(() => loadedNodes(reads(`\${input.q.h.f${read}}`))).message).toEndWith(` from: ${problem}`);
+    }
+  });
+
   test("and where two branches reach the node, each with the same dict", async () => {
     const text = routed("${input.w.m['a']}", { A: D, B: D, C: null }, ["a", "b"]);
     expect(await ok(text, a({ a: 1n }))).toBe(1n);
@@ -831,7 +868,7 @@ output: \${c.output}
     expect(await ok(routed("${input.w.m['a']}", types), a({ a: 1n }))).toBe(1n);
     for (const to of [["b"], ["a", "b"]]) {
       expect(loadError(() => loadedNodes(routed("${input.w.m['a']}", types, to))).message).toBe(
-        `${from}an index takes int, got Literal(a)`,
+        `${from}an index takes int, got Literal(a)${DECLARE}`,
       );
       expect(await ok(routed("${input.w.m[0]}", types, to), { w: { kind: "b", m: [5n] } })).toBe(5n);
     }
@@ -876,14 +913,11 @@ describe("a builtin argument of a kind the builtin never takes is a load error",
     expect(error.message).toBe("case node 'route' cases[0].when: upper() takes str, got int(5..5)");
   });
 
-  test("in a condition, a text index loads on a dict alone", () => {
-    for (const base of ["d.output", "(d.output if true else 1)"]) {
-      const text = CASE_FLOW.replace("Buy(d.output).conviction > 0.4", `${base}["k"] > 0.4`);
-      const message = "case node 'route' cases[0].when: an index takes int, got Literal(k)";
-      expect(loadError(() => loadedNodes(text)).message).toBe(message);
-      const typed = text.replace(/output: !object/, "output: !dict(str;float)");
-      if (base === "d.output") expect(() => loadedNodes(typed)).not.toThrow();
-    }
+  test("in a condition, a text index on a node's output loads when that is a dict", () => {
+    const text = CASE_FLOW.replace("Buy(d.output).conviction > 0.4", `d.output["k"] > 0.4`);
+    const message = `case node 'route' cases[0].when: an index takes int, got Literal(k)${DECLARE}`;
+    expect(loadError(() => loadedNodes(text)).message).toBe(message);
+    expect(() => loadedNodes(text.replace(/output: !object/, "output: !dict(str;float)"))).not.toThrow();
   });
 });
 

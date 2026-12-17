@@ -153,6 +153,29 @@ test("the run's START gives what the run received, and its END what it gathers a
   expect(values(end, "outputs")).toEqual([["output", '{"line":str,"total":int}', { line: "tea: 12", total: 12n }]]);
 });
 
+test("an input named `output` has its own type, beside the node's output", async () => {
+  const text = `
+id: named
+name: named
+input:
+  output: !int 1
+nodes:
+  c:
+    kind: code
+    input:
+      output: \${input.output}
+    output: !str
+    code: return "x"
+output: \${c.output}
+`;
+  const { log } = await run(text);
+  for (const [id, output] of [["__start__", ['{"output":int}', { output: 1n }]], ["c", ["str", "x"]]] as const) {
+    const view = await nodeView(log, id, 1, { env });
+    expect(values(view, "inputs")).toEqual([["output", "int", 1n]]);
+    expect(values(view, "outputs")).toEqual([["output", ...output]]);
+  }
+});
+
 test("a route: the case it took, its route's time, and no output", async () => {
   const { log } = await run(
     `

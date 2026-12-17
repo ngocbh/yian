@@ -1,0 +1,24 @@
+kind: load
+# A prompt's subscripts are checked as a binding's are.
+flow: |
+  id: p
+  name: p
+  input:
+    names: !list(str)
+  nodes:
+    greet:
+      kind: agent
+      input:
+        names: ${input.names}
+      system_prompt: You greet ${names[0]}.
+      prompt: Say hello to ${names["first"]}.
+      output: !str
+  output: ${greet.output}
+expect:
+  load:
+    diagnostics:
+    - code: compose.load
+      message: "node 'greet' prompt: an index takes int, got Literal(first)"
+      frames:
+      - label: flow.yaml
+        range: [11, 13, 11, 44]

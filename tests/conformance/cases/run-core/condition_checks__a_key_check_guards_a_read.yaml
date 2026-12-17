@@ -1,0 +1,35 @@
+kind: run
+# In a `when:` or an assert, load leaves a read after a subscript to the run, so any check may guard it.
+flow: |
+  id: p
+  name: p
+  typedefs:
+    Order: {qty: int}
+  input:
+    by_day: !dict(str;Order)
+  nodes:
+    route:
+      kind: case
+      cases:
+      - when: "'tue' in input.by_day and input.by_day['tue'].qty > 1"
+        then: many
+      else: few
+    many:
+      kind: code
+      code: return 'many'
+    few:
+      kind: code
+      input:
+        by_day: ${input.by_day}
+      asserts:
+      - not by_day['tue'] or by_day['tue'].qty > 1
+      - "[by_day[day].qty for day in keys(by_day)] == [2]"
+      - by_day['mon'].qty == 2
+      code: return 'few'
+  output: ${many.output | few.output}
+inputs:
+  by_day: {mon: {qty: 2}}
+expect:
+  output:
+    status: succeeded
+    output: few

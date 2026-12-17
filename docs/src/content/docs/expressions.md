@@ -241,7 +241,16 @@ holds null. These forms handle it:
 | `x != null and x.name == "Ada"` | `true` when `x` isn't null and its name is Ada; `x.name` is read only after the check |
 
 A `.` read is a load error on a value whose type allows null, and right after a node that may
-be skipped, whatever its type: write `x?.name`, or check `x != null` first. A `?.` makes the rest of the chain null too: `${x?.a.b}` is null when `x` is.
+be skipped, whatever its type: write `x?.name`, or check `x != null` first. A `?.` makes the rest
+of the chain null too: `${x?.a.b}` is null when `x` is.
+
+A condition or an agent's prompt may hold a check of its own, so load refuses less there:
+
+- A read after a subscript, such as `xs[0].name`, loads, and fails the run if the value is null.
+- A subscript the value can't take is a load error on a value whose type the flow writes and that
+  is never null, such as `r["name"]` for a record input `r`. Any other loads, and the run reports
+  the mistake: `rs[0]["name"]`, or `r["name"]` when `r` may be null. So does a wrong argument where
+  the builtin also takes a null or a list, as in `len(rs[0])`.
 
 The default after `:-` is an expression, so quote text: `${input.when :- "today"}`. A bare
 `today` would read a value named `today`. Defaults also cover a skipped node: in

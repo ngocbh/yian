@@ -140,6 +140,7 @@ import {
 } from "./nodes/agent/messages.ts";
 import { callEnd } from "./nodes/agent/background.ts";
 import { readRunFile, writeRunFile } from "./nodes/agent/context.ts";
+import { OUTPUT_INPUT_KEY } from "./nodes/agent/node.ts";
 import { type BoundGroups, offeredGrants, offeredGroups, withBoundGroups } from "./nodes/agent/servers.ts";
 import { staticPathOf } from "./nodes/ids.ts";
 import {
@@ -4990,7 +4991,8 @@ function boundInputs(node: Node, state: RunState): Pick<NodeView, "inputs" | "mi
     return { inputs: [read(node.itemSourceKey!, list)], missing: null };
   }
   const types = localTypes(state.flow, node);
-  return { inputs: node.dataInputNames().map((name) => read(name, types.get(name) ?? null)), missing: null };
+  const typeOf = (name: string) => types.get(name === "output" ? OUTPUT_INPUT_KEY : name) ?? null;
+  return { inputs: node.dataInputNames().map((name) => read(name, typeOf(name))), missing: null };
 }
 
 /**

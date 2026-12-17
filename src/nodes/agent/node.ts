@@ -125,6 +125,11 @@ import { OutputInvalidError, OutputTruncatedError, typeToSchema } from "./struct
 
 /** The reserved wiring key an agent's `steer_inbox:` rides; it binds to the inbox's name. */
 export const STEER_INBOX_KEY = "__steer_inbox";
+/**
+ * The reserved key `localTypes` holds the type of a node's input named `output` under, for an
+ * agent's prompt: its own `output` is the node's result.
+ */
+export const OUTPUT_INPUT_KEY = "__output";
 
 /** The reserved input beside `__llm_config` that says its provider is a literal of the flow's (`callTimeConfig`). */
 const LITERAL_PROVIDER_KEY = "__literal_provider";
@@ -1415,8 +1420,9 @@ export class AgentNode extends Node {
     if (colliding !== null) throw new YianRangeError(`variable ${reprText(colliding)} collides with an input name`);
     const variables = this.resolveVariables();
     const record = { ...inputs, ...variables } as ValueRecord;
-    // The inputs' declared types, and each variable's contract.
+    // The inputs' declared types, and each variable's contract. A prompt's `output` is an input.
     const types = new Map(localTypes ?? []);
+    types.set("output", types.get(OUTPUT_INPUT_KEY) ?? null);
     for (const variable of this.variables) types.set(variable.name, (variable.contract as ValueContract).type);
     this.renderMemories(record, types, inputs);
     const declared = localDeclared(types);

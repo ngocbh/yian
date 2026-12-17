@@ -33,11 +33,11 @@
  * from its steps, with `PoolCommitRecord` (`runtime/log.ts`) to read the records
  * it returns, and the built-in message value (`Message`, `MessagePart`, `checkMessage`, which reads
  * a decoded `Message` back with its files, `checkConversation`, `ConversationError`,
- * `endedByInterrupt` and `endedUnfinished`, from `nodes/agent/messages.ts`), and `unfinishedMessages`,
- * which gives what an AGENT that failed or was cut off had done as messages for another run. For
- * hosts that show an AGENT's model calls it exports `agentCalls`,
- * which lists a log's calls from its steps, and `agentCall`, which rebuilds one call's request and
- * reads its attempts, reply and tool results, and re-exports `actionText` (`llm/body.ts`), the text
+ * `endedByInterrupt`, `endedUnfinished` and `endedByFailure`, from `nodes/agent/messages.ts`), and
+ * `unfinishedMessages`, which gives what an AGENT that failed or was cut off had done as messages for
+ * another run. For hosts that show an AGENT's model calls it exports `agentCalls`, which lists a log's
+ * calls from its steps, and `agentCall`, which rebuilds one call's request and reads its attempts,
+ * reply and tool results, and re-exports `actionText` (`llm/body.ts`), the text
  * the model read for an `action` part; for hosts that show one node of any kind, `nodeView`,
  * which reads one attempt's kind, status, times, inputs and outputs (`NodeView`, `NodeValue`,
  * `NodeStatus`), and `nodeViews`, which reads many in one replay.
@@ -350,6 +350,7 @@ export {
   checkConversation,
   checkMessage,
   ConversationError,
+  endedByFailure,
   endedByInterrupt,
   endedUnfinished,
   type Message,
@@ -4964,10 +4965,11 @@ export async function nodeViews(
  * each steer it read, each finished reply and each tool result, as its `new_messages` would hold them.
  *
  * Each tool call has a result. One with none in the log says its outcome is unknown, when it started or
- * waits for its answer, or that it never ran. The last message is a `user` one that says the turn failed
- * or was cut off, which `endedUnfinished` knows; an agent an interrupt stopped ends as its `new_messages`
- * would, which `endedByInterrupt` knows. A reply still streaming isn't in the log, so it isn't here, and
- * neither is an agent's structured output, which it hadn't accepted.
+ * waits for its answer, or that it never ran. The last message is a `user` one that says how the turn
+ * ended: that it failed, when the log records a failure of the agent itself (`endedByFailure`), else that it
+ * was cut off; `endedUnfinished` knows both. An agent an interrupt stopped ends as its `new_messages` would,
+ * which `endedByInterrupt` knows. A reply still streaming isn't in the log, so it isn't here, and neither is
+ * an agent's structured output, which it hadn't accepted.
  *
  * It only reads, so a run that can go on still can: cancel it, then read, then start another run with the
  * messages. A call that ran after the read would be in them as not run, and could run twice. The log is
@@ -4976,8 +4978,9 @@ export async function nodeViews(
  * @param log The JSONL run log.
  * @param nodeId The agent, as a run of the flow names it. All its starts count, as each goes on from the one before.
  * @param options As `nodeView`'s.
- * @returns The messages: `[]` when the agent hasn't started, in a LOOP turn or a call that hasn't come too, or
- *   read no steer and got no reply; `null` when it finished, as `nodeViews` then gives its `new_messages`.
+ * @returns The messages: the last one alone when the agent read no steer and got no reply; `[]` when it hasn't
+ *   started, in a LOOP turn or a call that hasn't come too; `null` when it finished, as `nodeViews` then gives
+ *   its `new_messages`.
  * @throws RangeError when no run of the flow has an agent `nodeId`; and `foldRunLog`'s errors.
  *
  * @example
@@ -5002,9 +5005,9 @@ export async function unfinishedMessages(
     const state = replayRunLog(flow, MemoryRunLog.fromRecords(records));
     const node = state.flow.nodes.get(nodeId)!;
     const calls = nodeCalls(state.waits, nodeId).map((call) => callView(state, call));
-    const interrupted = state.waits.interrupts.has(nodeId);
+    const ended = { interrupted: state.waits.interrupts.has(nodeId), failed: last.status === "failed" };
     const steps = stepsWithSteerValues(state, nodeId);
-    return node.rebuildUnfinished(steps, calls, interrupted, localTypes(state.flow, node)).value as unknown as MessageValue[];
+    return node.rebuildUnfinished(steps, calls, ended, localTypes(state.flow, node)).value as unknown as MessageValue[];
   });
 }
 

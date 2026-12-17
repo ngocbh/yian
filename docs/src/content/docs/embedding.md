@@ -12,7 +12,7 @@ runs on disk, move messages and answers into them, and watch what they do. Insta
 | Import | What it's for |
 |---|---|
 | `@ngocbh/yian` | Load and run flows: `loadFlow`, `runFlow`, `advance`; `inputSchema`, `checkInputs`, `signInputs` and its error `SigningRefused`, and `memoryUses` (see [Check inputs before a run](#check-inputs-before-a-run)); the host calls `send`, `withdraw`, `close`, `complete`, `release`, `interrupt`, `cancel`, `pendingCalls` and their errors `DeliveryRefused` and `RunBusyError`; `RebindRefused` (see [Rebind a connection](#rebind-a-connection)); `nodeView`, which reads one node of a run log (see [Inspect runs](#inspect-runs)); the types of the [`beforeToolCall`](#gate-tool-calls) hook (`BeforeToolCall`, `GatedCall`, `GateContext`, `GateDecision`, `GatedSource`, `ToolSource`, `FlowCallScope`); host tools (`tool`, `ToolContext`, `pending`, the tool errors) and `toolGroups` (see [Tool sets](#tool-sets)); memories (`FileMemory`, `VectorDBMemory`, `MemoryBase`, `MemoryBusyError`, `ChangeIdReusedError`); `LoadError`, `Failure`, `Diagnostic`, and `FLOW_TEMPLATE`, the code of a load refused because the flow is a [flow template](/flows/#flow-templates) (`compose.flow_template`); `inspectTemplate`, which lists a flow template's holes (see [Inspect a flow template](#inspect-a-flow-template)); `authoredText` and `escapeAuthorTags` (see [Label speakers for an outside agent](#label-speakers-for-an-outside-agent)) |
-| `@ngocbh/yian/run` | Everything about runs: `runFlow`, `advance`, `inputSchema`, `checkInputs`, `signInputs` and `SigningRefused`, `memoryUses`, the host calls and their errors, `RebindRefused`, `holdNotes` and its `NoteHold`, `cancelBackground` and its `CancelBackgroundOptions`, `disposeBackground`, `backgroundCalls`, `owedNotes`, `endedByInterrupt` (see [Tell whether an interrupt ended a turn](#tell-whether-an-interrupt-ended-a-turn)), `unfinishedMessages` and `endedUnfinished` (see [Carry on an unfinished reply](#carry-on-an-unfinished-reply)), `stepTools` and its `StepTool` and `StepToolSource` (see [List what a flow's steps call](#list-what-a-flows-steps-call)), plus `RunResult`, `runLogPath`, `writeRunMedia`, `copyRunMedia`, `readRunMedia`, `inspectRun`, `loadRecordedFlow`, the types `RunFlowOptions`, `AdvanceOptions`, `BackgroundRunOptions`, `ReleaseOptions`, `MemoryDrift`, `EventHook`, `StreamHook` and the `beforeToolCall` types; for hosts that show runs, `LiveChannel`, `iterRunRecords`, `iterRunRecordsBackwards`, `runRecordAt`, `foldRunLog`, `agentCalls`, `agentCall`, `actionText`, `nodeView`, `nodeViews`, `updateRunIndex` and `readRunIndex`; `takeInboxes`, which reads a wait's `inbox` (one name, or the list a take of several reads) as a list; for runs that start flows of their own, `ChildFlows` and `childFlows`, and the checks they make of labels, `labelRefusal`, `labelsAlike` and `labelClashes` (see [Child flows](#child-flows)) |
+| `@ngocbh/yian/run` | Everything about runs: `runFlow`, `advance`, `inputSchema`, `checkInputs`, `signInputs` and `SigningRefused`, `memoryUses`, the host calls and their errors, `RebindRefused`, `holdNotes` and its `NoteHold`, `cancelBackground` and its `CancelBackgroundOptions`, `disposeBackground`, `backgroundCalls`, `owedNotes`, `endedByInterrupt` (see [Tell whether an interrupt ended a turn](#tell-whether-an-interrupt-ended-a-turn)), `unfinishedMessages`, `endedUnfinished` and `endedByFailure` (see [Carry on an unfinished reply](#carry-on-an-unfinished-reply)), `stepTools` and its `StepTool` and `StepToolSource` (see [List what a flow's steps call](#list-what-a-flows-steps-call)), plus `RunResult`, `runLogPath`, `writeRunMedia`, `copyRunMedia`, `readRunMedia`, `inspectRun`, `loadRecordedFlow`, the types `RunFlowOptions`, `AdvanceOptions`, `BackgroundRunOptions`, `ReleaseOptions`, `MemoryDrift`, `EventHook`, `StreamHook` and the `beforeToolCall` types; for hosts that show runs, `LiveChannel`, `iterRunRecords`, `iterRunRecordsBackwards`, `runRecordAt`, `foldRunLog`, `agentCalls`, `agentCall`, `actionText`, `nodeView`, `nodeViews`, `updateRunIndex` and `readRunIndex`; `takeInboxes`, which reads a wait's `inbox` (one name, or the list a take of several reads) as a list; for runs that start flows of their own, `ChildFlows` and `childFlows`, and the checks they make of labels, `labelRefusal`, `labelsAlike` and `labelClashes` (see [Child flows](#child-flows)) |
 | `@ngocbh/yian/tools` | Tools without the run API: `registerTool`, `registeredTools`, `invokeTool`, `mcpServer` and the `Mcp*` errors, `toolGroups`, `pending`, `isPending`, the ask handler types `AskHandler` and `AskRequest`, and the `beforeToolCall` types |
 | `@ngocbh/yian/skills` | `loadSkills`, `loadSkillDir`, `defaultSkillRoots`, `Skill`, `SkillError` |
 | `@ngocbh/yian/platform` | yian's file lock and SQLite wrapper, for hosts that lock files the same way: `lockFile`, `waitForLock`, `isLocked`, `FileLockError`, `openSqlite`, `sqliteErrorCode`; and `syncFolder`, which makes a folder's new entries durable |
@@ -1185,7 +1185,7 @@ await runFlow(flow, { history: [...history, ...done!], message }, { log: nextLog
 | It gives | The agent | What you do |
 |---|---|---|
 | Messages | Failed, or was cut off | Add them to the history |
-| `[]` | Hadn't started, as in a loop's turn that hasn't come, or had done nothing yet | Go on, if the id is right. A turn number that is too high gives `[]` too, and the next agent would do the work again |
+| `[]` | Hadn't started, as in a loop's turn that hasn't come | Go on, if the id is right. A turn number that is too high gives `[]` too, and the next agent would do the work again |
 | `null` | Finished | Add its `new_messages`, as above, unless your history has them, as a chat's does once the turn ended. Without them, the next agent may do the work again, such as a payment |
 
 Pass the id of the agent whose history you keep, such as `chat#3/reply`, as the run's log or its events
@@ -1201,7 +1201,7 @@ assistant   build({})  deploy({})  notify({})
 tool        build: built
 tool        deploy: The tool call was interrupted; its outcome is unknown. Check its effect before retrying.
 tool        notify: Not run: this turn failed or was cut off first.
-user        [this turn failed or was cut off here]
+user        [this turn was cut off here]
 ```
 
 - The list holds the steers the agent read, with their authors, and each whole reply with its tool
@@ -1210,9 +1210,15 @@ user        [this turn failed or was cut off here]
   `ask_user` does, and as not run if it never started or `beforeToolCall` holds it. One whose flow
   ended, or whose timeout the log records, has the result the agent would have read. A deadline that
   passed while nothing moved the run isn't recorded, so that call reads as unknown.
-- The last message says the turn failed or was cut off. `endedUnfinished(messages)` finds it, and is
-  as exact as [`endedByInterrupt`](#tell-whether-an-interrupt-ended-a-turn). An agent that an
-  interrupt stopped ends with the interrupt's message instead.
+- The last message says how the turn ended: `[this turn failed here]` when the log records the
+  agent's own failure, such as a model call that failed or timed out, a tool that threw or an answer
+  that stayed invalid, else `[this turn was cut off here]`. A turn is cut off when its process dies,
+  you stop or cancel the run, or another node fails. When several agents fail at once, only the first
+  reads as failed.
+- `endedUnfinished(messages)` finds both messages, and `endedByFailure(messages)` only the first.
+  Both are as exact as [`endedByInterrupt`](#tell-whether-an-interrupt-ended-a-turn). An agent that an
+  interrupt stopped ends with the interrupt's message instead, as does one that failed while an
+  interrupt waited for it.
 - It can't hold what the log doesn't: a reply cut off while it streamed, or what a command had
   printed. It leaves out a [structured](/agents/#structured-output) answer the agent hadn't
   accepted.
@@ -1235,6 +1241,12 @@ It takes `nodeView`'s options and replays the log once. It throws a `RangeError`
 no agent of the flow has, such as `chat/reply` without its turn's number, and `foldRunLog`'s errors,
 such as a `LoadError` when the run's flow doesn't load. Then you can't tell what the agent did, so ask
 the person before another run does the work again.
+
+Use `endedByFailure` to count failed turns. A chat may leave out old messages after three in a row,
+as one of them may be the cause, and a restart of your program shouldn't count. A provider that is
+down or refuses the key counts too, though no message caused it. When another node fails before the
+agent starts, such as one that shortens the history, you get `[]`: look at the run's own failure there.
+A message that kills your process each time gives only cuts: to notice that, count the cuts too.
 
 ## Gate tool calls
 

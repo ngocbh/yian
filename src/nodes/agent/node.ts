@@ -739,10 +739,10 @@ export class AgentNode extends Node {
   override rebuildUnfinished(
     steps: readonly ValueRecord[],
     calls: readonly CallView[],
-    interrupted: boolean,
+    ended: { readonly interrupted: boolean; readonly failed: boolean },
     localTypes: ReadonlyMap<string, Type | null> | null = null,
   ): TypedValue {
-    return rebuildUnfinished(steps, { calls, interrupted, renderSteer: this.steerRenderer(localTypes) });
+    return rebuildUnfinished(steps, { calls, ...ended, renderSteer: this.steerRenderer(localTypes) });
   }
 
   /**

@@ -489,10 +489,12 @@ export function checkModelConversation(messages: readonly ConversationMessage[])
 export const INTERRUPTED_MARKER = "[interrupted by the user]";
 
 /**
- * The message that ends what an AGENT that failed, or was cut off, had done (`unfinishedMessages`).
- * `endedUnfinished` must know each text it has ever had, as `endedByInterrupt` must.
+ * The message that ends what an AGENT that failed had done (`unfinishedMessages`), and the one for an
+ * AGENT that was cut off. `endedByFailure` and `endedUnfinished` must know each text they have ever
+ * had, as `endedByInterrupt` must.
  */
-export const UNFINISHED_MARKER = "[this turn failed or was cut off here]";
+export const FAILED_MARKER = "[this turn failed here]";
+export const CUT_OFF_MARKER = "[this turn was cut off here]";
 
 /** Whether `marker`, as yian adds it (`markerMessage`), is the last of `messages`. */
 function endedWith(messages: readonly Message[], marker: string): boolean {
@@ -523,10 +525,20 @@ export function endedByInterrupt(messages: readonly Message[]): boolean {
 /**
  * Whether `messages` end as those `unfinishedMessages` gives of an AGENT that failed or was cut off:
  * the last one is the `user` message yian adds, by its one text and its missing author. It is exact as
- * `endedByInterrupt` is, which knows the end of an AGENT an interrupt stopped.
+ * `endedByInterrupt` is, which knows the end of an AGENT an interrupt stopped. `endedByFailure` tells
+ * the two apart.
  */
 export function endedUnfinished(messages: readonly Message[]): boolean {
-  return endedWith(messages, UNFINISHED_MARKER);
+  return endedByFailure(messages) || endedWith(messages, CUT_OFF_MARKER);
+}
+
+/**
+ * Whether `messages` end as those `unfinishedMessages` gives of an AGENT that failed, by its model, a
+ * tool or its answer. `false` for one that was cut off: its process died, its host stopped or cancelled
+ * the run, or another node failed. It is exact as `endedByInterrupt` is.
+ */
+export function endedByFailure(messages: readonly Message[]): boolean {
+  return endedWith(messages, FAILED_MARKER);
 }
 
 /** A recorded AGENT step and its `n`, its place among the node's steps (numbered from 1). */

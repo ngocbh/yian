@@ -103,6 +103,7 @@ export {
   type DeliveryRefusal,
   DeliveryRefused,
   disposeBackground,
+  endedByFailure,
   endedByInterrupt,
   endedUnfinished,
   type EventHook,

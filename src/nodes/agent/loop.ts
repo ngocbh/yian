@@ -176,6 +176,8 @@ import {
   UNFINISHED_TOOL_RESULT,
 } from "./results.ts";
 import {
+  CUT_OFF_MARKER,
+  FAILED_MARKER,
   foldSteps,
   INTERRUPTED_MARKER,
   markerMessage,
@@ -185,7 +187,6 @@ import {
   type SteerRender,
   steerMessages,
   steerValues,
-  UNFINISHED_MARKER,
 } from "./messages.ts";
 import { keepsSentTools, type StructuredTarget } from "../../llm/structured.ts";
 import { generateStructured, OutputTruncatedError, rebuildStructuredRequests, typeToSchema } from "./structured.ts";
@@ -668,12 +669,12 @@ export async function rebuildStepRequests(
  * @param steps The agent's steps across its starts, each steer step with its values.
  * @param options `calls` are the agent's registered calls; `interrupted` is whether the run holds an
  *   interrupt of the agent, which then ends as an interrupted one does, as once it honored one;
- *   `renderSteer` is the agent's steer render.
- * @returns The `list(Message)` value; empty when the agent read no steer and got no reply.
+ *   `failed` is whether the agent failed, else it was cut off; `renderSteer` is the agent's steer render.
+ * @returns The `list(Message)` value: the note alone when the agent read no steer and got no reply.
  */
 export function rebuildUnfinished(
   steps: readonly ValueRecord[],
-  options: { calls: readonly CallView[]; interrupted: boolean; renderSteer?: SteerRender | null },
+  options: { calls: readonly CallView[]; interrupted: boolean; failed: boolean; renderSteer?: SteerRender | null },
 ): TypedValue {
   const { exchanges, honored } = foldSteps(steps);
   const interrupted = options.interrupted || honored !== null;
@@ -695,8 +696,8 @@ export function rebuildUnfinished(
     }
   }
   const messages = rebuildMessages(kept, null, options.renderSteer ?? null).value as unknown as NewMessage[];
-  if (messages.length === 0) return buildValueAs(newMessagesType(), []);
-  return buildValueAs(newMessagesType(), [...messages, markerMessage(interrupted ? INTERRUPTED_MARKER : UNFINISHED_MARKER)]);
+  const marker = interrupted ? INTERRUPTED_MARKER : options.failed ? FAILED_MARKER : CUT_OFF_MARKER;
+  return buildValueAs(newMessagesType(), [...messages, markerMessage(marker)]);
 }
 
 /** The tool calls of a `model_call` step the agent acts on: none of a failed attempt or a structured reply. */

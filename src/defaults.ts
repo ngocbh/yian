@@ -881,6 +881,15 @@ export function checkRecorded(recorded: Readonly<Record<string, bigint | number>
   if (problems.length > 0) throw new DefaultsMismatchError(problems.join("\n"));
 }
 
+/** Return each variable whose value in effect isn't `then`'s, such as `YIAN_AGENT_RETRIES was 4 and is 2 here`. */
+export function changedFrom(then: Defaults): string[] {
+  const [were, here]: Readonly<Record<string, number>>[] = [then, current()];
+  return ENTRIES.flatMap(({ name, variable }) => {
+    const [was, now] = [were![keyOf(name)], here![keyOf(name)]];
+    return was === now ? [] : [`${variable} was ${was} and is ${now} here`];
+  });
+}
+
 /**
  * Drop this process's values, read `env` and keep the result; for tests and conformance.
  *

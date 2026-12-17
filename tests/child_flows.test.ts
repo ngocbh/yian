@@ -4072,7 +4072,8 @@ output: \${c.output}
 `;
       const env = (name: string) => (name === "YIAN_MAX_VALUE_NESTING" ? "8" : NO_ENV(name));
       const children = childRuns({ env });
-      const { start, asked } = starting({ checked: await flow(CHECKED) });
+      const fitting = await loadFlow(CHECKED.replace(/ \[+1\]+$/m, " []"), { env });
+      const { start, asked } = starting({ checked: await flow(CHECKED), fitting });
       // The owner's own env, which its deliveries take, would let the default through.
       const owner = children.owner({ runId: CHAT, group: "flows", label: "yian-chat", delivery: { env: NO_ENV } });
       const tools = childFlows(owner, { start });
@@ -4095,8 +4096,11 @@ output: \${c.output}
         ),
       );
       expect(asked).toEqual(Array(4).fill("resolve checked"));
-      expect(await call(tools, "start", { flow: "checked", inputs: { n: "2", grid: [] } })).toMatchObject({ run: "r1" });
-      expect(asked.slice(4)).toEqual(["resolve checked", 'approve checked.yaml {"n":"2","grid":[]}']);
+      // With inputs that fit, the flow itself doesn't load under the children's limit, so its log couldn't be read.
+      expect(await refused({ n: "2", grid: [] })).toStartWith("not started: this flow was loaded under other YIAN_* values");
+      expect(await call(tools, "start", { flow: "fitting", inputs: { n: "2" } })).toMatchObject({ run: "r1" });
+      // No one is asked to approve a start that can't happen.
+      expect(asked.slice(4)).toEqual(["resolve checked", "resolve fitting", 'approve fitting.yaml {"n":"2"}']);
       expect(await settled(children, "r1")).toMatchObject({ status: "succeeded", output: 2n });
     },
     TIMEOUT,

@@ -461,14 +461,15 @@ export class ContractOrigins {
         throw new YianRangeError("contract origin entry path cannot be empty; use default for the root");
       }
       if (!(origin instanceof OriginRef)) throw new YianTypeError("contract origin entry value must be an OriginRef");
-      if (paths.some((seen) => sameItems(seen, path))) {
-        throw new YianRangeError(`duplicate contract origin path: ${valueRepr(path)}`);
-      }
       paths.push(path);
     }
 
-    if (paths.some((path, i) => i > 0 && comparePaths(paths[i - 1]!, path) > 0)) {
-      throw new YianRangeError("contract origin entries must be sorted canonically");
+    // In a sorted list a repeated path follows its twin, so each is compared only with the one before it.
+    // There can be very many: a record that holds another one twice has all its paths twice.
+    for (const [i, path] of paths.entries()) {
+      const order = i === 0 ? -1 : comparePaths(paths[i - 1]!, path);
+      if (order === 0) throw new YianRangeError(`duplicate contract origin path: ${valueRepr(path)}`);
+      if (order > 0) throw new YianRangeError("contract origin entries must be sorted canonically");
     }
     this.default = fallback;
     this.entries = freezeEntries(entries);

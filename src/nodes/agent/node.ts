@@ -722,8 +722,8 @@ export class AgentNode extends Node {
   }
 
   /** Pick the steps of this agent's new messages (see `messageSteps` in `messages.ts`). */
-  override messageSteps(steps: readonly Readonly<JsonObject>[]): number[] {
-    return messageSteps(steps);
+  override messageSteps(steps: readonly Readonly<JsonObject>[], older = false): number[] {
+    return messageSteps(steps, older);
   }
 
   /** Rebuild this agent's new messages (see `rebuildMessages` in `messages.ts`). */

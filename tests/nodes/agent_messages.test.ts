@@ -365,6 +365,13 @@ describe("an AGENT's new messages", () => {
     expect(messageSteps([steps[7]!, failed])).toEqual([]);
   });
 
+  test("an interrupted agent accepted no structured reply: its last one is picked only as an older yian did", () => {
+    const interrupted = { kind: "interrupted", by: 9 } as JsonObject;
+    expect(messageSteps([...steps, interrupted])).toEqual([3, 4, 5, 6, 9]);
+    expect(messageSteps([...steps, interrupted], true)).toEqual([3, 4, 5, 6, 8, 9]);
+    expect(messageSteps(steps, true)).toEqual(messageSteps(steps));
+  });
+
   test("the accepted structured call needs the output value", () => {
     expect(() => rebuildMessages([steps[7]!], null)).toThrow(
       new RangeError("the accepted structured call of an AGENT needs its output value"),

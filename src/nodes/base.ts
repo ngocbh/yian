@@ -1344,9 +1344,11 @@ export abstract class Node {
    * starts, in order), that make up its new messages, ascending. Pure: the reducer calls it on
    * every append and replay.
    *
+   * @param _older Pick as an older yian did where it picked others: the reducer reads a log it
+   *   wrote by that pick.
    * @throws TypeError for a node that doesn't produce messages.
    */
-  messageSteps(_steps: readonly Readonly<JsonObject>[]): number[] {
+  messageSteps(_steps: readonly Readonly<JsonObject>[], _older = false): number[] {
     throw new YianTypeError(`node ${reprText(this.id)} produces no messages`);
   }
 

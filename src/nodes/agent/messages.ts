@@ -582,13 +582,16 @@ function isStructured(purpose: unknown): boolean {
  * Return the `n`s of the AGENT steps its new messages are made of: each chat `model_call` whose
  * reply arrived (a cut one included), every `tool_result`, every `steer` read, the honor of a
  * host interrupt (`interrupted`), and the accepted structured reply (the last `model_call`, when
- * it is a structured call with no error that wasn't cut), in order. Failed attempts, earlier
- * structured calls and steps of any other kind are left out.
+ * it is a structured call with no error that wasn't cut), in order. Failed attempts, refused
+ * structured replies and steps of any other kind are left out. An agent that honored an interrupt
+ * accepted no structured reply, so its last one was refused.
  *
  * @param steps The agent's recorded steps across its starts; step `n` is `steps[n - 1]`.
+ * @param older Pick as an older yian did: an interrupted agent's last structured reply too.
  */
-export function messageSteps(steps: readonly Readonly<JsonObject>[]): number[] {
-  const last = steps.findLastIndex((step) => step["kind"] === "model_call");
+export function messageSteps(steps: readonly Readonly<JsonObject>[], older = false): number[] {
+  const answered = older || !steps.some((step) => step["kind"] === "interrupted");
+  const last = answered ? steps.findLastIndex((step) => step["kind"] === "model_call") : -1;
   const picked: number[] = [];
   steps.forEach((step, index) => {
     const arrived = step["kind"] === "model_call" && !Object.hasOwn(step, "error");
@@ -607,11 +610,12 @@ export function messageSteps(steps: readonly Readonly<JsonObject>[]): number[] {
  * an answer) is left out, so every tool call has a result; so is media held inline, which only a
  * run without a folder keeps. A message left with no parts is left out. The accepted structured
  * call becomes one assistant message holding `output` as JSON text; its recorded reply (an
- * internal output-tool call, or the raw JSON) isn't shown. A `steer` step, which carries the
- * events it read as `values`, adds the user messages `steerMessages` makes of them where it was
- * read: after the previous reply's results, before the next reply. An `interrupted` step adds the
- * user message `INTERRUPTED_MARKER` after the cut reply (kept only when it holds text) and its
- * results.
+ * internal output-tool call, or the raw JSON) isn't shown. The refused one that an older yian
+ * picked becomes one too, holding the interrupted agent's output, `null`. A `steer` step, which
+ * carries the events it read as `values`, adds the user messages `steerMessages` makes of them
+ * where it was read: after the previous reply's results, before the next reply. An `interrupted`
+ * step adds the user message `INTERRUPTED_MARKER` after the cut reply (kept only when it holds
+ * text) and its results.
  *
  * @param output The node's output value, read only for a structured call.
  * @param render The agent's steer render, which steer events render through as the live loop

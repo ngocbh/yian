@@ -9,7 +9,7 @@
  */
 
 import { type OriginRef, reprText } from "../diagnostics.ts";
-import { Node } from "./base.ts";
+import { Node, type StepCall } from "./base.ts";
 import { iterOriginCarrier, type OriginMapper, type Parameter, rewriteOriginCarrier } from "./contracts.ts";
 
 /** A node that runs a child flow: its id, pinned version, baked compiled flow and signature. */
@@ -62,6 +62,13 @@ export abstract class ChildFlowNode extends Node {
   override rewriteLocalOrigins(mapper: OriginMapper, seen: Map<object, object> = new Map()): void {
     super.rewriteLocalOrigins(mapper, seen);
     this.childInputs = this.childInputs.map((parameter) => rewriteOriginCarrier(parameter, mapper, seen));
+  }
+
+  /** Return the flow this node runs, by the name its file gives it. */
+  override stepCall(): StepCall {
+    const { flowId, def } = this;
+    const source = { kind: "flow", flow: def ?? flowId, library: def === null ? null : flowId } as const;
+    return { source, site: null, bodyOf: null };
   }
 
   /** Return the baked child flow, or no child for an unbaked node. */

@@ -76,6 +76,7 @@ import {
 } from "./compile/model.ts";
 import { typeRelation } from "./compile/validation.ts";
 import { ComposedFlow } from "./compose/build/pipeline.ts";
+import { INLINE_FLOW_PREFIX } from "./compose/desugar/inline_bodies.ts";
 import { LoadError } from "./compose/helpers/errors.ts";
 import { filledRoot } from "./compose/host_layer.ts";
 import { CLOSE_MATCH_CUTOFF } from "./compose/helpers/tags.ts";
@@ -264,7 +265,17 @@ import { Skill } from "./skills/catalog.ts";
 import { type BackgroundLabels, builtinSpecs, DEFAULT_PEOPLE, readWait, recordedBackground, toolLabelRefusal, waitSpec } from "./tools/background.ts";
 import { isMcpServer, listingDigest, type McpServer, type MemberGroup, NO_LISTINGS, recordedListing, RunServers } from "./tools/mcp.ts";
 import { ASK, ASK_USER, type BackgroundContext, BUILTIN_TOOL_IDS, type BuiltinToolId, SLEEP, TAKE } from "./tools/context.ts";
-import { type BeforeToolCall, checkGateText, gatedCall, gateFailedText, gateRuling, isToolSource, type ToolSource } from "./tools/gate.ts";
+import {
+  type BeforeToolCall,
+  checkGateText,
+  gatedCall,
+  type GatedCall,
+  gateFailedText,
+  gateRuling,
+  isToolSource,
+  type StepToolSource,
+  type ToolSource,
+} from "./tools/gate.ts";
 import { type FunctionTool, type RecordedTool, recordedTool } from "./tools/function_tools.ts";
 import {
   checkVisibleNames,
@@ -395,6 +406,7 @@ export type {
   GateContext,
   GatedCall,
   GateDecision,
+  StepToolSource,
   ToolSource,
 } from "./tools/gate.ts";
 export { type RebindRefusal, RebindRefused } from "./runtime/rebind.ts";
@@ -5432,23 +5444,164 @@ export function runStartLabel(tool: RunStartTool): string {
  * each up when the run starts. A library's defs are walked too, each node's path under its def.
  */
 export function runStartTools(flow: ComposedFlow | Flow): RunStartTool[] {
-  const nodes = staticNodes(flow);
-  // A library has no nodes; its defs run when a caller's run starts.
-  const library = flow instanceof ComposedFlow ? (flow.library ?? []) : [];
-  for (const [def, child] of library) {
-    for (const [nodePath, node] of staticNodes(child)) nodes.push([`${def}/${nodePath}`, node]);
-  }
   const found: RunStartTool[] = [];
-  for (const [nodePath, node] of nodes) {
-    const call = node.hostToolCall();
-    if (call === null || call.module !== null) continue;
-    if (call.group === null && BUILTIN_TOOL_IDS.has(call.toolId as BuiltinToolId)) continue;
-    const hint = call.hint === null ? null : { what: call.hint.what, name: call.hint.name };
-    const name = writtenTool(call.group, call.toolId, call.site);
-    if (call.bodyOf === null) found.push({ node: nodePath, site: call.site, name, hint });
-    else found.push({ node: nodePath.slice(0, nodePath.lastIndexOf("/")), site: call.bodyOf, name, hint });
+  for (const [nodePath, node] of ownNodes(flow)) {
+    const entry = stepTool(nodePath, node);
+    if (entry?.source.kind !== "run") continue;
+    const { toolId, group, site, hint } = node.hostToolCall()!;
+    const name = writtenTool(group, toolId, site);
+    found.push({ node: entry.node, site: entry.site, name, hint: hint === null ? null : { what: hint.what, name: hint.name } });
   }
   return found;
+}
+
+/**
+ * `flow`'s static nodes by path, as `collectStaticNodes` takes `agentFlows`; for a library, which has
+ * none of its own, its defs', each path under its def.
+ */
+function ownNodes(flow: ComposedFlow | Flow, { agentFlows = true } = {}): [string, Node][] {
+  const found: [string, Node][] = [];
+  collectStaticNodes(flow instanceof ComposedFlow ? flow.compiled : flow, [], found, agentFlows);
+  const library = flow instanceof ComposedFlow ? (flow.library ?? []) : [];
+  for (const [def, child] of library) collectStaticNodes(child.compiled, [def], found, agentFlows);
+  return found;
+}
+
+/** A tool or a flow that a step of a flow calls itself, without a model (`stepTools`). */
+export interface StepTool {
+  /** The step's path: `c/n`, a lifted `call(...)`'s own id, `__call_0`, or the path of the map or loop that calls the tool. */
+  readonly node: string;
+  /** The site of a tool's lifted `call(...)`, `node 'n' input 'x' call(search)`, or that map or loop, `map node 'm'`; else `null`. */
+  readonly site: string | null;
+  /** What the step calls: its kind `run` means that yian can't tell yet (`StepToolSource`). */
+  readonly source: StepToolSource;
+}
+
+/** The options of `stepTools`. */
+export interface StepToolsOptions {
+  /**
+   * Read only the flow that this call of an agent's model runs: the agent's node id, or its path, and
+   * the name the model sees, as `beforeToolCall`'s call holds them, so a hook passes its call.
+   */
+  grant?: Pick<GatedCall, "node" | "tool"> | null;
+  /**
+   * The `tools` given to `runFlow` or `advance`, unchanged since, which tell a host tool from an MCP
+   * server's. No server is opened, and one that a run opened reads as it did before the run. Omitted or
+   * `null`, each such tool stays `run`.
+   */
+  tools?: RunFlowOptions["tools"];
+}
+
+/**
+ * Return what the steps of `flow` call themselves, which `beforeToolCall` never sees, with nothing
+ * run: each tool a TOOL node, a map, a loop or an inline `call(...)` calls, and each flow a `call`,
+ * a map or a loop runs, followed by that flow's own steps. They come in the flow's node order, and a
+ * library's under each def. Steps that may never run are listed too. An empty list means that no step
+ * calls a tool or a flow.
+ *
+ * An entry of the kind `run` is a call yian can't place yet, not one to pass over (`StepToolSource`).
+ *
+ * Two kinds of call aren't listed. What an AGENT grants and the steps of a flow it grants are left
+ * out: the hook is asked about each of its model's calls, and `grant` reads the flow such a call runs.
+ * And yian doesn't read code: a CODE node that imports a module and calls it isn't listed, nor is
+ * what a tool, a memory's too, does when it runs.
+ *
+ * @throws RangeError when `grant` names no AGENT node of the flow, or no flow that it grants.
+ * @throws TypeError or RangeError when `tools` isn't what a run takes, as `runFlow` throws.
+ */
+export function stepTools(flow: ComposedFlow | Flow, { grant = null, tools = null }: StepToolsOptions = {}): StepTool[] {
+  const nodes = grant === null ? ownNodes(flow, { agentFlows: false }) : grantedNodes(flow, grant);
+  const runTools = tools === null ? null : readToolSet(tools);
+  const found: StepTool[] = [];
+  for (const [nodePath, node] of nodes) {
+    const entry = stepTool(nodePath, node);
+    if (entry === null) continue;
+    found.push(entry.source.kind === "run" && runTools !== null ? { ...entry, source: foundSource(entry.source, runTools) } : entry);
+  }
+  return found;
+}
+
+/**
+ * The static nodes of the flow that `grant` names, without those its own agents grant. An id in a flow
+ * built in code, or a library def's name, may hold a `/` or a `#`, so two agents can have one path:
+ * the flows of both are read.
+ *
+ * @throws RangeError when no AGENT node has that path, or none of them grants the flow.
+ */
+function grantedNodes(flow: ComposedFlow | Flow, grant: Pick<GatedCall, "node" | "tool">): [string, Node][] {
+  const agentPath = staticPathOf(grant.node);
+  const agents = ownNodes(flow).filter(([path, node]) => node.kind === NodeKind.AGENT && staticPathOf(path) === agentPath);
+  if (agents.length === 0) throw new YianRangeError(`stepTools: ${reprText(grant.node)} is no agent of this flow`);
+  const granted = agents.flatMap(([path, node]) =>
+    nodeChildren(node).filter(({ segment }) => segment === grant.tool).map((child) => ({ path, child })),
+  );
+  if (granted.length === 0) {
+    throw new YianRangeError(`stepTools: agent ${reprText(grant.node)} grants no flow ${reprText(grant.tool)}`);
+  }
+  const found: [string, Node][] = [];
+  for (const { path, child } of granted) collectStaticNodes(child.flow, childPath([path], child), found, false);
+  return found;
+}
+
+/** The entry of the static node at `nodePath`; `null` when it calls nothing itself, or runs only a body the loader generated. */
+function stepTool(nodePath: string, node: Node): StepTool | null {
+  const call = node.stepCall();
+  if (call === null) return null;
+  const { source, site, bodyOf } = call;
+  if (source.kind === "flow" && source.flow.startsWith(INLINE_FLOW_PREFIX)) return null;
+  // A generated body's node is at `<map path>/<map id>`.
+  return bodyOf === null ? { node: nodePath, site, source } : { node: nodePath.slice(0, -`/${node.id}`.length), site: bodyOf, source };
+}
+
+/** A tool that only the run's `tools` can place. */
+type RunSource = Extract<StepToolSource, { kind: "run" }>;
+
+/** The tool set a run given `tools` starts with, to look names up in: it holds no server and runs no call. */
+function readToolSet(tools: Readonly<Record<string, ToolEntry>>): ToolSet {
+  const { others, servers, members } = splitRunServers(tools, { reading: true });
+  return runToolSet(others, {
+    context: null,
+    modules: [],
+    completesCalls: false,
+    gate: null,
+    servers: new RunServers(servers, "", NO_LISTINGS, members),
+    perStart: null,
+  });
+}
+
+/**
+ * Where `tools` finds the tool that `source` names. A bare name that could be in a second place stays
+ * `source`. Two groups may hold one tool, a set's array too, and a host's rule may name either. And a
+ * name that is also a server's key may mean that server in a resumed run, which reads it as it did at
+ * its start, whatever these `tools` say.
+ */
+function foundSource(source: RunSource, tools: ToolSet): StepToolSource {
+  const found = lookedUp(source, tools);
+  if (source.group !== null || found.kind === "run") return found;
+  const at = found.kind === "mcp" ? found.server : found.group;
+  const [scope, servers] = [tools.scope(), tools.servers!];
+  const mayHold = (group: string) => {
+    if (servers.source(group) === "mcp") return group === source.tool;
+    return scope.group(group)?.includes(source.tool) ?? servers.hostTools(group).some(({ name }) => name === source.tool);
+  };
+  return scope.groupNames().some((group) => group !== at && mayHold(group)) ? source : found;
+}
+
+/** Where run start finds the tool that `source` names in `tools`; `source` itself when it would refuse the name. */
+function lookedUp(source: RunSource, tools: ToolSet): Extract<StepToolSource, { kind: "host" | "mcp" | "run" }> {
+  const { tool } = source;
+  const group = source.group ?? tool;
+  if (tools.perStart(group, source.group === null) !== null) {
+    const servers = tools.servers!;
+    if (servers.source(group) === "mcp") return { kind: "mcp", server: group, tool };
+    return servers.hostTools(group).some(({ name }) => name === tool) ? { kind: "host", group, tool } : source;
+  }
+  try {
+    return tools.sourceOf({ group: source.group, name: tool }) as Extract<ToolSource, { kind: "host" | "mcp" }>;
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return source;
+  }
 }
 
 /**
@@ -5873,12 +6026,13 @@ function memoryInputNames(flow: CompiledFlow): Set<string> {
   return names;
 }
 
-/** Append each node of `graph` under `path`, then its child flows', to `found`. */
-function collectStaticNodes(graph: Flow, path: readonly string[], found: [string, Node][]): void {
+/** Append each node of `graph` under `path`, then its child flows', to `found`; with `agentFlows` false, not the flows an AGENT grants. */
+function collectStaticNodes(graph: Flow, path: readonly string[], found: [string, Node][], agentFlows = true): void {
   for (const [nodeId, node] of graph.nodes) {
     const nodePath = [...path, nodeId];
     found.push([nodePath.join("/"), node]);
-    for (const child of nodeChildren(node)) collectStaticNodes(child.flow, childPath(nodePath, child), found);
+    if (!agentFlows && node.kind === NodeKind.AGENT) continue;
+    for (const child of nodeChildren(node)) collectStaticNodes(child.flow, childPath(nodePath, child), found, agentFlows);
   }
 }
 
@@ -6332,13 +6486,15 @@ function checkRecordable(key: string, tools: readonly FunctionTool[]): void {
  *
  * @param tools The `tools` option of `runFlow`. Anything other than a record is returned as is,
  *   for `ToolSet` to reject.
+ * @param options.reading Whether no run takes `tools`, so a server that a run opened counts as
+ *   unopened instead of being refused.
  * @returns `tools` without its unopened `McpServer` entries, and those servers by key, in key
  *   order; and each tool set's groups, with whether each is its key's holder: no top-level entry
  *   and no earlier set's member has its key. One server may sit under several keys.
  * @throws RangeError when a server is open because another run in progress opened it; or what
  *   `toolGroups` throws for a set's members, or `checkRecordable` for its arrays.
  */
-function splitRunServers(tools: Readonly<Record<string, ToolEntry>> | null): SplitTools {
+function splitRunServers(tools: Readonly<Record<string, ToolEntry>> | null, { reading = false } = {}): SplitTools {
   if (!isRecord(tools)) return { others: tools, servers: [], members: [] };
   // No prototype, so a `__proto__` key stays an entry.
   const others: Record<string, ToolEntry> = Object.create(null);
@@ -6352,13 +6508,13 @@ function splitRunServers(tools: Readonly<Record<string, ToolEntry>> | null): Spl
       // Another copy of yian's set is known by its brand, with members this one hasn't checked.
       for (const [member, group] of Object.entries(toolGroups(entry.members).members)) {
         if (!isMcpServer(group)) checkRecordable(member, group);
-        else if (group.openedByRun) throw otherRunError(member, key);
+        else if (group.openedByRun && !reading) throw otherRunError(member, key);
         members.push({ key: member, place: key, group, holder: !held.has(member), hostOpened: isMcpServer(group) && group.isOpen });
         held.add(member);
       }
     } else if (!isMcpServer(entry) || key === "" || RESERVED_TOOL_NAMES.has(key)) {
       others[key] = entry;
-    } else if (entry.isOpen) {
+    } else if (entry.isOpen && !(reading && entry.openedByRun)) {
       if (entry.openedByRun) throw otherRunError(key, null);
       others[key] = entry;
     } else {

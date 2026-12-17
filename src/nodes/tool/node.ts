@@ -37,6 +37,7 @@ import {
   withModelText,
 } from "../../tools/errors.ts";
 import type { FunctionTool } from "../../tools/function_tools.ts";
+import type { StepToolSource } from "../../tools/gate.ts";
 import { type MemoryGrant, visibleToolName } from "../../tools/grants.ts";
 import { groupText, McpSdkMissingError, notOfferedText } from "../../tools/mcp.ts";
 import { checkedToolModule, moduleScope, splitModuleRef, type ToolModuleRef } from "../../tools/modules.ts";
@@ -76,6 +77,7 @@ import {
   type CompleteResult,
   Output,
   Pending,
+  type StepCall,
   storageFault,
 } from "../base.ts";
 import { BindingError, type ReservedReads } from "../binding.ts";
@@ -377,11 +379,11 @@ export class ToolNode extends Node {
    * event's inbox; `null` for a take of one inbox, and for any other tool.
    */
   fromNames: readonly string[] | null = null;
-  /** A lifted `call(...)`'s site, `node 'n' input 'x' call(gret)`, which run start names it by; else `null`. */
+  /** A lifted `call(...)`'s site, `node 'n' input 'x' call(gret)`, which names it to the author; else `null`. */
   readonly site: string | null;
   /**
-   * The map or loop node whose generated body this node is, `map node 'fetch'`, which run start
-   * names it by; else `null`.
+   * The map or loop node whose generated body this node is, `map node 'fetch'`, which names it to
+   * the author; else `null`.
    */
   readonly bodyOf: string | null;
   /**
@@ -486,6 +488,22 @@ export class ToolNode extends Node {
       this.module,
       { site: this.site, bodyOf: this.bodyOf, carriedOutput: this.carriedOutput, hint: this.hint },
     );
+  }
+
+  /** Return the tool this node calls, with its site or the map or loop whose generated body it is. */
+  override stepCall(): StepCall {
+    return { source: this.source(), site: this.site, bodyOf: this.bodyOf };
+  }
+
+  /** Where the tool comes from: `run` for one only the run's tools hold. */
+  private source(): StepToolSource {
+    const { group, name } = this.toolRef;
+    if (this.memoryTool) return { kind: "memory", input: group!, tool: name };
+    if (this.module !== null) {
+      const { alias, ref, path } = this.module;
+      return { kind: "module", alias, ref, export: splitModuleRef(ref).exportName ?? name, path };
+    }
+    return this.builtin === null ? { kind: "run", group, tool: name } : { kind: "builtin", tool: this.builtin };
   }
 
   /** Return the tool module this node calls a tool of, if it names one. */

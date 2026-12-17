@@ -153,6 +153,24 @@ test("a hooked advance that can't move appends nothing, and the run stays ungate
   expect(resumes(log)).toEqual([]);
 });
 
+// Each row: the agent's grant of a tool that the groups `all` and `github` share, the name its model sees, and the group the hook reads.
+test.each([
+  ["delete_repo", "delete_repo", "all"],
+  ["{github: [delete_repo]}", "github_delete_repo", "github"],
+  ["github", "github_delete_repo", "github"],
+])("the hook reads a tool of two groups, granted as %s, by the group the grant names, else the first", async (grant, name, group) => {
+  const flow = await loadFlow(
+    "id: shared\nname: shared\nllm_config: {provider: openai, model: test-model}\n" +
+      `nodes:\n  a: {kind: agent, prompt: go, tools: [${grant}]}\noutput: \${a.output}\n`,
+  );
+  const shared = tool({ name: "delete_repo", description: "Delete.", parameters: { type: "object", properties: {} }, execute: () => "gone" });
+  const models = serving(new ScriptedModel([callReply([name, {}, "c1"]), textReply("done")]));
+  const asked: ToolSource[] = [];
+  const hook: BeforeToolCall = (call) => void asked.push(call.source);
+  await runFlow(flow, {}, gated({ env: NO_ENV, models, tools: { all: [shared], github: [shared] } }, hook));
+  expect(asked).toEqual([{ kind: "host", group, tool: "delete_repo" }]);
+});
+
 test("runFlow and advance each ask the hook their beforeToolCall option holds; a pending() tool's note lands on its pending step", async () => {
   const flow = await loadFlow(`
 id: gated_agent

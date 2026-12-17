@@ -1374,14 +1374,14 @@ export abstract class Node {
    *
    * @param _steps The node's recorded steps across its starts, in order.
    * @param _calls The node's registered calls.
-   * @param _interrupted Whether the run holds an interrupt of the node.
+   * @param _ended Whether the run holds an interrupt of the node, and whether the node failed.
    * @param _localTypes As `rebuildMessages`'.
    * @throws TypeError for a node that doesn't produce messages.
    */
   rebuildUnfinished(
     _steps: readonly ValueRecord[],
     _calls: readonly CallView[],
-    _interrupted: boolean,
+    _ended: { readonly interrupted: boolean; readonly failed: boolean },
     _localTypes: ReadonlyMap<string, Type | null> | null = null,
   ): TypedValue {
     throw new YianTypeError(`node ${reprText(this.id)} produces no messages`);

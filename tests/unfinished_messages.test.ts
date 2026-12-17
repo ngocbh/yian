@@ -1,9 +1,11 @@
 /**
  * `unfinishedMessages`, which gives what an agent that failed or never ended had done so far as
- * messages another run takes, and `endedUnfinished`, which knows the note they end with.
+ * messages another run takes, and `endedUnfinished` and `endedByFailure`, which know the notes they
+ * end with.
  *
  * The first test cuts logs of many shapes at every record and compares the messages of each cut
- * with the `new_messages` a real interrupt leaves there: the same but for the closing texts. Each
+ * with the `new_messages` a real interrupt leaves there: the same, closing note and all, but for the
+ * closing texts. Each
  * is then spliced into a new run's prompt, which starts.
  */
 
@@ -18,6 +20,7 @@ import { ComposedFlow } from "../src/compose/build/pipeline.ts";
 import { LoadError } from "../src/compose/helpers/errors.ts";
 import { loadFlow } from "../src/compose/loader.ts";
 import { withEnv } from "../src/defaults.ts";
+import { ToolCallFinished } from "../src/events.ts";
 import { ProviderError } from "../src/llm/errors.ts";
 import { type ChatModel, EventStream, PartDone, TextDelta } from "../src/llm/events.ts";
 import { Message as ModelMessage, Response, TextPart } from "../src/llm/messages.ts";
@@ -29,6 +32,7 @@ import {
   cancel,
   checkConversation,
   complete,
+  endedByFailure,
   endedByInterrupt,
   endedUnfinished,
   interrupt,
@@ -39,6 +43,7 @@ import {
   pendingCalls,
   release,
   runFlow,
+  type RunFlowOptions,
   send,
   unfinishedMessages,
 } from "../src/run_entry.ts";
@@ -48,7 +53,7 @@ import { tool } from "../src/tools/function_tools.ts";
 import type { GateDecision, GatedCall } from "../src/tools/gate.ts";
 import { readBlocks } from "./docs/doc_blocks.ts";
 import { hostEnv } from "./helpers/mcp_helpers.ts";
-import { callReply, editRecordedFlow, graph, serving, textReply } from "./helpers/run_state_fixtures.ts";
+import { callReply, editRecordedFlow, graph, requiredEndFlow, serving, textReply } from "./helpers/run_state_fixtures.ts";
 
 const root = mkdtempSync(join(tmpdir(), "yian-unfinished-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -58,7 +63,8 @@ const CONFIG = { provider: "openai", model: "test-model" };
 const START = Date.UTC(2026, 11, 16, 10, 0, 0, 0);
 
 /** The texts this adds, spelled out: hosts carry them in the histories of earlier runs. */
-const NOTE = "[this turn failed or was cut off here]";
+const FAILED = "[this turn failed here]";
+const CUT_OFF = "[this turn was cut off here]";
 const NOT_RUN = "Not run: this turn failed or was cut off first.";
 const UNKNOWN = "The tool call was interrupted; its outcome is unknown. Check its effect before retrying.";
 /** The texts an interrupt closes with. */
@@ -69,7 +75,6 @@ const USER_INTERRUPTED = "The user interrupted this tool call; its outcome is un
 
 const said = (role: "user" | "assistant", text: string): Message => ({ role, parts: [{ type: "text", text }] });
 const user = (text: string, author?: string): Message => (author === undefined ? said("user", text) : { ...said("user", text), author });
-const note = user(NOTE);
 
 /** A fresh run folder's log path, holding `lines` when given. */
 function runLog(lines: readonly string[] = []): string {
@@ -117,7 +122,7 @@ const TOOLS = {
       throw new Error("the disk is on fire");
     },
   }),
-  echo: tool({ name: "echo", description: "Say the note.", parameters: { type: "object", properties: {} }, execute: () => NOTE }),
+  echo: tool({ name: "echo", description: "Say the note.", parameters: { type: "object", properties: {} }, execute: () => FAILED }),
   wait: tool({ name: "wait", description: "Wait.", parameters: { type: "object", properties: {} }, execute: () => pending() }),
   build: tool({
     name: "build",
@@ -164,6 +169,33 @@ function truncated(text: string, call: [string, string, string]): Response {
   const { parts } = callReply(call).message;
   return new Response({ message: new ModelMessage({ role: "assistant", parts: [new TextPart(text), ...parts] }), finishReason: "length" });
 }
+
+/** A loop whose turn is an agent and a node beside it. */
+const CHAT_PAIR = `
+id: pair
+name: pair
+llm_config: {provider: openai, model: test-model}
+nodes:
+  chat:
+    kind: loop
+    input: {n: !int 0}
+    times: 3
+    nodes:
+      reply: {kind: agent, tools: [look, wait], prompt: go, output: !str}
+      tidy: {kind: code, output: !int, code: return 1}
+    output: {n: "\${tidy.output}"}
+output: !str done
+`;
+
+/** A flow of two agents, the second not waiting for the first. */
+const TEAM = `defs:
+  team:
+    description: Ask the team.
+    nodes:
+      first: {kind: agent, tools: [look, wait], prompt: go, output: !str}
+      second: {kind: agent, tools: [look, wait], prompt: go, output: !str}
+    output: "\${first.output + second.output}"
+`;
 
 /** Two turns of a chat loop, each a take and then the agent. */
 const CHAT = `
@@ -330,7 +362,7 @@ const STEERS: Record<string, Readonly<Record<number, Message[]>>> = {
   "steers the agent's template renders": { 1: [user("use port 81", "Ann"), user("no name")], 2: [user("and log it")] },
   "turns of a chat loop, with steers": {
     2: [user("use port 81", "Ann"), user("no name")],
-    4: [user(NOTE, "Bob")],
+    4: [user(CUT_OFF, "Bob")],
   },
 };
 
@@ -383,23 +415,25 @@ async function interrupted(log: string, shape: Shape, agent: string): Promise<Me
   return (await agentAt(log, agent)).messages;
 }
 
+/** The note that closes messages, whichever it is. */
+const CLOSED = user("closed");
+
 /**
- * `messages` without the note that closes them, each text that closes a call as `not run` or `unknown`. The
- * agent's structured output is left out too, as only an agent that ended has one: `null` after an interrupt, or the
+ * `messages` with the note that closes them as `CLOSED`, and each text that closes a call as `not run` or `unknown`.
+ * The agent's structured output is left out, as only an agent that ended has one: `null` after an interrupt, or the
  * answer of one that had all of it.
  */
-function withoutClosers(messages: readonly Message[]): Message[] {
-  const last = messages.at(-1);
-  const closed = last !== undefined && last.author == null && [NOTE, INTERRUPTED].includes((last.parts[0] as { text: string }).text);
+function leveled(messages: readonly Message[]): Message[] {
   const kind = (content: string): string => {
     if ([NOT_RUN, SKIPPED, CAPPED].includes(content)) return "not run";
     return [UNKNOWN, USER_INTERRUPTED].includes(content) ? "unknown" : content;
   };
   const part = (each: MessagePart): MessagePart =>
     each.type === "tool_result" && each.is_error ? { ...each, content: kind(each.content) } : each;
-  return (closed ? messages.slice(0, -1) : messages)
-    .filter(({ parts: [first] }) => first?.type !== "text" || !["null", '{"a":1}'].includes(first.text))
-    .map((message) => ({ ...message, parts: message.parts.map(part) }));
+  const kept = messages.filter(({ parts: [first] }) => first?.type !== "text" || !["null", '{"a":1}'].includes(first.text));
+  const closed = ending(kept) !== "nothing";
+  const body = (closed ? kept.slice(0, -1) : kept).map((message) => ({ ...message, parts: message.parts.map(part) }));
+  return closed ? [...body, CLOSED] : body;
 }
 
 /** A run that answers `message` after `history`. */
@@ -424,6 +458,14 @@ async function unfinished(log: string, agent = "reply"): Promise<Message[]> {
   const messages = await unfinishedMessages(log, agent);
   expect(messages).not.toBeNull();
   return messages!;
+}
+
+/** How `messages` end, as the functions a host asks say. */
+function ending(messages: readonly Message[]): string {
+  const [unfinished, failed, interrupted] = [endedUnfinished(messages), endedByFailure(messages), endedByInterrupt(messages)];
+  expect([failed && !unfinished, unfinished && interrupted]).toEqual([false, false]);
+  if (unfinished) return failed ? "failed" : "cut off";
+  return interrupted ? "interrupted" : "nothing";
 }
 
 /** The content of each tool result of `messages`, in order. */
@@ -459,17 +501,19 @@ async function sweep(shape: Shape, lines: readonly string[]): Promise<string[]> 
     expect([messages === null, ended !== null], where).toEqual([status === "succeeded", status === "succeeded"]);
     if (messages === null) continue;
     if (status === "failed") {
-      // The record that fails the agent adds nothing to what it had done.
-      expect(messages, where).toEqual(latest);
+      // The record that fails the agent changes only how its messages end.
+      expect(messages, where).toEqual([...latest.slice(0, -1), user(FAILED)]);
       continue;
     }
     const before = latest;
     latest = messages;
     const real = await interrupted(log, shape, agent);
-    if (real === null) expect(shape.ends, where).toBe("failed");
-    else expect(withoutClosers(messages), where).toEqual(withoutClosers(real));
-    if (messages.length === 0 || isDeepStrictEqual(messages, before)) continue;
-    expect([endedUnfinished(messages), endedByInterrupt(messages)], where).toEqual([true, false]);
+    expect(ending(messages), where).toBe("cut off");
+    const left = real === null ? null : leveled(real);
+    if (left === null) expect(shape.ends, where).toBe("failed");
+    // An interrupt that comes once the whole answer is recorded stops nothing, so it leaves no note.
+    else expect(leveled(messages), where).toEqual(left.at(-1) === CLOSED ? left : [...left, CLOSED]);
+    if (isDeepStrictEqual(messages, before)) continue;
     checkConversation(messages);
     expect(await nextRun(messages), where).toBe(messages.length + 1);
     for (const content of results(messages)) if ([NOT_RUN, UNKNOWN].includes(content)) closes.add(content);
@@ -518,7 +562,7 @@ test("what a model reads of an agent whose tool threw: its work so far, how each
     answered("look", "c1", "saw a"),
     answered("boom", "c2", UNKNOWN, true),
     answered("save", "c3", NOT_RUN, true),
-    note,
+    user(FAILED),
   ]);
 });
 
@@ -547,15 +591,39 @@ test("the docs' example is what an agent gives whose process died in its second 
     return `${(author == null ? role : `${role} (${author})`).padEnd(12)}${texts.join("  ")}\n`;
   });
   const page = readBlocks(readFileSync(new URL("../docs/src/content/docs/embedding.md", import.meta.url), "utf8"), "embedding.md");
-  expect(page.find(({ text }) => text.includes(NOTE))!.text).toBe(shown.join(""));
+  expect(page.find(({ text }) => text.includes(CUT_OFF))!.text).toBe(shown.join(""));
 });
 
-test("an agent that finished no step gives no messages", async () => {
-  const { log, result } = await ran(agentFlow(["save"]), [new ProviderError("auth", "the key is refused")]);
+test("an agent that ended in its first model call gives the note alone, and a program can count it", async () => {
+  const { log, result } = await ran(agentFlow(["save"]), [new ProviderError("bad_request", "the image can't be read")]);
   expect(result.status).toBe("failed");
-  expect(await unfinishedMessages(log, "reply")).toEqual([]);
-  expect(endedUnfinished([])).toBe(false);
+  expect(await unfinishedMessages(log, "reply")).toEqual([user(FAILED)]);
+  const lines = linesOf(log);
+  const started = lines.findIndex((line) => line.includes('"kind":"node_started"') && line.includes('"node_id":"reply"'));
+  expect(await unfinishedMessages(runLog(lines.slice(0, started + 1)), "reply")).toEqual([user(CUT_OFF)]);
+  expect(await unfinishedMessages(runLog(lines.slice(0, started)), "reply")).toEqual([]);
+  expect(ending([])).toBe("nothing");
+  expect(await nextRun([user("look at this", "Ann"), user(FAILED)])).toBe(3);
 });
+
+for (const output of ["Optional(str)", "str"]) {
+  test(`an interrupt in the first model call gives its note alone, as new_messages has it: output ${output}`, async () => {
+    const log = runLog();
+    async function* asking() {
+      await interrupt(log, "box", { env });
+      yield new TextDelta(0, "");
+    }
+    const { provider, model, structuredOutput } = new ScriptedModel([], CONFIG);
+    const models = serving({ provider, model, structuredOutput, stream: () => new EventStream(asking()) });
+    await runFlow(await loadFlow(agentFlow(["save"], { output })), {}, { env, log, models, tools: TOOLS });
+    const lines = linesOf(log);
+    const landed = lines.findIndex((line) => JSON.parse(line).kind === "interrupted");
+    expect(await unfinishedMessages(runLog(lines.slice(0, landed)), "reply")).toEqual([user(CUT_OFF)]);
+    expect(await unfinishedMessages(runLog(lines.slice(0, landed + 1)), "reply")).toEqual([user(INTERRUPTED)]);
+    const ended = output === "str" ? await unfinishedMessages(log, "reply") : (await agentAt(log, "reply")).messages;
+    expect(ended).toEqual([user(INTERRUPTED)]);
+  });
+}
 
 for (const output of ["Optional(str)", "str"]) {
   test(`an agent an interrupt stopped ends as an interrupt ends it, before and after it honors it: output ${output}`, async () => {
@@ -565,7 +633,7 @@ for (const output of ["Optional(str)", "str"]) {
     const messages = await unfinished(log);
     expect(results(messages)).toEqual([USER_INTERRUPTED]);
     expect(messages.at(-1)).toEqual(user(INTERRUPTED));
-    expect([endedByInterrupt(messages), endedUnfinished(messages)]).toEqual([true, false]);
+    expect(ending(messages)).toBe("interrupted");
     const { failure } = await advance({ env, log, models: serving(new ScriptedModel([], CONFIG)), tools: TOOLS });
     // An output that can't be null fails the agent, so nothing but this gives its messages.
     expect(failure?.code ?? null).toBe(output === "str" ? "agent.interrupted" : null);
@@ -638,8 +706,8 @@ test("an agent inside a flow a model called reads by its own id", async () => {
   }
 });
 
-test("no text of a tool, a model or a signed person passes for the closing note", async () => {
-  const { log } = await ran(agentFlow(["echo", "wait"]), [callReply(["echo", {}, "c1"]), callReply(["wait", {}, "c1"])], { 1: [user(NOTE, "Ann")] });
+test("no text of a tool, a model or a signed person passes for a closing note", async () => {
+  const { log } = await ran(agentFlow(["echo", "wait"]), [callReply(["echo", {}, "c1"]), callReply(["wait", {}, "c1"])], { 1: [user(FAILED, "Ann")] });
   const messages = await unfinished(log);
   expect(messages.map(({ role, author }) => [role, author ?? null])).toEqual([
     ["assistant", null],
@@ -650,17 +718,234 @@ test("no text of a tool, a model or a signed person passes for the closing note"
     ["user", null],
   ]);
   // Each end of the list but yian's own.
-  for (let end = 0; end < messages.length; end += 1) expect([end, endedUnfinished(messages.slice(0, end))]).toEqual([end, false]);
-  const ends: [string, Message, boolean][] = [
-    ["the note", note, true],
-    ["a message with no author and the note's text, the one thing that can't be told apart", user(NOTE), true],
-    ["a person's", user(NOTE, "Ann"), false],
-    ["a model's", said("assistant", NOTE), false],
-    ["the note in a longer text", user(`${NOTE} go on`), false],
-    ["the note and a part", { role: "user", parts: [...note.parts, { type: "text", text: "go on" }] }, false],
-    ["an interrupt's", user(INTERRUPTED), false],
-  ];
-  for (const [what, message, ended] of ends) expect([what, endedUnfinished([message])]).toEqual([what, ended]);
+  for (let end = 0; end < messages.length; end += 1) expect([end, ending(messages.slice(0, end))]).toEqual([end, "nothing"]);
+  for (const [note, how] of [[FAILED, "failed"], [CUT_OFF, "cut off"]] as const) {
+    const ends: [string, Message, string][] = [
+      ["the note, which a message with no author and its text can't be told from", user(note), how],
+      ["a person's", user(note, "Ann"), "nothing"],
+      ["a model's", said("assistant", note), "nothing"],
+      ["a tool's", { role: "tool", parts: [{ type: "tool_result", call_id: "c1", name: "echo", content: note }] }, "nothing"],
+      ["the note in a longer text", user(`${note} go on`), "nothing"],
+      ["the note and a part", { role: "user", parts: [...user(note).parts, { type: "text", text: "go on" }] }, "nothing"],
+      ["an interrupt's", user(INTERRUPTED), "interrupted"],
+    ];
+    for (const [what, message, expected] of ends) expect([note, what, ending([message])]).toEqual([note, what, expected]);
+  }
+  // Only the last message counts: a turn that failed, and the cut one after it, read as cut off.
+  expect([ending([user(FAILED), user(CUT_OFF)]), ending([user(CUT_OFF), user(FAILED)])]).toEqual(["cut off", "failed"]);
+});
+
+/** How a run of `flow` left each agent of `agents`, once `after` did what its host does. */
+interface Ending {
+  readonly flow?: string;
+  readonly replies: ConstructorParameters<typeof ScriptedModel>[0];
+  readonly options?: (stop: AbortController) => Partial<RunFlowOptions>;
+  /** The message `runFlow` rejects with; it resolves by default. */
+  readonly rejects?: string;
+  readonly after?: (log: string) => Promise<unknown>;
+  /** Keep the log up to the first line that holds this text, as a crash there would. */
+  readonly cut?: string;
+  readonly flowOf?: (flow: ComposedFlow) => ComposedFlow;
+  readonly agents?: Readonly<Record<string, string>>;
+}
+
+const looks = callReply(look("a", "c1"));
+const waits = callReply(["wait", {}, "c2"]);
+const auth = () => new ProviderError("auth", "the key is refused");
+const STRUCTURED = agentFlow(["look"], { output: "Answer", more: "typedefs:\n  Answer: {a: int}\n" });
+
+/** `reply`, and `nodes` beside it. */
+const beside = (nodes: string) => `
+id: beside
+name: beside
+llm_config: {provider: openai, model: test-model}
+input: {score: !float 0}
+nodes:
+  reply: {kind: agent, tools: [look, wait], prompt: go, output: !str}
+${nodes}`;
+
+const ENDINGS: Record<string, Ending> = {
+  "failed: its model call fails": { replies: [looks, auth()] },
+  "failed: its first model call fails": { replies: [auth()] },
+  "failed: its model can't be made": {
+    replies: [],
+    options: () => ({
+      models: {
+        env,
+        createModel: () => {
+          throw new Error("no such model here");
+        },
+      },
+    }),
+  },
+  "failed: its model call times out, once its retries are spent": {
+    replies: [looks, new ProviderError("timeout", "no reply in 600 s")],
+    options: () => ({ env: hostEnv(root, { YIAN_MODEL_RETRIES: "0" }) }),
+  },
+  "failed: its tool throws": { replies: [looks, callReply(["boom", {}, "c2"])] },
+  "failed: its reply is cut off at the token limit": { replies: [looks, truncated("Let me", ["look", '{"at": "', "c2"])] },
+  "failed: its structured answer is wrong each time": { flow: STRUCTURED, replies: [looks, ...Array.from({ length: 5 }, () => textReply("no"))] },
+  "failed: its answer breaks its assert": {
+    flow: agentFlow(["look"], { output: "str", rest: "    asserts: [\"output != 'no'\"]\n" }),
+    replies: [looks, textReply("no")],
+  },
+  "failed, and its run is cancelled after": { replies: [looks, auth()], after: (log) => cancel(log).catch(() => null) },
+  "cut off: its process dies in its first model call": { replies: [textReply("done")], cut: '"kind":"llm_config"' },
+  "cut off: its process dies as its model streams": { replies: [looks, textReply("done")], cut: '"kind":"tool_result"' },
+  "cut off: its process dies between two tries of a model call": {
+    replies: [looks, new ProviderError("overloaded", "down"), textReply("done")],
+    cut: '"error":{"kind":"overloaded"',
+  },
+  "cut off: its process dies after a wrong structured answer": {
+    flow: STRUCTURED,
+    replies: [looks, textReply("ok"), textReply("no"), textReply('{"a": 1}')],
+    cut: '"text":"no"',
+  },
+  "cut off: its host stops the run, as a deadline of the host's does": {
+    rejects: "too late",
+    flow: agentFlow(["look", "stop"]),
+    replies: [looks, callReply(["stop", {}, "c2"])],
+    options: (stop) => {
+      const ends = tool({
+        name: "stop",
+        description: "Stop the run.",
+        parameters: { type: "object", properties: {} },
+        execute: () => {
+          stop.abort(new DOMException("too late", "TimeoutError"));
+          return "stopped";
+        },
+      });
+      return { signal: stop.signal, tools: { ...TOOLS, stop: ends } };
+    },
+  },
+  "cut off: its host's onEvent throws": {
+    rejects: "the host's screen is gone",
+    replies: [looks, textReply("done")],
+    options: () => ({
+      onEvent: (event) => {
+        if (event instanceof ToolCallFinished) throw new Error("the host's screen is gone");
+      },
+    }),
+  },
+  "cut off: its host cancels the run": { replies: [looks, waits], after: (log) => cancel(log) },
+  "cut off: the node beside it fails": {
+    flow: beside(`  tidy: {kind: code, output: !str, code: "throw new Error('no cloth')"}\noutput: \${tidy.output}\n`),
+    replies: [looks, waits],
+  },
+  "cut off: its run fails, as no node can reach its output": {
+    flow: beside(`  gate:
+    kind: case
+    cases: [{when: "\${input.score >= 1.0}", then: tidy}]
+  tidy: {kind: code, output: !str, code: return "x"}
+output: \${tidy.output}
+`),
+    flowOf: requiredEndFlow,
+    replies: [looks, waits],
+  },
+  "in a map: the item that failed, and the one beside it": {
+    flow: `
+id: mapped
+name: mapped
+llm_config: {provider: openai, model: test-model}
+input: {items: !list(str) [a, b, c]}
+nodes:
+  each:
+    kind: map
+    over: \${input.items}
+    nodes:
+      work: {kind: agent, tools: [look, wait], prompt: go, output: !str}
+    output: \${work.output}
+output: !str done
+`,
+    replies: [looks, waits, looks, auth()],
+    agents: { "each#0/work": "cut off", "each#1/work": "failed", "each#2/work": "nothing" },
+  },
+  "in a loop: a turn's agent that failed, after the turn that answered": {
+    flow: CHAT_PAIR,
+    replies: [textReply("hi"), looks, auth()],
+    agents: { "chat#0/reply": "finished", "chat#1/reply": "failed", "chat#2/reply": "nothing" },
+  },
+  "in a loop: a turn's agent whose neighbour failed": {
+    flow: CHAT_PAIR.replace("return 1", "throw new Error('no cloth')"),
+    replies: [looks, waits],
+    agents: { "chat#0/reply": "cut off" },
+  },
+  "in a called flow": {
+    flow: `
+id: called
+name: called
+llm_config: {provider: openai, model: test-model}
+${TEAM}nodes:
+  ask: {kind: call, call: team}
+output: \${ask.output}
+`,
+    replies: [looks, waits, looks, auth()],
+    agents: { "ask/first": "cut off", "ask/second": "failed" },
+  },
+  "in a flow a model called: its own failure, not its caller's, which goes on": {
+    flow: agentFlow(["look", "team", "wait"], { more: TEAM }),
+    replies: [callReply(["team", {}, "c1"]), looks, waits, looks, auth(), waits],
+    agents: { reply: "cut off", "reply/team#0/first": "cut off", "reply/team#0/second": "failed" },
+  },
+  "in a flow a model called, whose caller fails later": {
+    flow: agentFlow(["look", "team", "wait"], { more: TEAM }),
+    replies: [callReply(["team", {}, "c1"]), looks, waits, looks, auth(), auth()],
+    agents: { reply: "failed", "reply/team#0/first": "cut off", "reply/team#0/second": "failed" },
+  },
+  "an agent whose called flow can't grow the run, which the log records under its name, goes on": {
+    flow: agentFlow(["look", "team", "wait"], { more: TEAM }),
+    replies: [callReply(["team", {}, "c1"]), waits],
+    options: () => ({ env: hostEnv(root, { YIAN_MAX_TOTAL_NODES: "4" }) }),
+    agents: { reply: "cut off" },
+  },
+};
+
+for (const [name, { flow = agentFlow(["look", "wait", "boom"]), agents, ...run }] of Object.entries(ENDINGS)) {
+  test(`how a log ends an agent, ${name}`, async () => {
+    const stop = new AbortController();
+    const options = { env, tools: TOOLS, ...run.options?.(stop) };
+    const loaded = (run.flowOf ?? ((each: ComposedFlow) => each))(await loadFlow(flow, { env: options.env ?? env }));
+    let log = runLog();
+    const models = serving(new ScriptedModel(run.replies, CONFIG));
+    const random = () => 0;
+    // One node at a time, so the replies go to the agents in the order they start.
+    const running = runFlow(loaded, {}, { numWorkers: 1, scheduler: virtualScheduler(START), random, models, log, ...options });
+    expect(await running.then(() => null, (error: Error) => error.message)).toBe(run.rejects ?? null);
+    await run.after?.(log);
+    if (run.cut !== undefined) {
+      const lines = linesOf(log);
+      const at = lines.findIndex((line) => line.includes(run.cut!));
+      expect(at).toBeGreaterThan(0);
+      log = runLog(lines.slice(0, at + 1));
+    }
+    const expected = agents ?? { reply: name.slice(0, name.search(/[:,]/)) };
+    const found: Record<string, string> = {};
+    for (const agent of Object.keys(expected)) {
+      const messages = await unfinishedMessages(log, agent, { flow: run.flowOf === undefined ? null : loaded });
+      found[agent] = messages === null ? "finished" : ending(messages);
+    }
+    expect(found).toEqual(expected);
+  });
+}
+
+test("an agent that failed while an interrupt waited for it ends as the interrupt ends it", async () => {
+  const tools = {
+    ...TOOLS,
+    boom: tool({
+      name: "boom",
+      description: "Throw once interrupted.",
+      parameters: { type: "object", properties: {} },
+      execute: async () => {
+        await interrupt(log, "box", { env });
+        throw new Error("the command was killed");
+      },
+    }),
+  };
+  const log = runLog();
+  const models = serving(new ScriptedModel([looks, callReply(["boom", {}, "c2"])], CONFIG));
+  const { failure } = await runFlow(await loadFlow(agentFlow(["look", "boom"])), {}, { env, log, models, tools });
+  expect([failure?.nodeId, failure?.code]).toEqual(["reply", "node.execute"]);
+  expect(ending(await unfinished(log))).toBe("interrupted");
 });
 
 test("an agent that finished, in a run that failed after it, gives null: its new_messages keep the next run from paying twice", async () => {

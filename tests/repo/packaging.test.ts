@@ -226,6 +226,7 @@ const NAMES: Record<string, string[]> = {
     "endedByInterrupt",
     "unfinishedMessages",
     "endedUnfinished",
+    "endedByFailure",
     "pendingCalls",
     "RunBusyError",
     "DeliveryRefused",

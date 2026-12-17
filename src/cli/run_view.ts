@@ -60,6 +60,7 @@ import { sanitize } from "./sanitize.ts";
 import {
   answerLabel,
   type Draft,
+  ENTER_WAIT_MS,
   enterWait,
   joinDrafts,
   jsonShape,
@@ -378,9 +379,16 @@ type Held = Target & { readonly kind: "held" };
 
 /**
  * A held call being decided: the call as the run's log held it, the box's text and the reason it
- * gives, and whether its card was last drawn whole.
+ * gives, when its card opened (`from`), and whether it was last drawn whole.
  */
-type Deciding = { readonly target: Held; readonly call: PendingCall; readonly text: string; readonly reason: string | null; whole: boolean };
+type Deciding = {
+  readonly target: Held;
+  readonly call: PendingCall;
+  readonly text: string;
+  readonly reason: string | null;
+  readonly from: number;
+  whole: boolean;
+};
 
 /** An open call of the run, and the type its answer must fit (`null` for any). */
 type OpenCall = { readonly call: PendingCall; readonly type: Type | null };
@@ -546,14 +554,14 @@ function heldCard(
  * `Literal`'s tag and an agent's question with options open the chat's question card in place of the
  * box, which Escape closes, bringing the box's text back; on a held call, shows the call on a card in
  * place of the box, as the run's log holds it, and asks: `a` approves it, once the card is drawn
- * whole, and `r` refuses it (`approve`), the box's text as the reason. An Enter answers a question
- * once it has been the one picked for a while (`enterWait`), and what was typed for a target that left
- * goes to the next one only with a second Enter. While the run works, a question or held call picked
- * stays picked, and Enter on it waits for the run to wait. `/close` closes the inbox (`close_inbox`)
- * and `/stop` stops the run (`stop`), each after a `y`, and Escape, while the status drawn is
- * `running` and an inbox is picked, interrupts it (`interrupt`), the lines it takes back returning to
- * the box. Escape otherwise closes the view, pressing nothing. Once the run has ended, the box gives
- * way to a line saying so.
+ * whole and has been up for a while, and `r` refuses it (`approve`), the box's text as the reason. An
+ * Enter answers a question once it has been the one picked for a while (`enterWait`), and what was
+ * typed for a target that left goes to the next one only with a second Enter. While the run works, a
+ * question or held call picked stays picked, and Enter on it waits for the run to wait. `/close`
+ * closes the inbox (`close_inbox`) and `/stop` stops the run (`stop`), each after a `y`, and Escape,
+ * while the status drawn is `running` and an inbox is picked, interrupts it (`interrupt`), the lines
+ * it takes back returning to the box. Escape otherwise closes the view, pressing nothing. Once the
+ * run has ended, the box gives way to a line saying so.
  */
 export class RunView {
   readonly #host: RunViewHost;
@@ -1005,7 +1013,7 @@ export class RunView {
     if (call === null || !call.held) return this.#say({ text: `${oneLine(target.tool)}'s held call is no longer open`, style: "yellow" });
     this.#editor.set("");
     this.#say(null);
-    this.#deciding = { target, call, text, reason: text.trim() === "" ? null : text, whole: false };
+    this.#deciding = { target, call, text, reason: text.trim() === "" ? null : text, from: this.#now(), whole: false };
   }
 
   /**
@@ -1030,15 +1038,15 @@ export class RunView {
   }
 
   /**
-   * A key on a held call's card: `a` approves the call, once the card was drawn whole, and `r`
-   * refuses it; any other key leaves it held, and the text back in the box. A key that came just
-   * after an Escape is the Escape's: it leaves the call held.
+   * A key on a held call's card: `a` approves the call, once the card was drawn whole and has been up
+   * for `ENTER_WAIT_MS`, and `r` refuses it; any other key leaves it held, and the text back in the
+   * box. A key that came just after an Escape is the Escape's: it leaves the call held.
    */
   #decided(key: Key): void {
-    const { target, call, text, reason, whole } = this.#deciding!;
+    const { target, call, text, reason, from, whole } = this.#deciding!;
     const letter = typedLetter(key);
-    // Never from a card cut or not drawn yet: the line under it says why.
-    if (letter === "a" && !whole) return;
+    // Never from a card cut or not drawn yet, as the line under it says, nor by text typed on as it opens.
+    if (letter === "a" && (!whole || this.#now() - from < ENTER_WAIT_MS)) return;
     this.#deciding = null;
     if (letter !== "a" && letter !== "r") return this.#editor.set(text);
     const decision = letter === "a" ? "approve" : "refuse";

@@ -165,12 +165,7 @@ class AnsweringModel implements ChatModel {
   }
 }
 
-/**
- * Wait out the moment a card that opens over the input box drops keys, so a key meant for it
- * counts.
- */
-const pastGrace = () => new Promise((resolve) => setTimeout(resolve, 450));
-/** Wait until the question that just showed has been on the screen long enough for an Enter to answer it. */
+/** Wait until the question or card that just showed has been on the screen long enough for an Enter to count. */
 const readable = () => new Promise((resolve) => setTimeout(resolve, 800));
 
 /** Run `yian chat` in `root`, its log in `tmp`. */
@@ -1146,7 +1141,7 @@ describe("a session on a terminal", () => {
     await until(() => rows().some((line) => line.startsWith(prompt)));
     stdin.write(`run hello for Ada${ENTER}`);
     await until(() => output.text.includes("Run hello.yaml"));
-    await pastGrace();
+    await readable();
     stdin.write(ENTER);
     // The turn ends once the chat has named itself, its spinner gone.
     const ended = () =>
@@ -1194,6 +1189,63 @@ describe("a session on a terminal", () => {
         "> /exit",
         "session ended",
       ]);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a line being typed as an approval opens, or text typed into one, starts nothing",
+    async () => {
+      writeFileSync(join(root, "hello.yaml"), HELLO);
+      const { io, stdin, output, rows } = terminalIo();
+      const start = (id: string) => callReply(["flows_start", { flow: "hello.yaml", inputs: { name: "Ada" } }, id]);
+      const gate = Promise.withResolvers<void>();
+      const script: (ScriptedReply | Promise<ScriptedReply>)[] = [
+        gate.promise.then(() => start("c1")),
+        textReply("Not started."),
+        start("c2"),
+        textReply("Not started either."),
+      ];
+      const requests: Request[] = [];
+      const model = new StepModel((request) => {
+        if (namingRequest(request)) return textReply("A chat");
+        requests.push(request);
+        return script[requests.length - 1] ?? textReply("noted");
+      });
+      const chatting = runChat(io, model, undefined, { ticker: manualClock() });
+      await until(() => rows().includes(HINT));
+      stdin.write(`run hello${ENTER}`);
+      await until(() => rows().some((line) => line.includes("Thinking")));
+      // The box holds a line as the card opens: what is left of the line answers nothing.
+      stdin.write("and say whe");
+      await until(() => rows().some((line) => line.startsWith("│ > and say whe ")));
+      gate.resolve();
+      const bare = ["   Approve", "   Always approve this flow in this chat", "   Reject"];
+      await until(() => rows().includes("? Run hello.yaml (Use arrow keys)"));
+      expect(rows().slice(-3)).toEqual(bare);
+      await readable();
+      stdin.write(`re it ran${ENTER}`);
+      await until(() => rows().at(-1) === "Nothing is selected: move to a choice with the arrow keys");
+      expect(rows().slice(-4, -1)).toEqual(bare);
+      stdin.write(UP + ENTER);
+      await until(() => rows().includes("⏺ Not started.") && rows().some((line) => line.startsWith("│ > and say whe ")));
+      // With nothing typed as it opens, its first choice is selected until a letter comes.
+      stdin.write(`n try again${ENTER}`);
+      await until(() => rows().includes("? Run hello.yaml (Type a choice or use arrow keys)"));
+      expect(rows().slice(-3)).toEqual([" » Approve", ...bare.slice(1)]);
+      await readable();
+      stdin.write(`no, wait${ENTER}`);
+      await until(() => rows().some((line) => line.startsWith("Nothing is selected: type a choice")));
+      expect(rows()).toContain("? Run hello.yaml no, wait");
+      stdin.write(`${CTRL_U}rej${ENTER}`);
+      await until(() => rows().includes("⏺ Not started either."));
+      stdin.write(`/exit${ENTER}`);
+      expect(await chatting).toBe(0);
+      expect(requests[2]!.messages.filter((message) => message.role === "user").at(-1)!.text()).toContain("and say when try again");
+      const results = requests[3]!.messages.filter((message) => message.role === "tool");
+      for (const result of results) expect(JSON.stringify(result.parts)).toContain("rejected");
+      expect(readdirSync(tmp).filter((name) => name.includes("-r1"))).toEqual([]);
+      expect(output.text).not.toContain("status: running");
     },
     TIMEOUT,
   );
@@ -1342,7 +1394,7 @@ describe("the input box while a reply runs", () => {
       await until(() => rows().includes(HINT));
       stdin.write(`start slow${ENTER}`);
       await until(() => output.text.includes("Run slow.yaml"));
-      await pastGrace();
+      await readable();
       stdin.write(ENTER);
       await until(() => rows().includes("⏺ flows_wait(r1, 60)"));
       stdin.write(`never mind${ENTER}`);
@@ -1742,7 +1794,7 @@ describe("a line queued in the input box while a reply runs", () => {
       stdin.write(`use rhymes${ALT_ENTER}`);
       await until(() => rows().includes(queuedRow("use rhymes")));
       stdin.write(`${ENTER}${ENTER}`);
-      await pastGrace();
+      await readable();
       expect(rows()).toContain(queuedRow("use rhymes"));
       expect(chatRecords().some((record) => record instanceof InboxWithdrawnRecord)).toBe(false);
       model.open();
@@ -2071,7 +2123,7 @@ describe("the run list under the input box", () => {
       await until(() => rows().includes(HINT));
       stdin.write(`pick a colour${ENTER}`);
       await until(() => output.text.includes("Run color.yaml"));
-      await pastGrace();
+      await readable();
       stdin.write(ENTER);
       const listed = /^ {2}r1 {2}color\.yaml {2}● asks · \d+s$/;
       // The turn ends once the chat has named itself, its spinner gone.
@@ -2195,7 +2247,7 @@ describe("a run's view while the chat goes on", () => {
       await until(() => rows().includes(HINT));
       stdin.write(`pick a colour${ENTER}`);
       await until(() => output.text.includes("Run color.yaml"));
-      await pastGrace();
+      await readable();
       stdin.write(ENTER);
       await until(idle);
       stdin.write(`write it${ENTER}`);
@@ -2219,13 +2271,13 @@ describe("a run's view while the chat goes on", () => {
       await until(() => rows().at(-1) === "the chat waits on you · ctrl-c to answer");
       expect(rows()[0]).toBe("r1  color.yaml  ● asks");
       stdin.write(CTRL_C);
-      await until(() => rows().includes("? Write blue.yaml (Use arrow keys)"));
+      await until(() => rows().includes("? Write blue.yaml (Type a choice or use arrow keys)"));
       // What the chat drew while the view was up is printed above the card, not after it.
       const shown = rows();
       const call = shown.findIndex((line) => line.startsWith("⏺ write_flow(blue.yaml"));
       expect(call).toBeGreaterThan(-1);
       expect(call).toBeLessThan(shown.findIndex((line) => line.startsWith("╭─ Write blue.yaml")));
-      await pastGrace();
+      await readable();
       stdin.write(ENTER);
       await until(() => rows().includes("⏺ done.") && idle());
       stdin.write(`/exit${ENTER}`);
@@ -2259,7 +2311,7 @@ describe("a run's view while the chat goes on", () => {
       await until(() => rows().includes(HINT));
       stdin.write(`pick a colour${ENTER}`);
       await until(() => output.text.includes("Run color.yaml"));
-      await pastGrace();
+      await readable();
       stdin.write(ENTER);
       await until(() => rows().at(-1)!.includes("● asks") && !thinking());
       stdin.write(`take your time${ENTER}`);
@@ -2303,7 +2355,7 @@ describe("a run's view while the chat goes on", () => {
       await until(() => rows().includes(HINT));
       stdin.write(`start nap${ENTER}`);
       await until(() => output.text.includes("Run nap.yaml"));
-      await pastGrace();
+      await readable();
       stdin.write(ENTER);
       await until(() => rows().at(-1)!.includes("● waits") && !rows().some((line) => line.includes("Thinking")));
       stdin.write(DOWN);
@@ -2460,7 +2512,7 @@ describe("a run's view presses the assistant's tools as the user", () => {
     await until(() => rows().includes(HINT));
     stdin.write(`start ${file}${ENTER}`);
     await until(() => output.text.includes(`Run ${file}`));
-    await pastGrace();
+    await readable();
     stdin.write(ENTER);
     await until(() => started && rows().at(-1)!.includes(listed) && !rows().some((line) => line.includes("Thinking")));
     const open = async () => {

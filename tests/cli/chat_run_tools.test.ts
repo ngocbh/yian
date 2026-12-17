@@ -268,7 +268,7 @@ output: done
       expect(started["seq"]).toBeUndefined();
       expect(requests).toHaveLength(1);
       expect(requests[0]!.title).toBe("Run greet.yaml");
-      expect(requests[0]!.choices).toEqual(["Approve", "Approve this flow for this chat", "Reject"]);
+      expect(requests[0]!.choices).toEqual(["Approve", "Always approve this flow in this chat", "Reject"]);
       expect(requests[0]!.diff).toBeNull();
       expect(requests[0]!.body).toBe(
         'Starts greet.yaml in the background.\ninputs: {"who":"ada"}\nnode kinds: code\n' +
@@ -307,7 +307,7 @@ output: done
   test(
     "a draft approved for this chat starts again unasked until its content changes",
     async () => {
-      const { requests, json } = runTools("Approve this flow for this chat");
+      const { requests, json } = runTools("Always approve this flow in this chat");
       const args = { flow: "greet.yaml", content: GREET, inputs: { who: "ada" } };
       expect(await json("flows_start", args)).toMatchObject({ run: "r1" });
       expect(await json("flows_start", args)).toMatchObject({ run: "r2" });
@@ -488,7 +488,7 @@ output: done
     "approving a flow for this chat skips its later approvals until the file changes",
     async () => {
       writeFileSync(join(root, "greet.yaml"), GREET);
-      const { requests, json } = runTools("Approve this flow for this chat");
+      const { requests, json } = runTools("Always approve this flow in this chat");
       expect(await json("flows_start", { flow: "greet.yaml", inputs: { who: "a" } })).toMatchObject({ run: "r1" });
       expect(await json("flows_start", { flow: "./sub/../greet.yaml", inputs: { who: "b" } })).toMatchObject({ run: "r2" });
       expect(requests).toHaveLength(1);
@@ -521,7 +521,7 @@ output: done
           "output: ${work.output}\nuses: {child: ./child, zed: ./zed, tools: ./tools.ts}\n",
       };
       for (const [name, text] of Object.entries(files)) writeFileSync(join(root, name), text);
-      const { requests, json } = runTools("Approve this flow for this chat");
+      const { requests, json } = runTools("Always approve this flow in this chat");
       const start = () => json("flows_start", { flow: "main.yaml", inputs: {} });
       await start();
       expect(requests[0]!.body).toContain("runs code on this machine (CODE nodes and tool modules; files: kit.ts, lib.ts, low.ts, tools.ts)");
@@ -1631,7 +1631,7 @@ output: \${said.output}
     async () => {
       const { runs, owner, invoke, requests } = authoringTools(
         [callReply(["ask_user", { question: "What for?" }, "b1"])],
-        "Approve this flow for this chat",
+        "Always approve this flow in this chat",
       );
       const names = Object.keys(chatRunTools(host(), runs, owner));
       expect(names).not.toContain("author_flow");

@@ -505,9 +505,17 @@ said so already.
 ### Approvals
 
 A write shows its diff on a card, and a start shows the inputs and what the flow can do; each
-waits for you. "Approve this flow for this chat" lets it start again without asking until the flow
+waits for you. "Always approve this flow in this chat" lets it start again without asking until the flow
 or its code changes. Off a terminal nothing is approved. `report_issue`, `author_flow` and
 `review_flow` start without a card, but anything they write, run or file asks on its own.
+
+A card opens with a choice selected, which Enter takes once the card has been on the screen for 0.75
+seconds; one pressed sooner starts that time again. Text moves to the choice it begins, and one that
+begins none, or several, selects nothing: `no, wait` and Enter approves nothing.
+
+When a card opens over a line you are typing or a row of the run list, or you press any other key in
+its first 0.75 seconds, nothing is selected. Only the arrow keys then choose, and the first one goes to
+the last choice, which rejects. The line stays in the box as it was, and the rest of it is ignored.
 
 `yian chat` has no approval for each tool call: the assistant's MCP calls run without one. To narrow
 what a server offers, give its `mcp.json` entry a `"tools"` list, `{"allow": [...]}` or
@@ -576,7 +584,7 @@ flow does. Once the flow has ended, the view says so in place of the box.
 | Enter on an inbox | Sends the box's text to it. An inbox that can't hold your signed words, such as an `Inbox(str)`, takes only the host's: the view says so and keeps the text |
 | Enter on a question | Answers a `prompt:` ask with the box's text, read by the type in its `output:`, which the box names: a number, `yes` or `no`, a date, or JSON for a list or a record. Text that doesn't fit stays in the box, and the view says why. As in [`yian run`](#answering-questions), Enter counts once the question has been there for 0.75 seconds |
 | Enter on a form (`questions:`), a question that wants a `Literal`, or an agent's question with options | Opens the chat's question card in place of the box. Esc closes it and brings the box's text back. Its menus work as [those of `yian run`](#answering-questions), and it asks again for an answer that doesn't fit |
-| Enter on a held call | Shows the whole call on a card in place of the box: what it acts on, as its tool tells the check, else its arguments, then your reason, the box's text. `a` approves it and `r` refuses it; any other key leaves it held. A card too big for the screen approves nothing, nor does an `a` typed just after Esc or a resize. A host that gates its runs shows held calls here; `yian chat` doesn't |
+| Enter on a held call | Shows the whole call on a card in place of the box: what it acts on, as its tool tells the check, else its arguments, then your reason, the box's text. `a` approves it and `r` refuses it; any other key leaves it held. A card too big for the screen approves nothing, nor does an `a` typed as the card opens, or just after Esc or a resize. A host that gates its runs shows held calls here; `yian chat` doesn't |
 | `/close` | Closes the inbox picked once you press `y`: the flow reads no more from it |
 | `/stop` | Stops the flow once you press `y`: its run ends |
 | Esc while the flow runs | Interrupts it on the inbox picked: takes back your messages it hasn't read, which return to the box, then cuts the steps reading the inbox now. When no step reads it, there is nothing to interrupt |

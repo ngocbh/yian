@@ -790,6 +790,32 @@ describe("a run's view: questions and held calls", () => {
     expect(presses).toEqual([["approve", { run: "r1", call: "t1", decision: "approve" }]]);
   });
 
+  test("text typed on as a held call's card opens doesn't approve it", () => {
+    let clock = 0;
+    const call = heldCall("t1", "shell", { command: "ls" });
+    const status = { ...waiting, held: [{ call: "t1", tool: "shell", arguments: call.arguments }] };
+    const { view, presses, rows } = viewOf(status, [], null, PLAIN, [call], [], () => clock);
+    const type = (text: string) => {
+      for (const char of text) view.key(letter(char));
+    };
+    rows();
+    type("looks good");
+    view.key(ENTER);
+    rows();
+    type("a");
+    clock = 749;
+    type("a");
+    expect(presses).toEqual([]);
+    // The rest of the line goes back to the box, after what it held.
+    type("nd go");
+    expect(rows()).toContain(boxRow("> looks goodd go"));
+    view.key(ENTER);
+    rows();
+    clock += 750;
+    type("a");
+    expect(presses).toEqual([["approve", { run: "r1", call: "t1", decision: "approve", reason: "looks goodd go" }]]);
+  });
+
   test("a refused decision puts its reason back in the box", async () => {
     const failing = () => {
       throw new Error("reason is too long");

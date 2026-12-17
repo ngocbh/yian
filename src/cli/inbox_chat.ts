@@ -1281,7 +1281,7 @@ export async function inboxChat(
       const onKey = (key: "escape" | "interrupt") => (key === "escape" ? escape() : interrupt());
       try {
         // Last: it hands the keys typed since the prompt ended to the turn at once.
-        terminal.watchKeys(keys.signal, onKey, live ? liveKey : null);
+        terminal.watchKeys(keys.signal, onKey, live ? liveKey : null, () => live && editor.inUse());
         return await body();
       } finally {
         // The box stays up as the turn ends, where the prompt coming next draws the same box.

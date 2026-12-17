@@ -611,16 +611,30 @@ async function aYieldingReadLineGivesWayToAPromptQueuedBehindIt(): Promise<void>
   input.write(ENTER);
   assert.deepEqual(await line, { yielded: true, draft: "half" });
   await tick();
-  assert.equal(view().rows.at(-3), "? Write a.yaml (Use arrow keys)");
-  // The next prompt waits behind the approval, which was queued first.
+  const card = ["? Write a.yaml (Use arrow keys)", "   Approve", "   Reject"];
+  assert.deepEqual(view().rows.slice(-4), [...card, REFUSED]);
+  // The next prompt waits behind the approval, which was queued first, and so does another card.
+  const other = terminal.approve(approval());
   const next = terminal.readLine("You:", { initial: "half", yields: true });
-  // Keys just after the card opens are dropped too; once it has been up a while, they count.
+  // Nor does the rest of the line, just after the card opens or once it has been up a while.
   input.write(ENTER);
   await tick();
-  assert.equal(view().rows.at(-3), "? Write a.yaml (Use arrow keys)");
+  assert.deepEqual(view().rows.slice(-4), [...card, REFUSED]);
   clock += 1000;
   input.write(ENTER);
+  await tick();
+  assert.deepEqual(view().rows.slice(-4), [...card, REFUSED]);
+  input.write("a" + ENTER);
+  await tick();
+  assert.deepEqual(view().rows.slice(-4), [...card, REFUSED]);
+  input.write(UP + UP + ENTER);
   assert.equal(await answer, "Approve");
+  await tick();
+  assert.deepEqual(view().rows.slice(-3), card);
+  clock += 1000;
+  // Moves to a row of the box's list, and the Enter to open it, only ever reject.
+  input.write(DOWN + DOWN + ENTER);
+  assert.equal(await other, "Reject");
   await tick();
   input.write(" done" + ENTER);
   assert.deepEqual(await next, { value: "half done" });
@@ -648,8 +662,18 @@ async function aYieldingReadLineGivesWayToAPromptQueuedBehindIt(): Promise<void>
   assert.equal(await ahead, "bo");
   assert.deepEqual(await queued, { yielded: true, draft: "kept" });
   clock += 1000;
-  input.write(ENTER);
+  input.write(UP + UP + UP + ENTER);
   assert.equal(await later, "Approve");
+  // With nothing typed in the line that gives way, Enter alone takes the first choice.
+  const empty = terminal.readLine("You:", { yields: true });
+  await tick();
+  const last = terminal.approve(approval());
+  assert.deepEqual(await empty, { yielded: true, draft: "" });
+  await tick();
+  assert.deepEqual(view().rows.slice(-3), [`? Write a.yaml ${MENU_HELP}`, " » Approve", "   Reject"]);
+  clock += 1000;
+  input.write(ENTER);
+  assert.equal(await last, "Approve");
 }
 
 async function aPromptOpeningWhileTheLiveBoxTakesKeysDropsThemForAWhile(): Promise<void> {
@@ -666,6 +690,7 @@ async function aPromptOpeningWhileTheLiveBoxTakesKeysDropsThemForAWhile(): Promi
       if (action !== null && "value" in action) sent.push(action.value);
       return true;
     },
+    () => editor.inUse(),
   );
   input.write("steer");
   await tick();
@@ -673,20 +698,37 @@ async function aPromptOpeningWhileTheLiveBoxTakesKeysDropsThemForAWhile(): Promi
   // The card opens as the user presses Enter, meant to send the line.
   const answer = terminal.approve(approval());
   await tick();
+  const card = ["? Write a.yaml (Use arrow keys)", "   Approve", "   Reject"];
   input.write(ENTER);
   await tick();
-  assert.equal(view().rows.at(-3), "? Write a.yaml (Use arrow keys)");
-  clock += 1000;
-  input.write(ENTER);
+  assert.deepEqual(view().rows.slice(-4), [...card, REFUSED]);
+  // However late it comes, with or without the rest of the line.
+  for (const keys of [ENTER, "a" + ENTER, "j" + ENTER, PASTE_START + "approve" + PASTE_END + ENTER]) {
+    clock += 1000;
+    input.write(keys);
+    await tick();
+    assert.deepEqual(view().rows.slice(-4), [...card, REFUSED], JSON.stringify(keys));
+  }
+  // The rest of the line undoes a choice moved to, and says so before its Enter.
+  for (const key of ["a", BACKSPACE, LEFT]) {
+    input.write(UP + UP + key);
+    await tick();
+    assert.deepEqual(view().rows.slice(-4), [...card, REFUSED], JSON.stringify(key));
+  }
+  input.write(UP + UP + ENTER);
   assert.equal(await answer, "Approve");
   assert.deepEqual(sent, []);
+  // What was typed before the card is still in the box.
+  assert.equal(editor.text(), "steer");
+  editor.set("");
   // Long after the last key in the box, while it is still up, a card drops keys at first too.
   clock += 1000;
   const later = terminal.approve(approval());
   await tick();
   input.write(ENTER);
   await tick();
-  assert.equal(view().rows.at(-3), "? Write a.yaml (Use arrow keys)");
+  const untouched = [`? Write a.yaml ${MENU_HELP}`, " » Approve", "   Reject", TOO_SOON];
+  assert.deepEqual(view().rows.slice(-4), untouched);
   // Ctrl-C still reaches it, as the reject.
   input.write(CTRL_C);
   assert.equal(await later, "Reject");
@@ -700,11 +742,324 @@ async function aPromptOpeningWhileTheLiveBoxTakesKeysDropsThemForAWhile(): Promi
   input.write(PASTE_START + "ada" + PASTE_END + ENTER);
   assert.equal(await question, "ada");
   watch.abort();
-  // With the box down, a card takes keys at once.
+  // With the box down, an Enter that comes too soon to have read the card is dropped as well.
   const after = terminal.approve(approval());
   await tick();
   input.write(ENTER);
+  await tick();
+  assert.deepEqual(view().rows.slice(-4), untouched);
+  clock += 1000;
+  input.write(ENTER);
   assert.equal(await after, "Approve");
+}
+
+async function anApprovalTakesAnEnterAloneOnlyWhileNobodyTyped(): Promise<void> {
+  const choices = ["Approve", "Always approve this flow in this chat", "Reject"];
+  const help = ` ${MENU_HELP}`;
+  const card = (typed: string, marked: number, ...after: string[]): string[] => [
+    `? Write a.yaml${typed}`,
+    ...choices.map((choice, i) => (i === marked ? ` » ${choice}` : `   ${choice}`)),
+    ...after,
+  ];
+  const { input, terminal, view } = setup();
+  const rows = async (): Promise<string[]> => (await tick(), view().rows.slice(1));
+  const answer = terminal.approve({ ...approval(), choices });
+  assert.deepEqual(await rows(), card(help, 0));
+  input.write("no, wait");
+  assert.deepEqual(await rows(), card(" no, wait", -1));
+  input.write(ENTER);
+  assert.deepEqual(await rows(), card(" no, wait", -1, UNSELECTED));
+  // The first choice doesn't come back with the letters gone.
+  input.write(CTRL_U + ENTER);
+  assert.deepEqual(await rows(), card(help, -1, UNSELECTED));
+  // As in a question's menu, letters that begin several choices select none of them.
+  input.write("a");
+  assert.deepEqual(await rows(), card(" a", -1));
+  input.write("pprove");
+  assert.deepEqual(await rows(), card(" approve", 0));
+  // Nor is what goes on from a choice that choice.
+  input.write(" this");
+  assert.deepEqual(await rows(), card(" approve this", -1));
+  input.write(CTRL_U + "al");
+  assert.deepEqual(await rows(), card(" al", 1));
+  input.write(ENTER);
+  assert.equal(await answer, choices[1]);
+
+  for (const [keys, picked] of [
+    ["r" + ENTER, "Reject"],
+    ["APPROVE" + ENTER, "Approve"],
+    [DOWN + ENTER, choices[1]],
+    [UP + ENTER, "Reject"],
+    [CTRL_N + ENTER, choices[1]],
+    ["no" + DOWN + ENTER, "Approve"],
+  ] as const) {
+    const { input, terminal } = setup();
+    const answer = terminal.approve({ ...approval(), choices });
+    input.write(keys);
+    assert.equal(await answer, picked, JSON.stringify(keys));
+  }
+  // A key that edits a line was meant for one, and a paste is text.
+  const paste = PASTE_START + "no, wait" + PASTE_END;
+  for (const keys of [SPACE, BACKSPACE, CTRL_U, LEFT, HOME, "\t", "j", "x" + BACKSPACE, paste, "approve" + paste]) {
+    const { input, terminal, view } = setup();
+    const answer = terminal.approve({ ...approval(), choices });
+    input.write(keys + ENTER);
+    await tick();
+    assert.deepEqual(view().rows.at(-1), UNSELECTED, JSON.stringify(keys));
+    assert.ok(!view().rows.some((row) => row.startsWith(" »")), JSON.stringify(keys));
+    input.write(CTRL_C);
+    assert.equal(await answer, "Reject");
+  }
+}
+
+async function anApprovalOverAListRowWithTheKeysTakesNoEnterAlone(): Promise<void> {
+  let clock = 0;
+  const { input, terminal, view } = setup({ tty: true, now: () => clock });
+  const editor = new LineEditor({ columns: () => 60, hint: "", list: rowList(["r1"]) });
+  const card = ["? Write a.yaml (Use arrow keys)", "   Approve", "   Reject"];
+  // Down moves into the list, and the Enter after it, meant to open the row, finds the card.
+  const answered = async (): Promise<string | null> => {
+    input.write(DOWN);
+    await tick();
+    const answer = terminal.approve(approval());
+    await tick();
+    clock += 1000;
+    input.write(ENTER);
+    await tick();
+    assert.deepEqual(view().rows.slice(-4), [...card, REFUSED]);
+    // Nor does another Down and Enter approve: the first move goes to the last choice.
+    input.write(DOWN + ENTER);
+    return answer;
+  };
+  const line = terminal.readLine("You:", { frame: true, editor, yields: true });
+  await tick();
+  assert.equal(await answered(), "Reject");
+  assert.deepEqual(await line, { yielded: true, draft: "" });
+  // Back up, the line has the keys, and leaves none to the box.
+  const next = terminal.readLine("You:", { frame: true, editor });
+  await tick();
+  input.write(UP + "hi" + ENTER);
+  assert.deepEqual(await next, { value: "hi" });
+  const watch = new AbortController();
+  terminal.watchKeys(watch.signal, () => {}, (key) => (editor.key(key), true), () => editor.inUse());
+  assert.equal(await answered(), "Reject");
+  // The box stays up as the watch ends, and its row keeps the keys.
+  watch.abort();
+  const ended = terminal.approve(approval());
+  await tick();
+  clock += 1000;
+  input.write(ENTER);
+  await tick();
+  assert.deepEqual(view().rows.slice(-4), [...card, REFUSED]);
+  input.write(DOWN + ENTER);
+  assert.equal(await ended, "Reject");
+  // Once the box is free again, an Enter alone takes the first choice.
+  const again = new AbortController();
+  terminal.watchKeys(again.signal, () => {}, (key) => (editor.key(key), true), () => editor.inUse());
+  input.write(UP);
+  await tick();
+  again.abort();
+  const after = terminal.approve(approval());
+  await tick();
+  clock += 1000;
+  input.write(ENTER);
+  assert.equal(await after, "Approve");
+}
+
+async function aHeldEnterApprovesNothing(): Promise<void> {
+  const every = (ms: number, from: number) => Array.from({ length: 20 }, (_, i) => from + i * ms);
+  for (const times of [
+    // Held since the card before: it comes again after 0.66 seconds, then 10 times a second.
+    every(100, 660),
+    // Held on a keyboard that repeats slowly.
+    every(500, 500),
+    // Pressed over and over: each time too soon starts the wait again.
+    every(300, 300),
+    [300, 800, 1500, 2200],
+  ]) {
+    let clock = 0;
+    const { input, terminal, view } = setup({ now: () => clock });
+    const answer = terminal.approve(approval());
+    let answered = false;
+    void answer.then(() => (answered = true));
+    await tick();
+    for (clock of times) {
+      input.write(ENTER);
+      await tick();
+      assert.equal(answered, false, `${times.slice(0, 4)} at ${clock}`);
+    }
+    assert.deepEqual(view().rows.slice(-3), [" » Approve", "   Reject", TOO_SOON]);
+    clock += 750;
+    input.write(ENTER);
+    assert.equal(await answer, "Approve");
+  }
+}
+
+async function keysForAWithdrawnPromptAnswerNoApproval(): Promise<void> {
+  const prompts = {
+    approval: (terminal: Terminal, signal: AbortSignal) => terminal.approve(approval({ signal })),
+    question: (terminal: Terminal, signal: AbortSignal) => terminal.askUser(request({ question: "Q?" }), toolContext(signal)),
+  };
+  for (const [name, ask] of Object.entries(prompts)) {
+    for (const [keys, first] of [["", "Approve"], [DOWN, null], ["y", null]] as const) {
+      let clock = 0;
+      const { input, terminal, view } = setup({ now: () => clock });
+      const withdrawn = new AbortController();
+      const asked = Promise.allSettled([ask(terminal, withdrawn.signal)]);
+      await tick();
+      clock += 1000;
+      input.write(keys);
+      await tick();
+      withdrawn.abort(new Error("taken back"));
+      await asked;
+      const next = terminal.approve(approval());
+      await tick();
+      clock += 1000;
+      // The Enter meant for the one that left.
+      input.write(ENTER);
+      await tick();
+      const said = `${name} ${JSON.stringify(keys)}`;
+      if (first === null) {
+        assert.equal(view().rows.at(-1), REFUSED, said);
+        input.write(UP + ENTER);
+      }
+      assert.equal(await next, first ?? "Reject", said);
+      // The one after that is asked as usual.
+      const after = terminal.approve(approval());
+      await tick();
+      clock += 1000;
+      input.write(ENTER);
+      assert.equal(await after, "Approve", said);
+    }
+  }
+  // Nor once another prompt came and went without a key: it is still the last one that got any.
+  const line = (terminal: Terminal) => terminal.readLine("You:", { yields: true });
+  for (const [name, between, keys, first] of [
+    ["approval", prompts.approval, "", null],
+    ["question", prompts.question, "", null],
+    ["line", line, "", null],
+    ["line", line, "x" + BACKSPACE, "Approve"],
+  ] as const) {
+    let clock = 0;
+    const { input, terminal, view } = setup({ now: () => clock });
+    const [taken, second] = [new AbortController(), new AbortController()];
+    const asked = terminal.approve(approval({ signal: taken.signal }));
+    await tick();
+    clock += 1000;
+    input.write(DOWN);
+    await tick();
+    taken.abort(new Error("taken back"));
+    assert.equal(await asked, null);
+    const came = Promise.allSettled([between(terminal, second.signal)]);
+    await tick();
+    input.write(keys);
+    await tick();
+    const next = terminal.approve(approval());
+    second.abort(new Error("taken back"));
+    await came;
+    await tick();
+    clock += 800;
+    input.write(ENTER);
+    await tick();
+    const said = `${name} ${JSON.stringify(keys)}`;
+    if (first === null) {
+      assert.equal(view().rows.at(-1), REFUSED, said);
+      input.write(UP + ENTER);
+    }
+    assert.equal(await next, first ?? "Reject", said);
+  }
+  // Keys that went to the box since were for the box.
+  let clock = 0;
+  const { input, terminal } = setup({ now: () => clock });
+  const watch = new AbortController();
+  terminal.watchKeys(watch.signal, () => {}, () => true, () => false);
+  const withdrawn = new AbortController();
+  const asked = terminal.approve(approval({ signal: withdrawn.signal }));
+  await tick();
+  clock += 1000;
+  input.write(DOWN);
+  await tick();
+  withdrawn.abort(new Error("taken back"));
+  assert.equal(await asked, null);
+  input.write("x");
+  await tick();
+  const next = terminal.approve(approval());
+  await tick();
+  clock += 1000;
+  input.write(ENTER);
+  assert.equal(await next, "Approve");
+  watch.abort();
+}
+
+async function aPasteIntoAMenuThatTakesNoTextDoesNothing(): Promise<void> {
+  const { input, terminal, view } = setup();
+  const answer = terminal.askChoice("Pick", ["a", "b"], { initial: "b" });
+  input.write(PASTE_START + "j" + PASTE_END);
+  await tick();
+  assert.deepEqual(view().rows, ["? Pick (Use arrow keys)", "   a", " » b"]);
+  input.write(ENTER);
+  assert.equal(await answer, "b");
+}
+
+async function aKeyThatComesAsAnApprovalOpensIsTheBoxs(): Promise<void> {
+  const pasted = PASTE_START + "a" + PASTE_END;
+  for (const [early, at] of [["ok", 200], [SPACE, 200], [DOWN, 200], ["a", 200], [pasted, 200], [DOWN, 740], ["a", 740]] as const) {
+    let clock = 0;
+    const { input, terminal, view } = setup({ now: () => clock });
+    const answer = terminal.approve(approval());
+    await tick();
+    clock = at;
+    input.write(early);
+    await tick();
+    const card = ["? Write a.yaml (Use arrow keys)", "   Approve", "   Reject"];
+    assert.deepEqual(view().rows.slice(-3), card, JSON.stringify(early));
+    // With nothing selected, its Enter can't answer, and says so at once.
+    input.write(ENTER);
+    await tick();
+    assert.deepEqual(view().rows.slice(-4), [...card, REFUSED], JSON.stringify(early));
+    clock = 750;
+    input.write("a" + ENTER);
+    await tick();
+    assert.deepEqual(view().rows.slice(-4), [...card, REFUSED], JSON.stringify(early));
+    input.write(UP + ENTER);
+    assert.equal(await answer, "Reject");
+  }
+  // Nor over the live box, while it is still empty.
+  for (const early of ["", "o"]) {
+    let clock = 0;
+    const { input, terminal, view } = setup({ now: () => clock });
+    const watch = new AbortController();
+    terminal.watchKeys(watch.signal, () => {}, () => true, () => false);
+    const answer = terminal.approve(approval());
+    await tick();
+    clock += 200;
+    input.write(early);
+    await tick();
+    clock += 600;
+    input.write(ENTER);
+    await tick();
+    if (early !== "") {
+      assert.equal(view().rows.at(-1), REFUSED);
+      input.write(UP + UP + ENTER);
+    }
+    assert.equal(await answer, "Approve");
+    watch.abort();
+  }
+  // Keys typed before the card, with no prompt up to take them, are no answer either.
+  let clock = 0;
+  const { input, terminal, view } = setup({ now: () => clock });
+  const first = terminal.askText("Name:");
+  await tick();
+  input.write("ada" + ENTER + "a" + ENTER);
+  assert.equal(await first, "ada");
+  const answer = terminal.approve(approval());
+  await tick();
+  clock += 1000;
+  input.write(ENTER);
+  await tick();
+  assert.equal(view().rows.at(-1), REFUSED);
+  input.write(CTRL_C);
+  assert.equal(await answer, "Reject");
 }
 
 async function altEnterAndCtrlXEnterQueueTheLiveBoxsLineAndUpOnItsFirstRowRecalls(): Promise<void> {
@@ -2983,6 +3338,10 @@ const MENU_HELP = "(Type a choice or use arrow keys)";
 const UNSELECTED = "Nothing is selected: type a choice, or move to one with the arrow keys";
 /** What a question says to an Enter that came too soon to count. */
 const ENTER_AGAIN = "Press Enter again to answer";
+/** What an approval says to an Enter that came too soon to count. */
+const TOO_SOON = "That was too soon: wait a second, then press Enter again";
+/** What an approval that opened over an input box in use says to the keys meant for the box. */
+const REFUSED = "Nothing is selected: move to a choice with the arrow keys";
 
 /** A select as the screen shows it: its label, its choice titles and the marked one (-1 for none). */
 type Picker = { label: string; titles: string[]; marked: number };
@@ -4397,6 +4756,8 @@ async function anOptionIsTypedOrMovedToAndAnEnterAlonePicksNone(): Promise<void>
     ["j" + CTRL_U + "red" + ENTER, "red"],
     [UP + UP + ENTER, "Grey"],
     ["other" + ENTER + "mauve" + ENTER, "mauve"],
+    // A pasted word is no choice, and the one typed before it isn't either.
+    ["blue" + PASTE_START + "gold" + PASTE_END + ENTER + "red" + ENTER, "red"],
     // A whole option goes before those it begins, and one in the same case before another.
     ["yes" + ENTER, "Yes", ["Yes, later", "Yes"]],
     ["a" + ENTER, "a", ["A", "a"]],
@@ -5008,7 +5369,7 @@ async function approveEnterPicksTheFirstChoiceAndDownTheNext(): Promise<void> {
     "@@ -1 +1 @@",
     "-old",
     "+new",
-    "? Write a.yaml (Use arrow keys)",
+    `? Write a.yaml ${MENU_HELP}`,
     " » Approve",
     "   Reject",
   ]);
@@ -5061,7 +5422,7 @@ async function aFramedApprovalNumbersTheDiffAndColoursItsLines(): Promise<void> 
     row("12 + y"),
     row("13 + z"),
     `╰${"─".repeat(58)}╯`,
-    "? Write a.yaml (Use arrow keys)",
+    `? Write a.yaml ${MENU_HELP}`,
     " » Approve",
     "   Reject",
   ]);
@@ -5155,7 +5516,7 @@ async function anApprovalsQuestionIsOneLine(): Promise<void> {
       const printed = output.text.replace(ANSI, "").replace(/\r(?!\n)/g, "").split("\r\n");
       const at = printed.findIndex((row) => row.startsWith("? Run a"));
       assert.equal(printed[at + 1], " » Approve");
-      const question = printed[at]!.replace(/ \(Use arrow keys\)$/, "");
+      const question = printed[at]!.replace(/ \([^(]*arrow keys\)$/, "");
       assert.ok(cells(question, mostCells) <= columns && !question.includes("\t"), `${columns} ${JSON.stringify(question)}`);
       input.write(ENTER);
       assert.equal(await answer, "Approve");
@@ -5680,6 +6041,12 @@ export const SCENARIOS: Readonly<Record<string, () => Promise<void>>> = {
   "a child exits on its own after an answer with stdin open": aChildExitsOnItsOwnAfterAnAnswerWithStdinOpen,
   "a child exits on its own after Ctrl-C with stdin open": aChildExitsOnItsOwnAfterCtrlCWithStdinOpen,
   "approve: Enter picks the first choice and Down the next": approveEnterPicksTheFirstChoiceAndDownTheNext,
+  "approve takes an Enter alone only while nobody typed": anApprovalTakesAnEnterAloneOnlyWhileNobodyTyped,
+  "an approval over a list row with the keys takes no Enter alone": anApprovalOverAListRowWithTheKeysTakesNoEnterAlone,
+  "a key that comes as an approval opens is the box's": aKeyThatComesAsAnApprovalOpensIsTheBoxs,
+  "a held Enter approves nothing": aHeldEnterApprovesNothing,
+  "keys for a withdrawn prompt answer no approval": keysForAWithdrawnPromptAnswerNoApproval,
+  "a paste into a menu that takes no text does nothing": aPasteIntoAMenuThatTakesNoTextDoesNothing,
   "approve shows its text sanitized": approveShowsItsTextSanitized,
   "a framed approval numbers the diff and colours its lines": aFramedApprovalNumbersTheDiffAndColoursItsLines,
   "a framed approval folds a long line inside the card": aFramedApprovalFoldsALongLineInsideTheCard,

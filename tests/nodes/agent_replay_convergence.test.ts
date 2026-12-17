@@ -13,8 +13,8 @@
  *   result it gave, a call that isn't resumable runs at most once, and the agent answers.
  */
 
-import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterAll, expect, spyOn, test } from "bun:test";
+import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -376,7 +376,14 @@ test("an agent's tool calls replayed across up to three starts, cut anywhere in 
     }
   };
   const all = replies();
-  for (const kinds of all) await explore(kinds, { log: null, invoked: [], interruptAt: null, starts: 0 }, []);
+  // A log syncs each record it appends, over 100,000 here, and on a network disk the test spent nine tenths of
+  // its time waiting for them. No check needs one: a cut refuses an append, and this process reads each log back.
+  const sync = spyOn(fs, "fsyncSync").mockImplementation(() => {});
+  try {
+    for (const kinds of all) await explore(kinds, { log: null, invoked: [], interruptAt: null, starts: 0 }, []);
+  } finally {
+    sync.mockRestore();
+  }
   console.log(`replay convergence: ${scenarios} scenarios over ${all.length} replies, ${starts} starts`);
   expect(scenarios).toBeGreaterThan(0);
 }, 120_000);

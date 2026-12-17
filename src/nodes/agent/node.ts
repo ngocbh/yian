@@ -107,7 +107,7 @@ import {
   type Nullable,
   typesNullable,
 } from "./llm_values.ts";
-import { honorUnstarted, rebuildStepRequests, runAgent } from "./loop.ts";
+import { honorUnstarted, rebuildStepRequests, rebuildUnfinished, runAgent } from "./loop.ts";
 import { reportedText, toolText } from "./results.ts";
 import { bindToolGroups, offeredGrants, offerNotes, recordedOffer, toolLimit, withBoundGroups } from "./servers.ts";
 import {
@@ -733,6 +733,16 @@ export class AgentNode extends Node {
     localTypes: ReadonlyMap<string, Type | null> | null = null,
   ): TypedValue {
     return rebuildMessages(steps, output, this.steerRenderer(localTypes));
+  }
+
+  /** Rebuild what this agent had done when it failed or was cut off (see `rebuildUnfinished` in `loop.ts`). */
+  override rebuildUnfinished(
+    steps: readonly ValueRecord[],
+    calls: readonly CallView[],
+    interrupted: boolean,
+    localTypes: ReadonlyMap<string, Type | null> | null = null,
+  ): TypedValue {
+    return rebuildUnfinished(steps, { calls, interrupted, renderSteer: this.steerRenderer(localTypes) });
   }
 
   /**

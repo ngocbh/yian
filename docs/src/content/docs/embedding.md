@@ -12,7 +12,7 @@ runs on disk, move messages and answers into them, and watch what they do. Insta
 | Import | What it's for |
 |---|---|
 | `@ngocbh/yian` | Load and run flows: `loadFlow`, `runFlow`, `advance`; `inputSchema`, `checkInputs`, `signInputs` and its error `SigningRefused`, and `memoryUses` (see [Check inputs before a run](#check-inputs-before-a-run)); the host calls `send`, `withdraw`, `close`, `complete`, `release`, `interrupt`, `cancel`, `pendingCalls` and their errors `DeliveryRefused` and `RunBusyError`; `RebindRefused` (see [Rebind a connection](#rebind-a-connection)); `nodeView`, which reads one node of a run log (see [Inspect runs](#inspect-runs)); the types of the [`beforeToolCall`](#gate-tool-calls) hook (`BeforeToolCall`, `GatedCall`, `GateContext`, `GateDecision`, `ToolSource`, `FlowCallScope`); host tools (`tool`, `ToolContext`, `pending`, the tool errors) and `toolGroups` (see [Tool sets](#tool-sets)); memories (`FileMemory`, `VectorDBMemory`, `MemoryBase`, `MemoryBusyError`, `ChangeIdReusedError`); `LoadError`, `Failure`, `Diagnostic`, and `FLOW_TEMPLATE`, the code of a load refused because the flow is a [flow template](/flows/#flow-templates) (`compose.flow_template`); `inspectTemplate`, which lists a flow template's holes (see [Inspect a flow template](#inspect-a-flow-template)); `authoredText` and `escapeAuthorTags` (see [Label speakers for an outside agent](#label-speakers-for-an-outside-agent)) |
-| `@ngocbh/yian/run` | Everything about runs: `runFlow`, `advance`, `inputSchema`, `checkInputs`, `signInputs` and `SigningRefused`, `memoryUses`, the host calls and their errors, `RebindRefused`, `holdNotes` and its `NoteHold`, `cancelBackground` and its `CancelBackgroundOptions`, `disposeBackground`, `backgroundCalls`, `owedNotes`, `endedByInterrupt` (see [Tell whether an interrupt ended a turn](#tell-whether-an-interrupt-ended-a-turn)), `stepTools` and its `StepTool` and `StepToolSource` (see [List what a flow's steps call](#list-what-a-flows-steps-call)), plus `RunResult`, `runLogPath`, `writeRunMedia`, `copyRunMedia`, `readRunMedia`, `inspectRun`, `loadRecordedFlow`, the types `RunFlowOptions`, `AdvanceOptions`, `BackgroundRunOptions`, `ReleaseOptions`, `MemoryDrift`, `EventHook`, `StreamHook` and the `beforeToolCall` types; for hosts that show runs, `LiveChannel`, `iterRunRecords`, `iterRunRecordsBackwards`, `runRecordAt`, `foldRunLog`, `agentCalls`, `agentCall`, `actionText`, `nodeView`, `nodeViews`, `updateRunIndex` and `readRunIndex`; `takeInboxes`, which reads a wait's `inbox` (one name, or the list a take of several reads) as a list; for runs that start flows of their own, `ChildFlows` and `childFlows`, and the checks they make of labels, `labelRefusal`, `labelsAlike` and `labelClashes` (see [Child flows](#child-flows)) |
+| `@ngocbh/yian/run` | Everything about runs: `runFlow`, `advance`, `inputSchema`, `checkInputs`, `signInputs` and `SigningRefused`, `memoryUses`, the host calls and their errors, `RebindRefused`, `holdNotes` and its `NoteHold`, `cancelBackground` and its `CancelBackgroundOptions`, `disposeBackground`, `backgroundCalls`, `owedNotes`, `endedByInterrupt` (see [Tell whether an interrupt ended a turn](#tell-whether-an-interrupt-ended-a-turn)), `unfinishedMessages` and `endedUnfinished` (see [Carry on an unfinished reply](#carry-on-an-unfinished-reply)), `stepTools` and its `StepTool` and `StepToolSource` (see [List what a flow's steps call](#list-what-a-flows-steps-call)), plus `RunResult`, `runLogPath`, `writeRunMedia`, `copyRunMedia`, `readRunMedia`, `inspectRun`, `loadRecordedFlow`, the types `RunFlowOptions`, `AdvanceOptions`, `BackgroundRunOptions`, `ReleaseOptions`, `MemoryDrift`, `EventHook`, `StreamHook` and the `beforeToolCall` types; for hosts that show runs, `LiveChannel`, `iterRunRecords`, `iterRunRecordsBackwards`, `runRecordAt`, `foldRunLog`, `agentCalls`, `agentCall`, `actionText`, `nodeView`, `nodeViews`, `updateRunIndex` and `readRunIndex`; `takeInboxes`, which reads a wait's `inbox` (one name, or the list a take of several reads) as a list; for runs that start flows of their own, `ChildFlows` and `childFlows`, and the checks they make of labels, `labelRefusal`, `labelsAlike` and `labelClashes` (see [Child flows](#child-flows)) |
 | `@ngocbh/yian/tools` | Tools without the run API: `registerTool`, `registeredTools`, `invokeTool`, `mcpServer` and the `Mcp*` errors, `toolGroups`, `pending`, `isPending`, the ask handler types `AskHandler` and `AskRequest`, and the `beforeToolCall` types |
 | `@ngocbh/yian/skills` | `loadSkills`, `loadSkillDir`, `defaultSkillRoots`, `Skill`, `SkillError` |
 | `@ngocbh/yian/platform` | yian's file lock and SQLite wrapper, for hosts that lock files the same way: `lockFile`, `waitForLock`, `isLocked`, `FileLockError`, `openSqlite`, `sqliteErrorCode`; and `syncFolder`, which makes a folder's new entries durable |
@@ -1129,7 +1129,7 @@ const stoppedTurns = history.filter((turn) => endedByInterrupt(turn));
 - In a turn of several agents, it tells about the last one that added messages. To ask about
   another, pass that agent's `new_messages`.
 - An agent whose output can't be null fails instead, with `agent.interrupted`, so it has no
-  `new_messages`.
+  `new_messages`. [`unfinishedMessages`](#carry-on-an-unfinished-reply) gives what it did.
 
 For an exact answer from the run's log, read the `interrupted` steps of the agents themselves:
 
@@ -1150,6 +1150,86 @@ function stoppedAgents(log: string) {
 Don't read the log's `interrupted` records for this: one only means that someone pressed Stop, and
 an agent whose reply was already whole still answers. A log holds only its own run's steps, so it
 says nothing of turns that came from an earlier run.
+
+### Carry on an unfinished reply
+
+An agent that failed, or whose run crashed or waits, has no `new_messages`. `unfinishedMessages`
+reads what it had done from the run's log, as messages the agent of another run can read, so that
+agent needn't repeat the work:
+
+```ts check=fragment
+import { cancel, inspectRun, type Message, nodeViews, runFlow, unfinishedMessages } from "@ngocbh/yian/run";
+
+// `history` is what the agent `reply` was given, and `message` is the person's next message.
+if (inspectRun(log).endedAt === null) await cancel(log);
+let done = await unfinishedMessages(log, "reply");
+if (done === null) {
+  // `reply` finished, and something after it failed: its `new_messages` hold what it did.
+  await nodeViews(log, ({ nodeId, outputs }) => {
+    const added = outputs.find(({ name }) => name === "new_messages");
+    if (nodeId === "reply" && added !== undefined) done = added.value as Message[] | null;
+  });
+}
+if (done === null) throw new Error("can't read what the reply did");
+await runFlow(flow, { history: [...history, ...done], message }, { log: nextLog });
+```
+
+| It gives | The agent | What you do |
+|---|---|---|
+| Messages | Failed, or was cut off | Add them to the history |
+| `[]` | Hadn't started, as in a loop's turn that hasn't come, or had done nothing yet | Go on |
+| `null` | Finished | Add its `new_messages`, as above, unless your history has them, as a chat's does once the turn ended. Without them, the next agent may do the work again, such as a payment |
+
+Pass the id of the agent whose history you keep, such as `chat#3/reply`. The failure's node can be
+another one, such as an agent that shortens the history.
+
+An agent that saved a file, then asked for three calls and lost its process during the second, gives:
+
+```text
+assistant   Saving the plan.  save({"path":"plan.md"})
+tool        save: saved
+user (Ann)  Use port 81
+assistant   build({})  deploy({})  notify({})
+tool        build: built
+tool        deploy: The tool call was interrupted; its outcome is unknown. Check its effect before retrying.
+tool        notify: Not run: this turn failed or was cut off first.
+user        [this turn failed or was cut off here]
+```
+
+- The list holds the steers the agent read, with their authors, and each whole reply with its tool
+  results. Every tool call has a result, so it fits in [a list prompt](/agents/#a-list-prompt).
+- A call without a recorded result reads as unknown if it started or waits for an answer, as
+  `ask_user` does, and as not run if it never started or `beforeToolCall` holds it. One whose flow
+  ended, or whose timeout the log records, has the result the agent would have read. A deadline that
+  passed while nothing moved the run isn't recorded, so that call reads as unknown.
+- The last message says the turn failed or was cut off. `endedUnfinished(messages)` finds it, and is
+  as exact as [`endedByInterrupt`](#tell-whether-an-interrupt-ended-a-turn). An agent that an
+  interrupt stopped ends with the interrupt's message instead.
+- It can't hold what the log doesn't: a reply cut off while it streamed, or what a command had
+  printed. It leaves out a [structured](/agents/#structured-output) answer the agent hadn't
+  accepted.
+- Reading changes nothing, so a run that waits, crashed or was stopped can still go on. For one of
+  those, read `inspectRun(log).unread`, then `cancel` it, then read the messages, then start the next
+  run. Otherwise a call can run after you read it as not run, and then run twice. A run that failed
+  has ended, so it needs no `cancel`.
+- If `cancel` throws a `RunBusyError`, another process still runs it: don't start the next run. A
+  `DeliveryRefused` with the reason `ended` is harmless.
+- To read before you `cancel`, make sure nothing moves the old run in between: no `advance`,
+  `complete`, `release` or `send`.
+- It reads the log under the `YIAN_*` values the run recorded, whatever yours are, so it takes no
+  `env`. `cancel` and `nodeViews` do need the run's values. With others, `cancel` throws a
+  `DefaultsMismatchError`, and the view's `new_messages` have a `null` value with the reason in
+  `missing`. Both name the values to give in `env`.
+- The list has no message the agent never read: those are in `unread`. It has no news of the agent's
+  background calls either: before the `cancel`, read
+  [what to tell the new agent of them](#background-calls-lifetime).
+- A message's files stay in the old run's folder: copy them with
+  [`copyRunMedia`](#keep-runs-on-disk).
+
+It takes `nodeView`'s other options and replays the log once. It throws a `RangeError` for an id that
+no agent of the flow has, such as `chat/reply` without its turn's number, and `foldRunLog`'s errors,
+such as a `LoadError` when the run's flow doesn't load. Then you can't tell what the agent did, so ask
+the person before another run does the work again.
 
 ## Gate tool calls
 
@@ -2052,6 +2132,7 @@ leave out a server the run opens on first use, such as one a person turned off, 
 | `agentCalls(log)`, `agentCall(log, { nodeId, n })` | The agents' model calls, each with the tool calls its reply asked for, and one call's full request and reply |
 | `nodeView(log, nodeId, attempt)` | One start of any node: its kind, status, times, inputs and outputs (see below) |
 | `nodeViews(log, onView)` | The same for every start, or the ones you name, in one replay |
+| `unfinishedMessages(log, nodeId)` | What an agent that failed or never ended had done, as messages for another run (see [Carry on an unfinished reply](#carry-on-an-unfinished-reply)) |
 | `updateRunIndex(runsDir)`, `readRunIndex(runsDir)` | An `index.sqlite` with one row per run folder, which you can delete and rebuild. An update rebuilds a damaged one with a warning, and a read gives `[]` until then. An update with nothing new takes no write lock, and one that writes commits every 200 runs; `{ runIds }` updates only those runs, as when one ends. `readRunIndex(runsDir, { result: false })` leaves out each row's `result` |
 
 `inspectRun(log).wakeAt` is the earliest deadline of a waiting run: a host that keeps runs
@@ -2210,7 +2291,7 @@ it is moving can pass `{ lockProbe: false }`: each row then has the status its r
 
 `iterRunRecords` holds one line in memory at a time, so a huge line takes that much. Pass
 `maxLineBytes` to cap it. `inspectRun`, `loadRecordedFlow`, `foldRunLog`, `agentCalls`,
-`agentCall`, `nodeView`, `nodeViews`, `pendingCalls` and `updateRunIndex` take it in their options too. A longer
+`agentCall`, `nodeView`, `nodeViews`, `unfinishedMessages`, `pendingCalls` and `updateRunIndex` take it in their options too. A longer
 line isn't parsed: it is read through to its newline, in memory that stays within a small multiple
 of the limit however the line nests, and throws `RunLogLineTooLongError`, whose message names the
 line and the limit. The error holds the line's `offset`, `end` and `length`, and its `seq`,

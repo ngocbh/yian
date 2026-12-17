@@ -103,7 +103,8 @@ import { type CheckedCall, ToolSet } from "../../tools/registry.ts";
 import { YianRangeError } from "../../typesys/errors.ts";
 import type { JsonObject } from "../../typesys/json.ts";
 import { formatRecordTime, parseDuration } from "../../typesys/temporal.ts";
-import { type Type, TypeCheckError, type ValueRecord } from "../../typesys/values.ts";
+import { newMessagesType } from "../../typesys/types.ts";
+import { buildValueAs, type Type, TypeCheckError, type TypedValue, type ValueRecord } from "../../typesys/values.ts";
 import {
   CapabilityFault,
   credentialFault,
@@ -116,7 +117,7 @@ import {
   type SteerInbox,
   storageFault,
 } from "../base.ts";
-import type { CallView } from "../contracts.ts";
+import { CALLS_STARTED_STEP, type CallView } from "../contracts.ts";
 import {
   AgentLoopError,
   type AgentRunContext,
@@ -125,6 +126,7 @@ import {
   checkStopped,
   type HoldFields,
   interruptRequested,
+  type ToolResultFields,
   type YieldFields,
   recordedResponse,
   RequestDigest,
@@ -166,12 +168,25 @@ import {
   reportedText,
   SKIPPED_TOOL_RESULT,
   TOOL_INTERRUPTED_OUTCOME,
+  TOOL_OUTCOME_UNKNOWN,
   TOOL_STEERED_OUTCOME,
   toolLimitText,
   toolText,
   unavailableText,
+  UNFINISHED_TOOL_RESULT,
 } from "./results.ts";
-import { foldSteps, type SteerRender, steerMessages, steerValues } from "./messages.ts";
+import {
+  foldSteps,
+  INTERRUPTED_MARKER,
+  markerMessage,
+  messageSteps,
+  type Message as NewMessage,
+  rebuildMessages,
+  type SteerRender,
+  steerMessages,
+  steerValues,
+  UNFINISHED_MARKER,
+} from "./messages.ts";
 import { keepsSentTools, type StructuredTarget } from "../../llm/structured.ts";
 import { generateStructured, OutputTruncatedError, rebuildStructuredRequests, typeToSchema } from "./structured.ts";
 
@@ -472,42 +487,43 @@ export function honorUnstarted(start: InterruptedStart): boolean {
 
 /**
  * Write the agent's record of registered call `index`, which the run settled (`view`) and which
- * has no result: the answer its flow's scope gave, or its closer (`closeRecorded`). A flow call's
- * end is announced.
+ * has no result: its `settledResult`, a hold's as a skipped call's. A flow call's end is announced.
  *
- * @returns The text the model reads; `null` when the record isn't the agent's to write here: the
- *   call is open, a host answered it, or it is released, for the agent to run.
+ * @returns The text the model reads; `null` when the record isn't the agent's to write here.
  */
 function recordSettled(turn: ToolTurn, call: ToolCallPart, index: number, view: CallView): CallText | null {
-  if (view.state === "closed") return { content: closeRecorded(turn, call, index, view), reported: true };
-  // A host's answer is its own record; the agent records the answer the run shaped for a flow call.
-  if (view.state !== "answered" || view.scope === null || view.result === null) return null;
-  const output = view.result["output"] as string;
-  const isError = view.result["is_error"] === true;
-  turn.steps.toolResult({ callId: call.id, startedAt: null, output, isError });
-  observeFlowCallFinished(turn.live, identityOf(turn, call, index), { result: output });
+  const result = settledResult(call.name, view, SKIPPED_TOOL_RESULT);
+  if (result === null) return null;
+  const { output, isError, closed } = result;
+  turn.steps.toolResult({ callId: call.id, startedAt: null, ...result });
+  if (view.scope !== null) {
+    observeFlowCallFinished(turn.live, identityOf(turn, call, index), closed === undefined ? { result: output } : { error: closed });
+  }
   return { content: output, reported: isError };
 }
 
+/** What a call's `tool_result` step holds for the model, and the `closed` word of one yian writes in its place. */
+type SettledResult = Pick<ToolResultFields, "output" | "isError" | "closed">;
+
 /**
- * Write the closer of call `index`, which a record closed (`view`), with that record's word; a
- * flow call's end is announced. A failed flow call's closer gives its failure. A hold never ran,
- * so the model reads it as skipped.
+ * Return the result of registered call `name`, which the run settled (`view`): the answer its
+ * flow's scope gave, or the closer of the record that closed it, with that record's word. A failed
+ * flow call's closer gives its failure. A hold never ran, so the model reads `notRun`.
  *
- * @returns The text the model reads.
+ * @returns `null` when the run doesn't give the result: the call is open, a host answered it, or it
+ *   is released, for the agent to run.
  */
-function closeRecorded(turn: ToolTurn, call: ToolCallPart, index: number, view: CallView): string {
-  if (view.closedReason === "failed" && view.failure !== null) {
-    const output = flowFailureText(call.name, view.scope, view.failure);
-    turn.steps.toolResult({ callId: call.id, startedAt: null, output, isError: true, closed: "failed" });
-    if (view.scope !== null) observeFlowCallFinished(turn.live, identityOf(turn, call, index), { error: "failed" });
-    return output;
+function settledResult(name: string, view: CallView, notRun: string): SettledResult | null {
+  // A host's answer is its own record; the agent records the answer the run shaped for a flow call.
+  if (view.state === "answered" && view.scope !== null && view.result !== null) {
+    return { output: view.result["output"] as string, isError: view.result["is_error"] === true };
   }
-  const closer = closerResult(closerReason(view.closedReason));
-  const output = view.held ? SKIPPED_TOOL_RESULT : closer.output;
-  turn.steps.toolResult({ callId: call.id, startedAt: null, output, isError: true, closed: closer.closed });
-  if (view.scope !== null) observeFlowCallFinished(turn.live, identityOf(turn, call, index), { error: closer.closed });
-  return output;
+  if (view.state !== "closed") return null;
+  if (view.closedReason === "failed" && view.failure !== null) {
+    return { output: flowFailureText(name, view.scope, view.failure), isError: true, closed: "failed" };
+  }
+  const { output, closed } = closerResult(closerReason(view.closedReason));
+  return { output: view.held ? notRun : output, isError: true, closed };
 }
 
 /** The closer word for a call closed for `reason`: a deadline's or an interrupt's, else `crashed` (its outcome is unknown). */
@@ -639,6 +655,76 @@ export async function rebuildStepRequests(
     }
   }
   return { requests, digestOk };
+}
+
+/**
+ * Rebuild what an AGENT that failed, or never ended, had done from the steps it recorded: its new
+ * messages as an interrupt there would leave them (`rebuildMessages`), then a note of how it ended.
+ *
+ * Each call of its last reply that has no result gets one (`unfinishedResult`). Left out are a
+ * structured reply, which the agent hadn't accepted, and a reply it refuses whole
+ * (`rejectInvalidReply`).
+ *
+ * @param steps The agent's steps across its starts, each steer step with its values.
+ * @param options `calls` are the agent's registered calls; `interrupted` is whether the run holds an
+ *   interrupt of the agent, which then ends as an interrupted one does, as once it honored one;
+ *   `renderSteer` is the agent's steer render.
+ * @returns The `list(Message)` value; empty when the agent read no steer and got no reply.
+ */
+export function rebuildUnfinished(
+  steps: readonly ValueRecord[],
+  options: { calls: readonly CallView[]; interrupted: boolean; renderSteer?: SteerRender | null },
+): TypedValue {
+  const { exchanges, honored } = foldSteps(steps);
+  const interrupted = options.interrupted || honored !== null;
+  const last = exchanges.at(-1);
+  const reply = last?.attempts.at(-1);
+  const calls = reply === undefined ? [] : runnableCalls(reply.step);
+  const refused = new Set(calls.map(({ id }) => id)).size < calls.length;
+  const leftOut = (step: ValueRecord): boolean =>
+    step === honored?.step || (step["kind"] === "model_call" && (step["purpose"] !== "chat" || (refused && step === reply!.step)));
+  const kept = messageSteps(steps)
+    .map((n) => steps[n - 1]!)
+    .filter((step) => !leftOut(step));
+  if (!refused) {
+    const notRun = interrupted ? SKIPPED_TOOL_RESULT : UNFINISHED_TOOL_RESULT;
+    for (const [index, { id, name }] of calls.entries()) {
+      if (last!.results.has(id)) continue;
+      const { output, isError } = unfinishedResult(name, { steps, reply: reply!.n, index, calls: options.calls, notRun });
+      kept.push({ kind: "tool_result", call_id: id, output, is_error: isError });
+    }
+  }
+  const messages = rebuildMessages(kept, null, options.renderSteer ?? null).value as unknown as NewMessage[];
+  if (messages.length === 0) return buildValueAs(newMessagesType(), []);
+  return buildValueAs(newMessagesType(), [...messages, markerMessage(interrupted ? INTERRUPTED_MARKER : UNFINISHED_MARKER)]);
+}
+
+/** The tool calls of a `model_call` step the agent acts on: none of a failed attempt or a structured reply. */
+function runnableCalls(step: ValueRecord): ToolCallPart[] {
+  if (Object.hasOwn(step, "error") || step["purpose"] !== "chat") return [];
+  return recordedResponse(step).message.parts.filter((part) => part instanceof ToolCallPart);
+}
+
+/**
+ * Return the result of a call of an agent that won't give it one, call `index` of the reply of step
+ * `reply`, by the rules `runToolCalls` and `closeRest` close it: the run's, when the run settled it
+ * (`settledResult`); else an unknown outcome, when it started or waits for its answer; else `notRun`.
+ */
+function unfinishedResult(
+  name: string,
+  of: { steps: readonly ValueRecord[]; reply: number; index: number; calls: readonly CallView[]; notRun: string },
+): SettledResult {
+  const { index, notRun } = of;
+  const steps = of.steps.filter((step) => Number(step["reply"]) === of.reply);
+  const pended = steps.findLast((step) => step["kind"] === "pending" && Number(step["index"]) === index);
+  const view = pended === undefined ? undefined : of.calls.find(({ callId }) => callId === pended["call_id"]);
+  const settled = view === undefined ? null : settledResult(name, view, notRun);
+  if (settled !== null) return settled;
+  const started = steps.some(
+    (step) => step["kind"] === CALLS_STARTED_STEP && (step["calls"] as unknown[]).some((each) => Number(each) === index),
+  );
+  const waits = view?.state === "open" && !view.held;
+  return { output: started || waits ? TOOL_OUTCOME_UNKNOWN : notRun, isError: true };
 }
 
 /** What running one reply's tool calls reads and appends to. */

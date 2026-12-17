@@ -15,6 +15,9 @@ import { errorName } from "./live.ts";
 /** The result the model reads for a tool call a host interrupt skipped. */
 export const SKIPPED_TOOL_RESULT = "Not run: interrupted by the user.";
 
+/** The result another run's model reads for a tool call an AGENT that failed or was cut off never started (`unfinishedMessages`). */
+export const UNFINISHED_TOOL_RESULT = "Not run: this turn failed or was cut off first.";
+
 /** The result the model reads for a tool call whose run a crash or a stop cut off before its result. */
 export const TOOL_OUTCOME_UNKNOWN =
   "The tool call was interrupted; its outcome is unknown. Check its effect before retrying.";

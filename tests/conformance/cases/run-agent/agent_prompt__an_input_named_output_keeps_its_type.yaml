@@ -1,0 +1,69 @@
+# An agent's prompt reads an input named `output` by the input's type, a dict here, and its assert
+# reads the agent's own output, so only an agent without one may take such an input.
+kind: run
+flow: |
+  id: named
+  name: named
+  llm_config: {provider: openai, model: gpt-5.5}
+  typedefs:
+    Note: {text: str, by: Optional(str)}
+  input:
+    scores: !dict(str;int)
+    note: !Note
+  nodes:
+    draft:
+      kind: agent
+      input:
+        output: ${input.scores}
+      system_prompt: Score ${output["b"]}.
+      prompt: Say ${output["a"]}.
+      output: !str
+    sign:
+      kind: agent
+      depends_on: [draft]
+      input:
+        output: !Note ${input.note}
+      prompt:
+      - user: "By ${output.by :- 'nobody'}."
+      output: !str
+  output: ${sign.output}
+inputs:
+  scores: {a: 1, b: 2}
+  note: {text: hi}
+run:
+  run_id: r1
+  num_workers: 0
+host:
+  models:
+    draft:
+      agent:
+      - reply:
+          format: yian.message.v1
+          role: assistant
+          parts:
+          - type: text
+            text: draft
+        request:
+          messages:
+          - format: yian.message.v1
+            role: system
+            parts:
+            - type: text
+              text: Score 2.
+          - format: yian.message.v1
+            role: user
+            parts:
+            - type: text
+              text: Say 1.
+    sign:
+      agent:
+      - reply:
+          format: yian.message.v1
+          role: assistant
+          parts:
+          - type: text
+            text: signed
+expect:
+  output:
+    status: succeeded
+    output: signed

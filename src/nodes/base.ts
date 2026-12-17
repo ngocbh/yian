@@ -968,9 +968,9 @@ export interface NodeCaps {
    */
   readonly console?: (method: ConsoleMethod, text: string) => void;
   /**
-   * The declared type of each of the node's locals (its inputs, `output` for a post assert, and
-   * the steer event for `render:`, by the steer inbox's reserved key), so a field they declare
-   * reads null when it's absent; absent leaves every local undeclared.
+   * The declared type of each of the node's locals (its inputs, `output` for a post assert, and by
+   * reserved keys an input named `output` and the steer event for `render:`), so a field they
+   * declare reads null when it's absent; absent leaves every local undeclared.
    */
   readonly localTypes?: ReadonlyMap<string, Type | null>;
 }

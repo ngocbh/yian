@@ -13,7 +13,7 @@
  */
 
 import { declaredAt, type DeclaredTypes } from "../expr/expressions.ts";
-import { STEER_INBOX_KEY } from "../nodes/agent/node.ts";
+import { OUTPUT_INPUT_KEY, STEER_INBOX_KEY } from "../nodes/agent/node.ts";
 import { type Node, NodeKind } from "../nodes/base.ts";
 import { type OutputContract, outputContractType, ValueContract } from "../nodes/contracts.ts";
 import type { EndNode } from "../nodes/end/node.ts";
@@ -237,9 +237,10 @@ const LOCAL_TYPES = new WeakMap<Node, ReadonlyMap<string, Type | null>>();
 /**
  * Return node `node`'s locals' declared types, memoized per node and each computed when first
  * read: each param's contract type, or for an untyped param its wiring binding's types from
- * `bindingAlternatives` (and a LOOP's carried field), without narrowing; `output`, the node's own
- * output type, for a post assert; and under `STEER_INBOX_KEY`, which no input can be named, the
- * steer inbox's element type, for the `event` of `render:`.
+ * `bindingAlternatives` (and a LOOP's carried field), without narrowing; and `output`, the node's
+ * own output type, for a post assert. Two more are under keys that no input can be named: the type
+ * of an input named `output`, under `OUTPUT_INPUT_KEY`, and the steer inbox's element type, for the
+ * `event` of `render:`, under `STEER_INBOX_KEY`.
  */
 export function localTypes(flow: Flow, node: Node): ReadonlyMap<string, Type | null> {
   const memo = LOCAL_TYPES.get(node);
@@ -248,14 +249,15 @@ export function localTypes(flow: Flow, node: Node): ReadonlyMap<string, Type | n
   const typeFn = nodeTypeFn(node);
   const params = new Map((node.params ?? []).map((param) => [param.name, param]));
   let contracts: ReturnType<typeof flowContracts> | null = null;
-  const compute = (name: string): Type | null => {
+  const compute = (key: string): Type | null => {
     contracts ??= flowContracts(flow);
     const [producers, inputs] = contracts;
-    if (name === "output") return nodeOutputType(flow, node);
-    if (name === STEER_INBOX_KEY) {
-      const inbox = contractType(resolveOutputBindingContract(wiring.get(name), producers, inputs, { typeFn }));
+    if (key === "output") return nodeOutputType(flow, node);
+    if (key === STEER_INBOX_KEY) {
+      const inbox = contractType(resolveOutputBindingContract(wiring.get(key), producers, inputs, { typeFn }));
       return inbox !== null && isInboxType(inbox) ? inbox.element : null;
     }
+    const name = key === OUTPUT_INPUT_KEY ? "output" : key;
     const param = params.get(name)!;
     if (param.contract !== null) return param.contract.type;
     const alternatives = wiring.has(name) ? (bindingAlternatives(wiring.get(name), producers, inputs, typeFn) ?? []) : [];
@@ -266,6 +268,7 @@ export function localTypes(flow: Flow, node: Node): ReadonlyMap<string, Type | n
     return joinedAlternatives(alternatives.map(contractType).filter((typ): typ is Type => typ !== null));
   };
   const names = [...params.keys(), "output"];
+  if (params.has("output")) names.push(OUTPUT_INPUT_KEY);
   if (wiring.has(STEER_INBOX_KEY)) names.push(STEER_INBOX_KEY);
   const types = new LazyTypes(names, compute);
   LOCAL_TYPES.set(node, types);

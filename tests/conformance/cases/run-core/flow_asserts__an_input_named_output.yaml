@@ -1,0 +1,36 @@
+# START and a called flow's START check the flow's asserts over their own outputs, so a flow input
+# named `output` leaves the declared types of the other inputs as they are.
+kind: run
+flow: |
+  id: named
+  name: named
+  typedefs:
+    Note: {text: str, by: Optional(str)}
+  input:
+    output: !str draft
+    scores: !dict(str;int) {a: 1}
+    note: !Note {text: hi}
+  asserts:
+  - input.scores["a"] == 1
+  - input.note.by == null
+  - input.output == "draft"
+  defs:
+    total:
+      input:
+        output: !str
+        scores: !dict(str;int)
+      asserts:
+      - input.scores["a"] == 1
+      nodes:
+        add: {kind: code, input: {scores: "${input.scores}"}, code: "return inputs.scores.a + 1"}
+      output: ${add.output}
+  nodes:
+    c: {kind: call, call: total, input: {output: "${input.output}", scores: "${input.scores}"}}
+  output: ${c.output}
+run:
+  run_id: r1
+  num_workers: 0
+expect:
+  output:
+    status: succeeded
+    output: 2

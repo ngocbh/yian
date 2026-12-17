@@ -1,0 +1,33 @@
+{"at":"<masked>","kind":"run_started","payload":{"call_time_llm":null,"defaults":{},"effective_llm_by_static_path":{},"flow":{"code_root":null,"dir":"<masked>","files":{"flow.yaml":{"refs":{},"text":"id: p\nname: p\ntypedefs:\n  Note: {id: str, text: Optional(str), by: \"dict(str, int)\"}\n  Page: {last: Optional(Note)}\ninput:\n  pages: !list(Page)\n  old: !list(Optional(Note))\n  named: !dict(str;Note)\ndefs:\n  texts:\n    input:\n      seen: !list(Optional(str))\n      pages: !list(Page)\n      named: !dict(str;Note)\n    nodes:\n      keep:\n        kind: code\n        input:\n          seen: ${input.seen}\n        code: return inputs.seen\n    output:\n      seen: ${keep.output}\n      sizes: ${[len(n.by) for notes in [[p.last for p in input.pages], [input.named[\"a b\"]]] for n in notes if n != null]}\nnodes:\n  read:\n    kind: call\n    call: texts\n    input:\n      seen: ${[n.text for n in ([p.last for p in input.pages] if input.pages else input.old) if n != null]}\n      pages: ${input.pages}\n      named: ${input.named}\n  after:\n    kind: code\n    input:\n      sizes: ${read.output.sizes}\n    code: return inputs.sizes\n  route:\n    kind: case\n    runs_after: [after]\n    cases:\n    - when: len([n for n in ([p.last for p in input.pages] :- input.old) if n != null and n.text == null]) == 1\n      then: one\n    else: other\n  one: {kind: code, code: return 'one'}\n  other: {kind: code, code: return 'other'}\noutput:\n  seen: ${read.output.seen}\n  sizes: ${after.output}\n  route: ${one.output | other.output}\n"}},"root":"flow.yaml"},"flow_fingerprint":"020d378ac91aa1020768b496331386d5f3e5233db5a2d634d7a886a94085c13d","num_workers":0,"skills":{},"start_wiring_override":{"named":"${input.named}","old":"${input.old}","pages":"${input.pages}"},"tool_groups":{},"tools":{},"yian_version":"<masked>"},"run_id":"r1","schema":48,"seq":0}
+{"at":"<masked>","kind":"pool_commit","payload":{"key":"system.now","kind":"datetime","node_id":"__start__","value":"<masked>"},"run_id":"r1","schema":48,"seq":1}
+{"at":"<masked>","kind":"pool_commit","payload":{"key":"system.run_id","kind":"str","node_id":"__start__","value":"r1"},"run_id":"r1","schema":48,"seq":2}
+{"at":"<masked>","kind":"pool_commit","payload":{"key":"system.today","kind":"date","node_id":"__start__","value":"<masked>"},"run_id":"r1","schema":48,"seq":3}
+{"at":"<masked>","kind":"pool_commit","payload":{"key":"__start__","kind":"object","node_id":"__start__","value":{"named":{"a b":{"by":{},"id":"n2"}},"old":[],"pages":[{"last":{"by":{"Ada":3},"id":"n1"}},{}]}},"run_id":"r1","schema":48,"seq":4}
+{"at":"<masked>","kind":"node_started","payload":{"node_id":"__start__"},"run_id":"r1","schema":48,"seq":5}
+{"at":"<masked>","kind":"pool_commit","payload":{"key":"__start__","kind":"object","node_id":"__start__","value":{"named":{"a b":{"by":{},"id":"n2"}},"old":[],"pages":[{"last":{"by":{"Ada":3},"id":"n1"}},{}]}},"run_id":"r1","schema":48,"seq":6}
+{"at":"<masked>","kind":"node_succeeded","payload":{"commit":6,"messages":null,"node_id":"__start__"},"run_id":"r1","schema":48,"seq":7}
+{"at":"<masked>","kind":"node_started","payload":{"node_id":"read"},"run_id":"r1","schema":48,"seq":8}
+{"at":"<masked>","kind":"pool_commit","payload":{"from":{"__start__":6},"key":"read/__start__","node_id":"read"},"run_id":"r1","schema":48,"seq":9}
+{"at":"<masked>","kind":"node_expanded","payload":{"call_id":null,"prune_ids":[],"spawner_id":"read","topology_digest":"2e0c737ad7524364b2457259c0cad5b277a91ad52d13b9628aa742f367fb528e"},"run_id":"r1","schema":48,"seq":10}
+{"at":"<masked>","kind":"node_started","payload":{"node_id":"read/__start__"},"run_id":"r1","schema":48,"seq":11}
+{"at":"<masked>","kind":"node_succeeded","payload":{"commit":9,"messages":null,"node_id":"read/__start__"},"run_id":"r1","schema":48,"seq":12}
+{"at":"<masked>","kind":"node_started","payload":{"node_id":"read/keep"},"run_id":"r1","schema":48,"seq":13}
+{"at":"<masked>","kind":"pool_commit","payload":{"key":"read/keep","kind":"list[Any]","node_id":"read/keep","value":[null]},"run_id":"r1","schema":48,"seq":14}
+{"at":"<masked>","kind":"node_succeeded","payload":{"commit":14,"messages":null,"node_id":"read/keep"},"run_id":"r1","schema":48,"seq":15}
+{"at":"<masked>","kind":"node_started","payload":{"node_id":"read/__end__"},"run_id":"r1","schema":48,"seq":16}
+{"at":"<masked>","kind":"pool_commit","payload":{"from":{"read/__start__":9,"read/keep":14},"key":"read","node_id":"read/__end__"},"run_id":"r1","schema":48,"seq":17}
+{"at":"<masked>","kind":"node_succeeded","payload":{"commit":17,"messages":null,"node_id":"read/__end__"},"run_id":"r1","schema":48,"seq":18}
+{"at":"<masked>","kind":"node_started","payload":{"node_id":"after"},"run_id":"r1","schema":48,"seq":19}
+{"at":"<masked>","kind":"pool_commit","payload":{"key":"after","kind":"list[int]","node_id":"after","value":[1,0]},"run_id":"r1","schema":48,"seq":20}
+{"at":"<masked>","kind":"run_resumed","payload":{"closed_calls":[],"num_workers":0,"retry_node_ids":["after"]},"run_id":"r1","schema":48,"seq":21}
+{"at":"<masked>","kind":"node_started","payload":{"node_id":"after"},"run_id":"r1","schema":48,"seq":22}
+{"at":"<masked>","kind":"pool_commit","payload":{"key":"after","kind":"list[int]","node_id":"after","value":[1,0]},"run_id":"r1","schema":48,"seq":23}
+{"at":"<masked>","kind":"node_succeeded","payload":{"commit":23,"messages":null,"node_id":"after"},"run_id":"r1","schema":48,"seq":24}
+{"at":"<masked>","kind":"node_started","payload":{"node_id":"route"},"run_id":"r1","schema":48,"seq":25}
+{"at":"<masked>","kind":"node_routed","payload":{"handle":"one","node_id":"route","terminal_failure":null},"run_id":"r1","schema":48,"seq":26}
+{"at":"<masked>","kind":"node_started","payload":{"node_id":"one"},"run_id":"r1","schema":48,"seq":27}
+{"at":"<masked>","kind":"pool_commit","payload":{"key":"one","kind":"str","node_id":"one","value":"one"},"run_id":"r1","schema":48,"seq":28}
+{"at":"<masked>","kind":"node_succeeded","payload":{"commit":28,"messages":null,"node_id":"one"},"run_id":"r1","schema":48,"seq":29}
+{"at":"<masked>","kind":"node_started","payload":{"node_id":"__end__"},"run_id":"r1","schema":48,"seq":30}
+{"at":"<masked>","kind":"pool_commit","payload":{"key":"__end__","kind":"object","node_id":"__end__","value":{"route":"one","seen":[null],"sizes":[1,0]}},"run_id":"r1","schema":48,"seq":31}
+{"at":"<masked>","kind":"node_succeeded","payload":{"commit":31,"messages":null,"node_id":"__end__"},"run_id":"r1","schema":48,"seq":32}

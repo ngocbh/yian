@@ -1,0 +1,45 @@
+kind: run
+# A comprehension variable's dict field takes a key, `in` and len where only some union members have it,
+# in a binding, a condition and an assert, and a record in it reads an absent Optional field as null.
+flow: |
+  id: p
+  name: p
+  typedefs:
+    Line: {item: str, note: Optional(str)}
+    Scores: {kind: Literal(scores), by: "dict(str, int)", lines: list(Line)}
+    Note: {kind: Literal(note), text: str}
+    Other: {kind: Literal(other), by: Any}
+    Doc: Union(Scores, Note, Other)
+  input:
+    docs: !list(Doc)
+  asserts:
+  - all([len(d.by) > 0 for d in input.docs if d.kind == "scores"])
+  nodes:
+    route:
+      kind: case
+      cases:
+      - when: sum([len(d.by) for d in input.docs if d.kind == "scores"]) == 3
+        then: read
+      else: nothing
+    read:
+      kind: code
+      input:
+        ada: ${[d.by["Ada L."] for d in input.docs if d.kind == "scores"]}
+        bob: ${["Bob" in d.by for d in input.docs if d.kind == "scores"]}
+        size: ${[len(d.by) for d in input.docs if d.kind == "scores"]}
+        notes: ${[line.note for d in input.docs if d.kind == "scores" for line in d.lines]}
+      code: return inputs
+    nothing:
+      kind: code
+      code: return 'no scores'
+  output: ${read.output | nothing.output}
+inputs:
+  docs:
+  - {kind: scores, by: {"Ada L.": 3, Eve: 5}, lines: [{item: a, note: late}, {item: b}]}
+  - {kind: note, text: hi}
+  - {kind: other, by: [1]}
+  - {kind: scores, by: {Bob: 1}, lines: []}
+expect:
+  output:
+    status: succeeded
+    output: {ada: [3, null], bob: [false, true], size: [2, 1], notes: [late, null]}

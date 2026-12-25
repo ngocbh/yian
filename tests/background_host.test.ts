@@ -22,6 +22,7 @@ import { isActionMessage } from "../src/nodes/base.ts";
 import {
   advance,
   backgroundCalls,
+  type BackgroundRunOptions,
   cancel,
   cancelBackground,
   close,
@@ -130,7 +131,7 @@ test("a label that reads as a person, or a reserved stem, refuses the run at sta
   const log = freshLog();
   const options = { env, log, tools: { build: slowTool().tool }, models: serving(model) };
   await expect(runFlow(flow, {}, { ...options, background: { people: ["Build"] } })).rejects.toThrow(
-    "tool `build`'s label `build` reads as `Build`, one of the people",
+    "tool `build`'s label `build` reads as 'Build', one of the people",
   );
   const shell = slowTool({ label: "shell" }).tool;
   await expect(
@@ -156,7 +157,7 @@ test("a resume checks the labels with its own people, before it appends", async 
   await send(log, "m", userText("go"), { env });
   const before = statSync(log).size;
   await expect(advance({ log, env, tools, models: serving(model), background: { people: ["Build"] } })).rejects.toThrow(
-    "tool `build`'s label `build` reads as `Build`, one of the people",
+    "tool `build`'s label `build` reads as 'Build', one of the people",
   );
   expect(statSync(log).size).toBe(before);
 });
@@ -184,8 +185,8 @@ test("background options are checked", async () => {
 test("labels: a stem, and the default people", () => {
   expect([labelStem("shell 3"), labelStem("build"), labelStem("shell 3a")]).toEqual(["shell", "build", "shell 3a"]);
   const labels = { people: DEFAULT_PEOPLE, reserved: {} };
-  expect(toolLabelRefusal("The User", "t", labels)).toContain("reads as `the user`");
-  expect(toolLabelRefusal("the user 2", "t", labels)).toContain("reads as `the user`");
+  expect(toolLabelRefusal("The User", "t", labels)).toContain("reads as 'the user'");
+  expect(toolLabelRefusal("the user 2", "t", labels)).toContain("reads as 'the user'");
   expect(toolLabelRefusal("yian", "t", labels)).toContain("is reserved: nothing is signed yian or office");
   expect(toolLabelRefusal("build", "t", labels)).toBeNull();
 });
@@ -207,6 +208,74 @@ function cutCopy(log: string, records: number): string {
   writeFileSync(copy, `${lines.slice(0, records).join("\n")}\n`);
   return copy;
 }
+
+/** Labels that read as a name under the host's options only by their words and numbers alone, each with why. */
+const READS_AS: [label: string, background: BackgroundRunOptions, why: string][] = [
+  ["the_user", {}, "label `the_user` reads as 'the user', one of the people"],
+  ["office.", {}, "label `office.` is reserved: nothing is signed yian or office"],
+  ["minh-tran", { people: ["minh", "Minh Tran"] }, "label `minh-tran` reads as 'Minh Tran', one of the people"],
+  ["User 2", { people: ["user2"] }, "label `User 2` reads as 'user2', one of the people"],
+  ["shell-job", { reserved: { "shell job": ["terminal_run"] } }, "label stem `shell-job` reads as `shell job`, which is reserved for terminal_run"],
+];
+test.each(READS_AS)("a tool labelled `%s` refuses a start, and a resume of a run whose log records it: that run is only viewed, or cancelled", async (label, background, why) => {
+  const flow = await loadFlow(chatLoop());
+  const options = { env, tools: { build: slowTool({ label }).tool }, models: serving(model), background };
+  const fresh = freshLog();
+  await expect(runFlow(flow, {}, { ...options, log: fresh })).rejects.toThrow(`tool \`build\`'s ${why}`);
+  expect(existsSync(fresh)).toBe(false);
+
+  const log = freshLog();
+  await runFlow(flow, {}, { ...options, log, tools: { build: slowTool({ label: "placeholder" }).tool } });
+  writeFileSync(log, readFileSync(log, "utf8").replaceAll("placeholder", label));
+  await send(log, "m", userText("go"), { env });
+  const before = readFileSync(log, "utf8");
+  await expect(advance({ ...options, log })).rejects.toThrow(`tool \`build\`'s ${why}`);
+  expect(readFileSync(log, "utf8")).toBe(before);
+  expect(inspectRun(log).status).toBe("waiting");
+  await cancel(log);
+  expect(inspectRun(log).status).toBe("cancelled");
+});
+
+test("a call open under a label refused since keeps it and can end, though its run is refused a resume", async () => {
+  const build = slowTool({ wait: 0, label: "minh-tran" });
+  const replies = [callReply(["build", {}, "c1"]), textReply("started")];
+  const { log, env, drive } = await chat(chatLoop(), { tools: { build: build.tool }, models: serving(new ScriptedModel(replies, CONFIG)) }, "go");
+  await send(log, "m", userText("go on"), { env });
+  const why = "tool `build`'s label `minh-tran` reads as 'Minh Tran', one of the people";
+  await expect(advance({ ...drive, background: { people: ["Minh Tran"] } })).rejects.toThrow(why);
+  const [call] = backgroundCalls(log);
+  expect(call).toMatchObject({ label: "minh-tran 1", state: "open" });
+  build.finish("exit 0");
+  await until(() => settled(log, call!.handle));
+  expect(sendsOf(log).at(-1)).toMatchObject({ value: { author: "minh-tran 1" }, background: { outcome: "done", result: "exit 0" } });
+});
+
+test("a label only a hook names that reads as a person falls back to its tool's", async () => {
+  const build = slowTool({ wait: 0, onYield: () => ({ label: "the_user" }) });
+  const replies = [callReply(["build", {}, "c1"]), textReply("started")];
+  const warned: string[] = [];
+  const { log } = await withWarnings(
+    (message) => void warned.push(message),
+    () => chat(chatLoop(), { tools: { build: build.tool }, models: serving(new ScriptedModel(replies, CONFIG)) }, "go"),
+  );
+  expect(backgroundCalls(log).map((call) => call.label)).toEqual(["build 1"]);
+  expect(warned).toEqual(["tool `build`'s label `the_user 1`, whose stem `the_user` reads as 'the user', one of the people, so it is signed `build 1`"]);
+});
+
+test("an open call keeps its label beside a child's that reads as it, and can end; the next call avoids both", async () => {
+  const build = slowTool({ wait: 0 });
+  const first = new ScriptedModel([callReply(["build", {}, "c1"]), textReply("started")], CONFIG);
+  const { log, env, drive } = await chat(chatLoop(), { tools: { build: build.tool }, models: serving(first) }, "go");
+  await send(log, "m", userText("go on"), { env });
+  const second = new ScriptedModel([callReply(["build", {}, "c2"]), textReply("started")], CONFIG);
+  const signers = () => ["build-1", "Build_2."];
+  expect((await advance({ ...drive, models: serving(second), background: { signers } })).status).toBe("waiting");
+  const calls = backgroundCalls(log);
+  expect(calls.map((call) => call.label)).toEqual(["build 1", "build 3"]);
+  build.finish("exit 0"); // the oldest
+  await until(() => settled(log, calls[0]!.handle));
+  expect(sendsOf(log).at(-1)).toMatchObject({ value: { author: "build 1" }, background: { handle: calls[0]!.handle, outcome: "done" } });
+});
 
 test("a run's moved call is adopted by this process, and its end note reaches the agent's inbox", async () => {
   const scheduler = virtualScheduler(Date.parse("2026-01-01T00:00:00Z"));

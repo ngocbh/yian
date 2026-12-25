@@ -498,7 +498,7 @@ test("a hook's label is checked: one that reads as a person, takes a reserved st
   const { steps } = await withWarnings((message) => void warnings.push(message), () => runAgentWith(test0));
   expect(names.map((_, i) => yieldOf(steps, `c${i + 1}`)!["label"])).toEqual(["a 1", "b 1", "c 1", "d 1", "shell 2"]);
   expect(warnings).toEqual([
-    "tool `a`'s label `The User 1`, whose stem `The User` reads as `the user`, one of the people, so it is signed `a 1`",
+    "tool `a`'s label `The User 1`, whose stem `The User` reads as 'the user', one of the people, so it is signed `a 1`",
     "tool `b`'s label stem `shell` is reserved for terminal_run, so it is signed `b 1`",
     "a background call's label `build 1` is already used, so it is signed `c 1`",
     "a background call's label `buiӏd 1` reads as `build 1`, another call's, so it is signed `d 1`",

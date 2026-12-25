@@ -322,6 +322,17 @@ test("a numbered label that reads as another call's falls back to the tool's nam
   ]);
 });
 
+test("a label is numbered past the calls of every stem that reads as its own, without trying each number", () => {
+  const log = owners().owners.forLog(LOG, SEGMENT);
+  const map = mapWith([...Array.from({ length: 500 }, (_, index) => `code_review ${index + 1}`), "Code-Review 700", "coder 900", "coder 4"]);
+  let read = 0;
+  // The last check of each number tried.
+  const people = new Proxy(["the user"], { get: (list, key, proxy) => (key === "find" && read++, Reflect.get(list, key, proxy)) });
+  expect(log.claimLabel("code review", map, "review", "code review", { people, reserved: {} }).label).toBe("code review 701");
+  expect(read).toBeLessThan(5);
+  expect(log.claimLabel("coder", map, "coder", "coder", LABELS).label).toBe("coder 901");
+});
+
 test("a fallback label is checked against the run's people and reserved stems too", () => {
   const log = owners().owners.forLog(LOG, SEGMENT);
   const map = mapWith(["build 1"]);

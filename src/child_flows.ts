@@ -1120,7 +1120,7 @@ function checkedPeople(people: readonly unknown[], label: string): string[] {
   if (clash !== undefined) {
     throw as(fine[clash.index]!, `the person ${reprText(fine[clash.readsAs]!)}`);
   }
-  if (owner >= 0) throw as(fine[owner]!, "the owner's");
+  if (owner >= 0) throw as(fine[owner]!, `the owner's, ${reprText(label)}`);
   return people.map((each) => checkedLabel(each, "a person's label"));
 }
 
@@ -1142,13 +1142,13 @@ function checkedChildLabel(
   const checked = checkedLabel(label, "a child's label");
   const readsAs = (other: string) => labelsAlike(checked, other) !== null;
   const as = (whose: string) => new YianRangeError(`a child's label ${reprText(checked)} reads as ${whose}`);
-  if (readsAs(owner.label)) throw as("its owner's");
+  if (readsAs(owner.label)) throw as(`its owner's, ${reprText(owner.label)}`);
   const person = owner.people.find(readsAs);
   if (person !== undefined) throw as(`the person ${reprText(person)}`);
   const above = owner.heard.find(readsAs);
   if (above !== undefined) throw as(`${reprText(above)}, a label above it`);
   const sibling = siblings.find((each) => readsAs(each.label));
-  if (sibling !== undefined) throw as(`run ${sibling.id}'s, which still runs`);
+  if (sibling !== undefined) throw as(`${reprText(sibling.label)}, the label of run ${sibling.id}, which still runs`);
   const call = calls.find(readsAs);
   if (call !== undefined) throw as(`${reprText(call)}, the label of a background call open on the inbox it reports to`);
   return checked;
@@ -1508,10 +1508,11 @@ export class ChildFlows {
       signal?.throwIfAborted();
     };
     check();
+    const siblings = [...this.#children.values()]
+      .filter((child) => child.owner.runId === owner.runId && this.#driving(child))
+      .map((child) => ({ id: child.id, label: child.label }));
+    const heard = Object.freeze([owner.label, ...owner.people, ...owner.heard]);
     if (given.label !== null) {
-      const siblings = [...this.#children.values()]
-        .filter((child) => child.owner.runId === owner.runId && this.#driving(child))
-        .map((child) => ({ id: child.id, label: child.label }));
       checkedChildLabel(given.label, owner, siblings, reportTo === null ? [] : openCallLabels(reportTo.owner));
       // It signs that inbox from here on: a call's label claimed there now avoids it (`#signers`).
       if (reportTo !== null) this.#begun = { runId: reportTo.owner.runId, label: given.label };
@@ -1533,12 +1534,16 @@ export class ChildFlows {
         throw memories.scrub(error, {});
       }
       // Making the run's folder takes its id. A run an earlier process started keeps its folder,
-      // though this driver knows nothing of it, so its id is passed over. A `logDir` that is a file
-      // says EEXIST for every id, so that is thrown.
+      // though this driver knows nothing of it, so its id is passed over. So is an id whose label
+      // reads as one above the child or a running sibling's, as `greet r5` does as a person
+      // `greet_r5`. A `logDir` that is a file says EEXIST for every id, so that is thrown.
+      const labelAt = (number: number) => given.label ?? childLabel(flow.compiled.flowId ?? name, `r${number}`);
+      const others = given.label === null ? [...heard, ...siblings.map((each) => each.label)] : [];
       let number = this.#started;
       let log: string | null = null;
       while (log === null) {
         number += 1;
+        if (others.some((other) => labelsAlike(labelAt(number), other) !== null)) continue;
         try {
           log = runLogPath(logDir, `${owner.runId}-r${number}`);
         } catch (error) {
@@ -1547,9 +1552,8 @@ export class ChildFlows {
       }
       const id = `r${number}`;
       const runId = `${owner.runId}-${id}`;
-      const label = given.label ?? childLabel(flow.compiled.flowId ?? name, id);
+      const label = labelAt(number);
       // Before its tools are built, as they may make the child an owner.
-      const heard = Object.freeze([owner.label, ...owner.people, ...owner.heard]);
       this.#owners.set(runId, Object.freeze({ label, people: owner.people, heard, log, reportTo }));
       const tools = typeof given.tools === "function" ? given.tools(runId) : given.tools;
       const seq = ++this.#seq;

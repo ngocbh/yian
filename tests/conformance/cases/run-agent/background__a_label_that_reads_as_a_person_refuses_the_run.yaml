@@ -31,6 +31,6 @@ host:
 expect:
   raises:
     class: RangeError
-    message: "tool `build`'s label `build` reads as `Build`, one of the people"
+    message: "tool `build`'s label `build` reads as 'Build', one of the people"
   trace: []
   events: []

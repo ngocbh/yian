@@ -572,15 +572,15 @@ export class LogOwner {
   /**
    * Claim a label for a call of `tool` (the name the model sees) about to move: `label` as given
    * when it ends in a number, else `<label> <k>`, `k` the first number above the run's labels of
-   * that stem (`background`'s) whose label reads as no other call's, open claim of this owner's or
-   * `labels.signers`' (`labelsAlike`). Only the process moving a run writes its yields, so the claim
-   * is exact. A label the run, a claim or a signer already holds, one that reads as another call's
-   * or a signer's, or one `labels` refuse for `tool` (`toolLabelRefusal`) falls back to
-   * `<tool> <k>`, or to `<stem> <k>` when `labels` refuse the name itself, `stem` being the tool's
-   * own label, which the run checked at its start, or the agent at its own for a tool of a tool
-   * set's array; `k` is the first number above the run's labels of it that none of these refuse.
-   * So does a call whose hook `failed`, which says why it named no label. A fallback warns once, in
-   * the caller's context. The claim takes this owner's lease (`owner()`), and holds until
+   * the stems that read as it (`background`'s) whose label reads as no other call's, open claim of
+   * this owner's or `labels.signers`' (`labelsAlike`). Only the process moving a run writes its
+   * yields, so the claim is exact. A label the run, a claim or a signer already holds, one that
+   * reads as another call's or a signer's, or one `labels` refuse for `tool` (`toolLabelRefusal`)
+   * falls back to `<tool> <k>`, or to `<stem> <k>` when `labels` refuse the name itself, `stem`
+   * being the tool's own label, which the run checked at its start, or the agent at its own for a
+   * tool of a tool set's array; `k` is the first number above the same labels that none of these
+   * refuse. So does a call whose hook `failed`, which says why it named no label. A fallback warns
+   * once, in the caller's context. The claim takes this owner's lease (`owner()`), and holds until
    * `committed()` or `drop()`; a dropped number is free again, and a drop that leaves nothing live
    * gives the lease back.
    *
@@ -611,10 +611,15 @@ export class LogOwner {
       if (signer !== undefined) return `a background call's label \`${candidate}\` reads as \`${signer}\`, another sender's`;
       return toolLabelRefusal(candidate, tool, labels);
     };
-    /** `base` and its first number above the run's labels of that stem that `fits`. */
+    /** The highest number the run's labels of each stem end in. */
+    const highest = new Map<string, number>();
+    for (const other of used) {
+      const of = labelStem(other);
+      highest.set(of, Math.max(highest.get(of) ?? 0, Number(other.slice(of.length + 1))));
+    }
+    /** `base` and its first number above the run's labels of the stems that read as it that `fits`. */
     const numbered = (base: string, fits: (candidate: string) => boolean) => {
-      const numbers = used.filter((other) => labelStem(other) === base).map((other) => Number(other.slice(base.length + 1)));
-      let k = 1 + Math.max(0, ...numbers);
+      let k = 1 + Math.max(0, ...[...highest].filter(([of]) => alike(base)(of)).map(([, number]) => number));
       while (!fits(`${base} ${k}`)) k++;
       return `${base} ${k}`;
     };

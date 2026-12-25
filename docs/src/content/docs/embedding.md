@@ -1509,7 +1509,8 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
 - **Ids.** Children are `r1`, `r2`, ..., numbered across the driver. A child's run id is
   `<owner's run id>-r<n>`. Pass `tools` as a function of the child's run id to give it tools that
   act as that run, such as an owner of its own. A new driver passes over an id whose run folder an
-  earlier process left, but it doesn't know that child: it neither drives nor reaches it.
+  earlier process left, but it doesn't know that child: it neither drives nor reaches it. It also
+  passes over an id whose label would read as a label above the child or a running sibling's.
 - **Tools.** A child gets the registered tools, those the driver's option `tools` returns and those
   its `start` passes; of two with one name, the later one. The driver calls `tools(runId)` before each
   `runFlow` and `advance` it makes, for the children a model starts too. So a [tool set](#tool-sets)
@@ -1531,12 +1532,21 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     are also compared by their skeletons in Unicode's confusables (UTS #39, version 18.0.0): as
     written, case-folded and upper-cased. So `уіаn-сhаt` in Cyrillic reads as `yian-chat`, and
     `ΚΙΜ` in Greek as `Kim`.
+  - They are compared by their words and numbers alone too. Small capitals then read as letters,
+    and what separates the words (spaces, `_` and dashes) and any `.`, `,`, `!`, `?`, `:` or `;` at
+    the end don't count. So `ᴛʜᴇ ᴜꜱᴇʀ`, `theuser`, `the_user` and `the user.` read as `the user`,
+    and `Annmarie` as `Ann Marie`. A number stays a word of its own: `helper 1` reads as
+    `helper-1`, but `r1 2` doesn't read as `r12`.
+  - Names that differ in an accent are distinct, as José and Jose can be two people. So `the úser`
+    doesn't read as `the user`.
   - The check errs toward refusing: `AI` reads as `Al`, `Kim` as `Kirn` and Greek `Αννα` as
     `Anna`. The error names the label it reads as.
   - A lookalike in the other case gets through: `Ьob` reads as `bob` but not as `Bob`, and `ſiona`
     as `fiona` but not as `Fiona`. Comparing across cases would also refuse `Ian` beside `Lan`.
   - No label may read as `yian` or `office`, a relay (the word `via`), or a child's (ending in
-    `r<n>`). This holds for lookalikes too, so `Bob, ∨ia Ada` and `greet г3` are refused.
+    `r<n>`). This holds for lookalikes, small capitals, and punctuation or separators at the end
+    too, so `Bob, ∨ia Ada`, `greet г3`, `ʏɪᴀɴ`, `office.` and `office-` are refused. Its words
+    aren't joined for this, so `Yi An` is allowed.
   - No person may read as the owner or another person. A label you give a child also may not read
     as its owner's, a person's, a label above it in the tree, a sibling's that still runs, or the
     label of a background call open on the inbox it reports to. An owner of a run the driver
@@ -1548,10 +1558,11 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   Check names before a run, such as a person you add, with the checks the driver makes:
   `labelRefusal(label)` gives why yian refuses a label alone (`{code, reason}`), or `null`;
   `labelsAlike(label, other)` the first form two labels read alike in (`folded`, `skeleton`,
-  `folded_skeleton` or `upper_skeleton`), or `null`; and `labelClashes(labels)` each label that
-  reads as an earlier one (`{index, readsAs, form}`), in linear time. A refusal's `code` is
-  `empty`, `invisible`, `whitespace`, `hidden_dot`, `double_mark`, `reserved`, `relay` or `child`,
-  and its `reason` ends yian's error (`is reserved: nothing is signed yian or office`).
+  `folded_skeleton`, `upper_skeleton`, or `bare_skeleton` for the words and numbers alone), or
+  `null`; and `labelClashes(labels)` each label that reads as an earlier one (`{index, readsAs,
+  form}`), in linear time. A refusal's `code` is `empty`, `invisible`, `whitespace`, `hidden_dot`,
+  `double_mark`, `reserved`, `relay` or `child`, and its `reason` ends yian's error (`is reserved:
+  nothing is signed yian or office`).
 
   ```ts check=fragment
   import { labelClashes, labelRefusal } from "@ngocbh/yian/run";

@@ -77,6 +77,7 @@ import { FunctionTool, tool } from "../src/tools/function_tools.ts";
 import { mcpServer, type McpServerOptions } from "../src/tools/mcp.ts";
 import { registerTool, TOOL_REGISTRY, toolGroups } from "../src/tools/registry.ts";
 import { BackgroundDetached, isBackgroundCancelled } from "../src/tools/background.ts";
+import { YianTypeError } from "../src/typesys/errors.ts";
 import type { JsonObject } from "../src/typesys/json.ts";
 import { renderValuePath, TypedValue } from "../src/typesys/values.ts";
 import { withAppendHook } from "./helpers/append_hook.ts";
@@ -4374,7 +4375,7 @@ describe("labels", () => {
     expect(() => owner("yian-chat", ["greet r3"])).toThrow("a person's label 'greet r3' reads as a child run's");
     expect(() => owner("yian-chat", ["Bob, \u13d9ia Ada"])).toThrow("'Bob, \u13d9ia Ada' reads as a relay");
     // No person reads as the owner or as another person, by NFKC and full case folding.
-    expect(() => owner("the user", ["The User"])).toThrow("a person's label 'The User' reads as the owner's");
+    expect(() => owner("the user", ["The User"])).toThrow("a person's label 'The User' reads as the owner's, 'the user'");
     expect(() => owner("yian-chat", ["Strau\u00df", "STRAUSS"])).toThrow("a person's label 'STRAUSS' reads as");
     // Nor by Unicode's confusables as written (Cyrillic capital I as l), or case-folded (Greek upsilon as u).
     expect(() => owner("yian-chat", ["lena", "\u0406ena"])).toThrow("'\u0406ena' reads as the person 'lena'");
@@ -4393,6 +4394,11 @@ describe("labels", () => {
     expect(() => owner("yian-chat", ["Chen", "\u03f9hen"])).toThrow("'\u03f9hen' reads as the person 'Chen'");
     expect(() => owner("yian-chat", ["shell l", "shell \ufe31"])).toThrow("'shell \ufe31' reads as the person");
     expect(owner("Olivia").label).toBe("Olivia");
+    // A list of names, as a run's people are; each signs the person's presses, so it must be a label too.
+    for (const people of ["Ada", [""], [1], [, "Ada"], ["Ada", , "Bo"]]) {
+      expect(() => owner("yian-chat", people as string[])).toThrow(new YianTypeError("an owner's people must be a list of names"));
+    }
+    expect(() => owner("yian-chat", ["Via Smith"])).toThrow("a person's label 'Via Smith' reads as a relay");
     const made = owner("yian-chat", ["the user"]);
     expect([made.label, made.people, made.inbox]).toEqual(["yian-chat", ["the user"], null]);
   });
@@ -4452,6 +4458,30 @@ describe("labels", () => {
   );
 
   test(
+    "the driver passes over an id whose label reads as the owner, a person, a label above it or a running sibling, and leaves no folder",
+    async () => {
+      const children = childRuns();
+      const [greet, ask] = [await flow(GREET), await flow(ASK)];
+      const owner = children.owner({ runId: CHAT, group: "flows", label: "greet_r7", people: ["Greet-R1", "greet_r11"] });
+      const start = async (by: ChildFlowOwner) => (await by.start(greet, { who: "a" })).id;
+      const asks = async (label: string) => {
+        const { id } = await owner.start(ask, {}, { label });
+        await settled(children, id);
+        return id;
+      };
+      expect([await start(owner), await asks("greet_r4"), await start(owner)]).toEqual(["r2", "r3", "r5"]);
+      // Its own child runs greet flows under that child's label, with the chat's above it.
+      expect(await asks("greet_r9")).toBe("r6");
+      const sub = children.owner({ runId: `${CHAT}-r6`, group: "flows" });
+      expect([await start(sub), await start(sub), await start(sub)]).toEqual(["r8", "r10", "r12"]);
+      const made = ["r2", "r3", "r5", "r6", "r6-r8", "r6-r10", "r6-r12"].map((id) => `${CHAT}-${id}`);
+      expect(readdirSync(join(root, "runs")).toSorted()).toEqual(made.toSorted());
+      expect(children.owner({ runId: `${CHAT}-r5`, group: "flows" }).label).toBe("greet r5");
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a child's label can't read as a label above it, or as a sibling's that still runs",
     async () => {
       const children = childRuns();
@@ -4467,7 +4497,7 @@ describe("labels", () => {
       const shell = await owner.start(ask, {}, { label: "shell 1" });
       const waiting = await settled(children, shell.id);
       await expect(owner.start(greet, { who: "c" }, { label: "Shell 1" })).rejects.toThrow(
-        `a child's label 'Shell 1' reads as run ${shell.id}'s, which still runs`,
+        `a child's label 'Shell 1' reads as 'shell 1', the label of run ${shell.id}, which still runs`,
       );
       // Not a sibling: another owner's child.
       await sub.start(greet, { who: "d" }, { label: "shell 1" });
@@ -4591,12 +4621,54 @@ describe("labels", () => {
         const sibling = await owner.start(ask, {}, { label: like.sibling[0] });
         await settled(children, sibling.id);
         await expect(owner.start(greet, { who: "c" }, { label: like.sibling[1] })).rejects.toThrow(
-          `a child's label '${like.sibling[1]}' reads as run ${sibling.id}'s, which still runs`,
+          `a child's label '${like.sibling[1]}' reads as '${like.sibling[0]}', the label of run ${sibling.id}, which still runs`,
         );
       },
       TIMEOUT,
     );
   }
+
+  test(
+    "a label that differs only in small capitals, word separators or punctuation at its end is refused, naming what it reads as",
+    async () => {
+      const children = childRuns();
+      const owner = (label: string, people: string[] = [], more = {}) => children.owner({ runId: CHAT, group: "flows", label, people, ...more });
+      expect(() => owner("office.")).toThrow("an owner's label 'office.' is reserved: nothing is signed yian or office");
+      expect(() => owner("yian-chat", ["Yian_Chat"])).toThrow("a person's label 'Yian_Chat' reads as the owner's, 'yian-chat'");
+      expect(() => owner("yian-chat", ["Ann Marie", "Annmarie"])).toThrow("a person's label 'Annmarie' reads as the person 'Ann Marie'");
+      expect(owner("yian-chat", ["Jos\u00e9", "Jose", "Yi An"]).people).toHaveLength(3);
+
+      // The owner's run, recorded before: its background call still runs, and the new handle's children avoid its label.
+      const log = join(root, "boss.jsonl");
+      const build = slowTool({ wait: 0 });
+      const model = new ScriptedModel([callReply(["build", {}, "c1"]), textReply("started")], OPENAI);
+      const options = { log, env: NO_ENV, tools: { build: build.tool }, models: serving(model) };
+      await runFlow(await flow(chatLoop()), {}, { ...options, runId: CHAT });
+      await send(log, "m", userText("go"), { env: NO_ENV });
+      await advance(options);
+      const boss = owner("yian-chat", ["the user"], { log, inbox: "m" });
+      // Its children's reports would steer its agent.
+      const hold = await boss.hold();
+      const [greet, ask] = [await flow(GREET), await flow(ASK)];
+      const asking = await boss.start(ask, {}, { label: "shell 1" });
+      await settled(children, asking.id);
+      for (const [label, why] of [
+        ["yian.chat.", null],
+        ["yianchat", "reads as its owner's, 'yian-chat'"],
+        ["\u1d1b\u029c\u1d07 \u1d1c\ua731\u1d07\u0280", "reads as the person 'the user'"],
+        ["shell-1", `reads as 'shell 1', the label of run ${asking.id}, which still runs`],
+        ["Build-1", "reads as 'build 1', the label of a background call open on the inbox it reports to"],
+        ["shell-11", null],
+      ] as const) {
+        const start = boss.start(greet, { who: "a" }, { label });
+        if (why === null) await start;
+        else await expect(start).rejects.toThrow(`a child's label ${reprText(label)} ${why}`);
+      }
+      await hold.release();
+      await disposeBackground(log);
+    },
+    TIMEOUT,
+  );
 
   test(
     "a start that fails leaves its run id unlabelled",
@@ -6295,15 +6367,15 @@ describe("background calls", () => {
       const owner = children.owner({ runId: CHAT, group: "flows", label: "yian-chat", people: ["Ada"] });
       const starting = (by: ChildFlowOwner, label: string) =>
         flow(BUILDS).then((builds) => by.start(builds, {}, { tools: { build: slowTool({ label }).tool } }));
-      await expect(starting(owner, "Yian-Chat")).rejects.toThrow("tool `build`'s label `Yian-Chat` reads as `yian-chat`, one of the people");
-      await expect(starting(owner, "ada")).rejects.toThrow("tool `build`'s label `ada` reads as `Ada`, one of the people");
+      await expect(starting(owner, "Yian-Chat")).rejects.toThrow("tool `build`'s label `Yian-Chat` reads as 'yian-chat', one of the people");
+      await expect(starting(owner, "ada")).rejects.toThrow("tool `build`'s label `ada` reads as 'Ada', one of the people");
       // As in any run, whoever the owner's people are.
-      await expect(starting(owner, "The User")).rejects.toThrow("tool `build`'s label `The User` reads as `the user`, one of the people");
+      await expect(starting(owner, "The User")).rejects.toThrow("tool `build`'s label `The User` reads as 'the user', one of the people");
       await expect(starting(owner, "shell")).rejects.toThrow("tool `build`'s label stem `shell` is reserved for terminal_run");
       // A run its child starts: its owner is the child, and the chat's labels are above it.
       await owner.start(await flow(ECHO), {});
       const grandOwner = children.owner({ runId: `${CHAT}-r1`, group: "flows" });
-      await expect(starting(grandOwner, "yian-chat")).rejects.toThrow("reads as `yian-chat`, one of the people");
+      await expect(starting(grandOwner, "yian-chat")).rejects.toThrow("reads as 'yian-chat', one of the people");
       // Before anything is written: no child took an id.
       expect(children.live().map((child) => child.id)).toEqual(["r1"]);
     },

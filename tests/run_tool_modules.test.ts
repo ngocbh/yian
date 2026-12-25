@@ -752,7 +752,7 @@ test("a run checks a module tool's label at its start, as a host tool's", async 
   const log = join(dir, "log.jsonl");
 
   await expect(runFlow(flow, {}, { log, env: hostEnv(dir), background: { people: ["Ada"] } })).rejects.toThrow(
-    "tool `build`'s label `Ada` reads as `Ada`, one of the people",
+    "tool `build`'s label `Ada` reads as 'Ada', one of the people",
   );
   expect(existsSync(log)).toBe(false);
 });

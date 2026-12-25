@@ -2,17 +2,19 @@
  * The checks yian makes of the labels that name who speaks, as the child-flow toolkit makes them
  * and a host makes them of its own names before a run. A label is refused alone when it doesn't
  * read as it looks, or reads as a label only yian gives (`labelRefusal`). Two labels clash when
- * they read alike (`labelsAlike`): after NFKC normalization and case folding, or by their skeletons
- * in Unicode's confusables (UTS #39). `labelClashes` finds each label of a list that reads as an
- * earlier one, in linear time. `checkedLabel` throws for a label refused alone, as yian refuses one
- * a host gives it.
+ * they read alike (`labelsAlike`): after NFKC normalization and case folding, by their skeletons in
+ * Unicode's confusables (UTS #39), or by those skeletons once small capitals, what separates the
+ * words and punctuation at the end don't count. `labelClashes` finds each label of a list that reads
+ * as an earlier one, in linear time. `checkedLabel` throws for a label refused alone, as yian refuses
+ * one a host gives it. `checkedNames` checks a list of names no label may read as.
  *
- * Knows about: Unicode's confusables, and yian's errors and how they quote text.
+ * Knows about: Unicode's confusables, what a list is, and yian's errors and how they quote text.
  */
 
 import { CONFUSABLES } from "./confusables.ts";
 import { reprText } from "./diagnostics.ts";
 import { YianRangeError, YianTypeError } from "./typesys/errors.ts";
+import { isList } from "./typesys/values.ts";
 
 /** Why yian refuses a label alone (`labelRefusal`). */
 export type LabelRefusalCode =
@@ -35,9 +37,11 @@ export interface LabelRefusal {
 /**
  * A form labels are compared by, each against the same form of the other: the label NFKC-normalized
  * and fully case-folded (`folded`), or its confusable skeleton as written (`skeleton`), case-folded
- * (`folded_skeleton`) or upper-cased (`upper_skeleton`).
+ * (`folded_skeleton`) or upper-cased (`upper_skeleton`); or one of those skeletons of its words and
+ * numbers alone (`bare_skeleton`): small capitals as letters, the words joined, and no punctuation at
+ * the end.
  */
-export type LabelForm = "folded" | "skeleton" | "folded_skeleton" | "upper_skeleton";
+export type LabelForm = "folded" | "skeleton" | "folded_skeleton" | "upper_skeleton" | "bare_skeleton";
 
 /** A label of a list that reads as an earlier one (`labelClashes`), by their places in the list. */
 export interface LabelClash {
@@ -50,7 +54,10 @@ export interface LabelClash {
 }
 
 /** The forms `labelForms` gives, in its order. */
-const FORMS: readonly LabelForm[] = ["folded", "skeleton", "folded_skeleton", "upper_skeleton"];
+const FORMS: readonly LabelForm[] = [
+  "folded", "skeleton", "folded_skeleton", "upper_skeleton",
+  "bare_skeleton", "bare_skeleton", "bare_skeleton",
+];
 
 /**
  * What a label may not hold, as it doesn't show or doesn't read as what it is: control, format and
@@ -71,7 +78,26 @@ const DOTTED_TWICE = /[\p{Soft_Dotted}ıȷ][\p{Mn}\p{Me}]*̇/u;
 /** The same nonspacing mark twice on one character, once decomposed, which shows as once. */
 const MARKED_TWICE = /([\p{Mn}\p{Me}])[\p{Mn}\p{Me}]*\1/u;
 
-/** What no label may read as (`labelForms`): nothing is signed `yian` or `office`. */
+/** Small capitals (there is none for `x`) and two lookalikes, each with the letter it looks like, which case folding doesn't give. */
+const SMALL_CAPITALS: Readonly<Record<string, string>> = {
+  "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ꜰ": "f", "ɢ": "g", "ʜ": "h",
+  "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l", "ᴍ": "m", "ɴ": "n", "ᴏ": "o", "ᴘ": "p", "ꞯ": "q",
+  "ʀ": "r", "ꜱ": "s", "ᴛ": "t", "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y", "ᴢ": "z", "ᴩ": "p", "ꚍ": "t",
+};
+
+/** A character that is part of a word, whatever sign it looks like: `ʔ`, Arabic `٠` or a Devanagari visarga. */
+const OF_A_WORD = /[\p{L}\p{M}\p{N}]/u;
+
+/** What separates words: whitespace, underscores and dashes. */
+const SEPARATOR = /^[\s\p{Pc}\p{Pd}]$/u;
+
+/** Punctuation that may end a label and says nothing about who it names. */
+const END = /^[.,!?:;]+$/;
+
+/** A run of digits, which stays a word of its own. */
+const NUMBER = /[\p{Nd}\p{No}]+/gu;
+
+/** What no label may read as: nothing is signed `yian` or `office`. */
 const RESERVED: readonly string[] = ["yian", "office"];
 
 /** A child's label (`<flow> r<n>`), as `labelKey` reads a label: one whose last word is `r` and digits. */
@@ -90,8 +116,9 @@ const VIA_LOOKALIKES: Readonly<Record<string, string>> = {
 /**
  * Why yian refuses `label` alone, or `null` when it doesn't: when it is empty, holds an `UNSEEN`
  * character, loose whitespace (`LOOSE_SPACE`) or a mark that doesn't show (`DOTTED_TWICE`,
- * `MARKED_TWICE`), or in any of its forms reads as a reserved label (`yian`, `office`), a relay's
- * (`<person>, via <employee>`) or a child's (`<flow> r<n>`), which only yian gives.
+ * `MARKED_TWICE`), or reads as a reserved label (`yian`, `office`), a relay's (`<person>, via
+ * <employee>`) or a child's (`<flow> r<n>`), which only yian gives: in any of its `writtenForms`, as
+ * it is or as its `trimmedLabel`. Its words aren't joined for this: `Yi An` is a name.
  */
 export function labelRefusal(label: string): LabelRefusal | null {
   const refused = (code: LabelRefusalCode, reason: string): LabelRefusal => Object.freeze({ code, reason });
@@ -111,18 +138,20 @@ export function labelRefusal(label: string): LabelRefusal | null {
   if (MARKED_TWICE.test(decomposed)) {
     return refused("double_mark", "holds the same mark twice on one letter, which shows as once");
   }
-  const forms = labelForms(label);
-  if (RESERVED.some((reserved) => alikeIn(forms, labelForms(reserved)) !== null)) {
-    return refused("reserved", "is reserved: nothing is signed yian or office");
-  }
-  const [key, ...skeletons] = forms as [string, ...string[]];
-  const plain = Array.from(key, (char) => VIA_LOOKALIKES[char] ?? char).join("");
   const patterns = labelPatterns();
-  if (RELAY_LABEL.test(plain) || skeletons.some((form, i) => patterns[i]!.relay.test(form))) {
-    return refused("relay", "reads as a relay (<person>, via <employee>)");
-  }
-  if (CHILD_LABEL.test(key) || skeletons.some((form, i) => patterns[i]!.child.test(form))) {
-    return refused("child", "reads as a child run's (<flow> r<n>)");
+  for (const text of new Set([label, trimmedLabel(label)])) {
+    const forms = writtenForms(text);
+    if (RESERVED.some((reserved) => alikeIn(forms, writtenForms(reserved)) !== null)) {
+      return refused("reserved", "is reserved: nothing is signed yian or office");
+    }
+    const [key, ...skeletons] = forms as [string, ...string[]];
+    const plain = Array.from(key, (char) => VIA_LOOKALIKES[char] ?? char).join("");
+    if (RELAY_LABEL.test(plain) || skeletons.some((form, i) => patterns[i]!.relay.test(form))) {
+      return refused("relay", "reads as a relay (<person>, via <employee>)");
+    }
+    if (CHILD_LABEL.test(key) || skeletons.some((form, i) => patterns[i]!.child.test(form))) {
+      return refused("child", "reads as a child run's (<flow> r<n>)");
+    }
   }
   return null;
 }
@@ -139,6 +168,22 @@ export function checkedLabel(label: unknown, what: string): string {
   if (refusal?.code === "empty") throw new YianRangeError(`${what} must be a non-empty string`);
   if (refusal !== null) throw new YianRangeError(`${what} ${reprText(label)} ${refusal.reason}`);
   return label;
+}
+
+/**
+ * A copy of `names`, a list of names such as a run's people, which no label may read as. A name
+ * needn't be a label: it signs nothing by being listed, so a person may be called `Via Smith`, as no
+ * label may. `what` names the list in the error, and `kind` what it holds.
+ *
+ * @throws {TypeError} When it isn't a list, or an entry isn't non-empty text, as a hole isn't.
+ */
+export function checkedNames(names: unknown, what: string, kind = "names"): string[] {
+  // Copied first: `every` passes over a hole, which the copy holds as `undefined`.
+  const copy: unknown[] | null = isList(names) ? [...names] : null;
+  if (copy === null || !copy.every((name) => typeof name === "string" && name !== "")) {
+    throw new YianTypeError(`${what} must be a list of ${kind}`);
+  }
+  return copy as string[];
 }
 
 /** The first form (`LabelForm`) in which `label` and `other` read alike, or `null` for none. */
@@ -210,17 +255,50 @@ function skeleton(text: string): string {
   return Array.from(plain, (char) => table.get(char.codePointAt(0)!) ?? char).join("").normalize("NFD");
 }
 
-/**
- * The forms `label` is compared by, in `FORMS`' order: its `labelKey`, and its `skeleton` as
- * written, case-folded and upper-cased, so a label that looks like another in either case reads as
- * it.
- */
+/** The forms `label` is compared by, in `FORMS`' order: its `writtenForms`, and the skeletons of its `bareLabel`. */
 function labelForms(label: string): readonly string[] {
+  return [...writtenForms(label), ...writtenForms(bareLabel(label)).slice(1)];
+}
+
+/**
+ * The forms of `label` as it is written: its `labelKey`, and its `skeleton` as written, case-folded
+ * and upper-cased, so a label that looks like another in either case reads as it.
+ */
+function writtenForms(label: string): readonly string[] {
   const key = labelKey(label);
   return [key, skeleton(label), skeleton(key), skeleton(label.normalize("NFKC").toUpperCase())];
 }
 
-/** The first form in which labels of `forms` and `theirs` (`labelForms`) read alike, or `null`. */
+/**
+ * `label`'s words and numbers alone: its `trimmedLabel` with the words joined. Each number stays
+ * apart from what is beside it, so `helper 1` reads as `helper-1` but `r1 2` not as `r12`. A label
+ * that holds nothing else is itself.
+ */
+function bareLabel(label: string): string {
+  const spaced = Array.from(trimmedLabel(label), (char) => (separates(char) ? " " : char)).join("");
+  // A line break sets each number apart: no label holds one here, as what separates words is a space now.
+  const bare = spaced.replace(NUMBER, "\n$&\n").replaceAll(" ", "");
+  return bare === "" ? label : bare;
+}
+
+/** `label` with its small capitals as letters, and without the punctuation and separators at its end. */
+function trimmedLabel(label: string): string {
+  const chars = Array.from(label, (char) => SMALL_CAPITALS[char] ?? char);
+  while (chars.length > 0 && (separates(chars.at(-1)!) || END.test(shownSign(chars.at(-1)!)))) chars.pop();
+  return chars.join("");
+}
+
+/** Whether `char` separates words, or looks like a sign that does. */
+function separates(char: string): boolean {
+  return SEPARATOR.test(char) || SEPARATOR.test(shownSign(char));
+}
+
+/** The sign `char` looks like in Unicode's confusables, as `!` for `！`; `char` itself when it is part of a word. */
+function shownSign(char: string): string {
+  return OF_A_WORD.test(char) ? char : skeleton(char.normalize("NFKC"));
+}
+
+/** The first form in which labels of `forms` and `theirs` read alike, or `null`: both `labelForms`, or both `writtenForms`. */
 function alikeIn(forms: readonly string[], theirs: readonly string[]): LabelForm | null {
   const at = forms.findIndex((form, i) => form === theirs[i]);
   return at < 0 ? null : FORMS[at]!;
@@ -230,12 +308,12 @@ function alikeIn(forms: readonly string[], theirs: readonly string[]): LabelForm
 let skeletonPatterns: readonly { readonly relay: RegExp; readonly child: RegExp }[] | undefined;
 
 /**
- * `RELAY_LABEL` and `CHILD_LABEL` for each of `labelForms`' skeletons: `via`, `r` and the digits as
+ * `RELAY_LABEL` and `CHILD_LABEL` for each of `writtenForms`' skeletons: `via`, `r` and the digits as
  * that skeleton writes them, so a lookalike of a relay's or a child's label reads as one.
  */
 function labelPatterns(): readonly { readonly relay: RegExp; readonly child: RegExp }[] {
   if (skeletonPatterns === undefined) {
-    const written = (text: string) => labelForms(text).slice(1).map(literal);
+    const written = (text: string) => writtenForms(text).slice(1).map(literal);
     const [via, r] = [written("via"), written("r")];
     const digits = Array.from("0123456789", written);
     skeletonPatterns = via.map((word, i) => ({

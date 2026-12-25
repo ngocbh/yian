@@ -1041,9 +1041,9 @@ describe("set members of FunctionTools", () => {
     ["two tools of one name", "notes", [noted("read"), noted("read")], "name_clash", "tool group 'notes' holds two tools named 'read'"],
     ["a tool shown under a reserved name", "background", [noted("wait")], "reserved_name", "would show as `background_wait`, a name yian reserves"],
     ["a name a model can't call", "notes", [noted("re ad")], "bad_name", "would show as `notes_re ad`"],
-    ["a label that reads as a person", "notes", [noted("read"), noted("sync", label("the user"))], "refused_label", "tool `notes_sync`'s label `the user` reads as `the user`, one of the people"],
+    ["a label that reads as a person", "notes", [noted("read"), noted("sync", label("the user"))], "refused_label", "tool `notes_sync`'s label `the user` reads as 'the user', one of the people"],
     ["a reserved label", "notes", [noted("sync", label("shell"))], "refused_label", "tool `notes_sync`'s label stem `shell` is reserved for shell"],
-    ["a name that reads as a person", "ada", [noted("lee", label())], "refused_label", "tool `ada_lee`'s label `ada_lee` reads as `ada_lee`, one of the people"],
+    ["a name that reads as a person", "ada", [noted("lee", label())], "refused_label", "tool `ada_lee`'s label `ada_lee` reads as 'ada_lee', one of the people"],
   ];
   test.each(NAMING)("an array with %s is left out of a set's grant, and fails the start that names it", async (_what, key, tools, reason, failure) => {
     const background = { people: ["the user", "ada_lee"], reserved: { shell: ["shell"] } };
@@ -1069,6 +1069,25 @@ describe("set members of FunctionTools", () => {
     expect(named.result.failure!.message).toContain("agent node 'worker'");
     expect(named.result.failure!.message).toContain(failure);
     expect(named.model.requests).toEqual([]);
+  });
+
+  test("a resume whose people an array's label reads as leaves the array out of a set's grant, and fails the agent that names it", async () => {
+    const resumed = async (grants: string) => {
+      const tools = { mcp: toolGroups({ ok: [noted("fine")], notes: [noted("sync", label("minh-tran"))] }) };
+      const replies = () => serving(new ScriptedModel([textReply("done")], CONFIG));
+      const { log, env, drive } = await chat(chatLoop({ tools: [grants] }), { tools, models: replies() }, "go");
+      await send(log, "m", userText("go on"), { env });
+      const result = await advance({ ...drive, models: replies(), background: { people: ["Minh Tran"] } });
+      const offers = steps<ToolOffer>(log, "tools_offered").map((offer) => offer.left_out.map(({ group, reason }) => [group, reason]));
+      return { log, result, offers };
+    };
+    const set = await resumed("mcp");
+    expect(set.result.status).toBe("waiting");
+    expect(set.offers).toEqual([[], [["notes", "refused_label"]]]);
+    await expectRequestsRebuild(set.log);
+    const named = await resumed("notes");
+    expect(named.offers).toEqual([[]]);
+    expect(named.result.failure!.message).toBe("agent node 'loop#1/chat': tool `notes_sync`'s label `minh-tran` reads as 'Minh Tran', one of the people");
   });
 
   describe("past the most tools a request may hold", () => {

@@ -439,10 +439,33 @@ output: \${reply.output}
     );
     // As `runFlow` takes its `background.people`: `null` is the default.
     expect(thrown(() => signInputs(any, {}, { author: "the user", people: null }))).toBeInstanceOf(YianRangeError);
-    for (const bad of ["Ada", [""], [1]]) {
+    // Neither a hole nor anything else that isn't text is a name.
+    for (const bad of ["Ada", [""], [1], ["Ada", null], [, "Ada"], ["Ada", , "Bo"], Array(1)]) {
       const error = thrown(() => signInputs(any, {}, { author: AUTHOR, people: bad as unknown as string[] }));
       expect(error).toEqual(new YianTypeError("people must be a list of names"));
     }
+  });
+
+  test("a person may have a name that signs nothing, and an author may not read as it", async () => {
+    const any = await flowOf("  said: !Any");
+    const people = ["Via Smith", "Yian", "Paul R2", "ada ", "Ann  Marie"];
+    expect(signInputs(any, { said: said("a") }, { author: AUTHOR, people })).toEqual({ said: signedSaid("a") });
+    const refused = [
+      ["Ada", `an author 'Ada' reads as the person 'ada '`],
+      ["Annmarie", "an author 'Annmarie' reads as the person 'Ann  Marie'"],
+      ["Via Smith", "an author 'Via Smith' reads as a relay (<person>, via <employee>)"],
+      ["Yian", "an author 'Yian' is reserved: nothing is signed yian or office"],
+    ];
+    for (const [author, why] of refused) {
+      expect(thrown(() => signInputs(any, {}, { author: author!, people }))).toEqual(new YianRangeError(why!));
+    }
+    // The one who signs, though one of them, still needs a label.
+    expect(thrown(() => signInputs(any, {}, { person: "Via Smith", people }))).toEqual(
+      new YianRangeError("a person 'Via Smith' reads as a relay (<person>, via <employee>)"),
+    );
+    expect(signInputs(any, { said: said("a") }, { person: "vsmith", people: ["Via Smith", "vsmith"] })).toEqual({
+      said: { ...signedSaid("a"), author: "vsmith" },
+    });
   });
 
   test("a memory input is left as given, unread; inputs that aren't a record come back as given; a library or no flow throws", async () => {

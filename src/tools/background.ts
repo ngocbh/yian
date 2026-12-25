@@ -291,12 +291,13 @@ export function toolLabelRefusal(label: string, tool: string, labels: Background
     const refused = labelRefusal(text);
     if (refused !== null) return `${of} ${refused.reason}`;
     const person = labels.people.find((name) => labelsAlike(text, name) !== null);
-    if (person !== undefined) return `${of} reads as \`${person}\`, one of the people`;
+    if (person !== undefined) return `${of} reads as ${reprText(person)}, one of the people`;
   }
   for (const [reserved, tools] of Object.entries(labels.reserved)) {
     if (labelsAlike(stem, reserved) === null || tools.includes(tool)) continue;
     const owners = tools.length === 0 ? "" : ` for ${tools.join(", ")}`;
-    return `tool \`${tool}\`'s label stem \`${reserved}\` is reserved${owners}`;
+    const readsAs = stem === reserved ? "" : ` reads as \`${reserved}\`, which`;
+    return `tool \`${tool}\`'s label stem \`${stem}\`${readsAs} is reserved${owners}`;
   }
   return null;
 }

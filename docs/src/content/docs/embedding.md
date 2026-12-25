@@ -204,7 +204,7 @@ layer's.
 | `context` | `undefined` | Your app object; tools read it as `ctx.context`. Never recorded |
 | `completesCalls` | `false` | Set it when your host answers pending calls (see [Pending host calls](#pending-host-calls)); a tool module's tool can pend only then. `advance` takes it too. Never recorded |
 | `beforeToolCall` | none | Checks each tool call an agent's model makes before it runs (see [Gate tool calls](#gate-tool-calls)). `advance` takes it too. Never recorded, but the run records that it is gated |
-| `background` | none | `{people, reserved, signers, onNote}`: the names a background call's label may not read as (default `["the user"]`); label stems kept for the tools named, as `{shell: ["terminal_run"]}` (see [Background calls](/agents/#background-calls)); `signers()`, read at each call's move, which gives the labels others sign the run's inboxes with now, such as its [child runs'](#child-flows) (`owner.signers()`), which a call's label avoids as it does another call's (one that throws or gives anything but a list of text is warned of, and the call's label then avoids none; like `people`, it holds for the `runFlow` or `advance` call that passes it); and `onNote(note)`, called in this process as `{log, handle, kind, quiet, seq, outcome}` once a call's end note lands (`end`), a note it sent while it ran lands (`note`, with `quiet` and no `outcome`), it ended while you [held notes](#hold-background-notes) (`held`), the run refused its end note (`refused`; for both, the seq of the `background_settled` that settled it), or your `withdraw` took one of its notes (`taken`), so you can `advance` a run you don't drive. A cancel note this process sends is an `end` with `outcome: "cancelled"` and `quiet: true` (`held` with the cancel's seq, while you hold notes, and `refused`, quiet too, when the run refuses it). yian never moves a waiting run itself. A note that lands while this process moves the run steers it instead, and an `advance` from `onNote` then throws `RunBusyError`. A promise `onNote` returns that rejects is warned of. The last `onNote` given for the run wins, an `advance` that leaves it out keeps it, and `null` clears it. `advance` takes it too. Never recorded |
+| `background` | none | `{people, reserved, signers, onNote}`: the names a background call's label may not read as (default `["the user"]`), which can be [any names](#check-inputs-before-a-run); label stems kept for the tools named, as `{shell: ["terminal_run"]}` (see [Background calls](/agents/#background-calls)); `signers()`, read at each call's move, which gives the labels others sign the run's inboxes with now, such as its [child runs'](#child-flows) (`owner.signers()`), which a call's label avoids as it does another call's (one that throws or gives anything but a list of text is warned of, and the call's label then avoids none; like `people`, it holds for the `runFlow` or `advance` call that passes it); and `onNote(note)`, called in this process as `{log, handle, kind, quiet, seq, outcome}` once a call's end note lands (`end`), a note it sent while it ran lands (`note`, with `quiet` and no `outcome`), it ended while you [held notes](#hold-background-notes) (`held`), the run refused its end note (`refused`; for both, the seq of the `background_settled` that settled it), or your `withdraw` took one of its notes (`taken`), so you can `advance` a run you don't drive. A cancel note this process sends is an `end` with `outcome: "cancelled"` and `quiet: true` (`held` with the cancel's seq, while you hold notes, and `refused`, quiet too, when the run refuses it). yian never moves a waiting run itself. A note that lands while this process moves the run steers it instead, and an `advance` from `onNote` then throws `RunBusyError`. A promise `onNote` returns that rejects is warned of. The last `onNote` given for the run wins, an `advance` that leaves it out keeps it, and `null` clears it. `advance` takes it too. Never recorded |
 | `onEvent`, `onStream` | none | Event callbacks (see [Events](#events)) |
 | `onConsole` | none | Takes each line the run's CODE nodes print, and what a tool module prints during a node's call, as `{ runId, node, method, text }`, instead of `console`; `advance` takes it too |
 | `live` | none | A `LiveChannel` a viewer follows |
@@ -572,6 +572,11 @@ or `tool_result` (at that item). A model that passes one forges the agent's own 
 - `person` is one of `people`, spelled the same, and a label `labelRefusal` takes; another throws,
   and so does giving both `author` and `person`.
 - `people` are the run's, as you give `runFlow` in `background.people` (default `["the user"]`).
+  They can be any names, each non-empty text, so a person may be called `Via Smith` or `Yian`. No
+  author or `person` may: what signs a message must not pass for yian or for a relay it makes
+  (`<person>, via <employee>`), while a name in `people` signs nothing. It only keeps every label
+  that reads as it from the others. To sign as such a person, list their handle too, and give that
+  as `person`.
 - `env` is the one you give `runFlow`: the walk reads as many levels as that run takes.
 - A memory input, an input the flow doesn't declare, and inputs that aren't a record come back as
   given, for `runFlow` to bind or refuse.
@@ -1509,7 +1514,8 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
 - **Ids.** Children are `r1`, `r2`, ..., numbered across the driver. A child's run id is
   `<owner's run id>-r<n>`. Pass `tools` as a function of the child's run id to give it tools that
   act as that run, such as an owner of its own. A new driver passes over an id whose run folder an
-  earlier process left, but it doesn't know that child: it neither drives nor reaches it.
+  earlier process left, but it doesn't know that child: it neither drives nor reaches it. It also
+  passes over an id whose label would read as a label above the child or a running sibling's.
 - **Tools.** A child gets the registered tools, those the driver's option `tools` returns and those
   its `start` passes; of two with one name, the later one. The driver calls `tools(runId)` before each
   `runFlow` and `advance` it makes, for the children a model starts too. So a [tool set](#tool-sets)
@@ -1520,7 +1526,7 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
 - **Labels.** Labels name who speaks, and you supply them; yian keeps them from passing for one
   another.
   - An owner's `label` is the agent's name (`yian-chat`), and `people` are the people who act
-    through it (`the user` in `yian chat`).
+    through it (`the user` in `yian chat`). Each needs a label too, as it signs what they press.
   - A child's label is `<flow> r<n>`: its flow's id with accents dropped, each run of characters
     outside `A-Za-z0-9._-` made one `_`, cut at 40 characters (`review_flow r1`). Pass `label` to
     `start` to give it one of your own, such as an instrument's name (`shell 1`).
@@ -1531,12 +1537,21 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
     are also compared by their skeletons in Unicode's confusables (UTS #39, version 18.0.0): as
     written, case-folded and upper-cased. So `уіаn-сhаt` in Cyrillic reads as `yian-chat`, and
     `ΚΙΜ` in Greek as `Kim`.
+  - They are compared by their words and numbers alone too. Small capitals then read as letters,
+    and what separates the words (spaces, `_` and dashes) and any `.`, `,`, `!`, `?`, `:` or `;` at
+    the end don't count. So `ᴛʜᴇ ᴜꜱᴇʀ`, `theuser`, `the_user` and `the user.` read as `the user`,
+    and `Annmarie` as `Ann Marie`. A number stays a word of its own: `helper 1` reads as
+    `helper-1`, but `r1 2` doesn't read as `r12`.
+  - Names that differ in an accent are distinct, as José and Jose can be two people. So `the úser`
+    doesn't read as `the user`.
   - The check errs toward refusing: `AI` reads as `Al`, `Kim` as `Kirn` and Greek `Αννα` as
     `Anna`. The error names the label it reads as.
   - A lookalike in the other case gets through: `Ьob` reads as `bob` but not as `Bob`, and `ſiona`
     as `fiona` but not as `Fiona`. Comparing across cases would also refuse `Ian` beside `Lan`.
   - No label may read as `yian` or `office`, a relay (the word `via`), or a child's (ending in
-    `r<n>`). This holds for lookalikes too, so `Bob, ∨ia Ada` and `greet г3` are refused.
+    `r<n>`). This holds for lookalikes, small capitals, and punctuation or separators at the end
+    too, so `Bob, ∨ia Ada`, `greet г3`, `ʏɪᴀɴ`, `office.` and `office-` are refused. Its words
+    aren't joined for this, so `Yi An` is allowed.
   - No person may read as the owner or another person. A label you give a child also may not read
     as its owner's, a person's, a label above it in the tree, a sibling's that still runs, or the
     label of a background call open on the inbox it reports to. An owner of a run the driver
@@ -1548,10 +1563,11 @@ const next = await advance({ log, tools: { ...tools, [owner.group]: flows } });
   Check names before a run, such as a person you add, with the checks the driver makes:
   `labelRefusal(label)` gives why yian refuses a label alone (`{code, reason}`), or `null`;
   `labelsAlike(label, other)` the first form two labels read alike in (`folded`, `skeleton`,
-  `folded_skeleton` or `upper_skeleton`), or `null`; and `labelClashes(labels)` each label that
-  reads as an earlier one (`{index, readsAs, form}`), in linear time. A refusal's `code` is
-  `empty`, `invisible`, `whitespace`, `hidden_dot`, `double_mark`, `reserved`, `relay` or `child`,
-  and its `reason` ends yian's error (`is reserved: nothing is signed yian or office`).
+  `folded_skeleton`, `upper_skeleton`, or `bare_skeleton` for the words and numbers alone), or
+  `null`; and `labelClashes(labels)` each label that reads as an earlier one (`{index, readsAs,
+  form}`), in linear time. A refusal's `code` is `empty`, `invisible`, `whitespace`, `hidden_dot`,
+  `double_mark`, `reserved`, `relay` or `child`, and its `reason` ends yian's error (`is reserved:
+  nothing is signed yian or office`).
 
   ```ts check=fragment
   import { labelClashes, labelRefusal } from "@ngocbh/yian/run";

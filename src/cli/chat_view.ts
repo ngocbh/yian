@@ -328,8 +328,6 @@ export class ChatView {
   readonly #live: LiveRows;
   /** The input box drawn under the spinner, if any. */
   #input: LiveInput | null = null;
-  /** What is written while held (`hold`), written once let go; null while not held. */
-  #held: string[] | null = null;
   /** What `print` was given after its last newline, printed once the line ends. */
   #pending = "";
   #block: Block | null = null;
@@ -374,6 +372,8 @@ export class ChatView {
   #model: string | null = null;
   /** Set while a prompt has the terminal. */
   #paused = false;
+  /** Set while that prompt shows another screen. */
+  #behind = false;
   /** How deep the calls drawing one frame are (`#batch`), and whether that frame is due. */
   #depth = 0;
   #due = false;
@@ -481,15 +481,19 @@ export class ChatView {
 
   /**
    * A prompt takes the terminal (`true`) or gives it back, having left rows on the screen when
-   * `printed`. Meanwhile the prompt draws over the live rows, and they come back as it ends.
+   * `printed`. Meanwhile the prompt draws over the live rows, and they come back as it ends. With
+   * `screen`, it shows another screen, and nothing is drawn behind it: a frame would be made for the
+   * window as it is then, which may have another size once it shows.
    */
-  active(active: boolean, printed = false): void {
+  active(active: boolean, printed = false, screen = false): void {
     this.#batch(() => {
       this.#paused = active;
+      this.#behind = active && screen;
       if (active) return;
       if (printed) this.#blank = false;
       // The prompt shows the cursor as it ends; the turn hides it again.
       if (this.#turn !== null) this.#live.hideCursor(true);
+      this.#trim();
       this.#redraw();
     });
   }
@@ -525,20 +529,6 @@ export class ChatView {
       const colour = this.#output.isTTY === true && !this.#env("NO_COLOR");
       this.#commit(userRows(sanitize(line).replaceAll("\n", "⏎"), this.#width(), colour));
     });
-  }
-
-  /**
-   * Hold what the view writes (`true`) while another screen is up, and write it all once let go,
-   * so the screen it comes back to is drawn as if it had stayed.
-   */
-  hold(held: boolean): void {
-    if (held) {
-      this.#held ??= [];
-      return;
-    }
-    const text = this.#held?.join("") ?? "";
-    this.#held = null;
-    if (text !== "") this.#output.write(text);
   }
 
   /** A chunk of streamed text: a reply's is drawn after `⏺ `, a new model call starting a block. */
@@ -876,17 +866,18 @@ export class ChatView {
 
   /**
    * Draw the live rows again, in place of those on screen, with the rows to print for good above
-   * them. While a prompt has the terminal, only those rows are printed, above the prompt.
+   * them. While a prompt has the terminal, only those rows are printed, above the prompt; they wait
+   * for its end if it shows another screen.
    */
   #redraw(): void {
     if (this.#depth > 0) {
       this.#due = true;
       return;
     }
-    const emit = (text: string) => this.#emit(text);
-    if (this.#paused) return this.#live.flush(emit);
+    if (this.#behind) return;
+    if (this.#paused) return this.#live.flush();
     const { rows, cursor } = this.#liveRows();
-    this.#live.draw(rows, cursor, emit);
+    this.#live.draw(rows, cursor);
   }
 
   /**
@@ -904,12 +895,6 @@ export class ChatView {
         this.#redraw();
       }
     }
-  }
-
-  /** Write `text` on the output, or keep it while held. */
-  #emit(text: string): void {
-    if (this.#held !== null) this.#held.push(text);
-    else this.#output.write(text);
   }
 
   /** Turn the spinner once each `SPIN_MS`, until `signal` aborts. */

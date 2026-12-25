@@ -193,9 +193,13 @@ function wrap(line: Row[], columns: number, at: number): { rows: Row[]; row: num
   return { rows, row, col };
 }
 
-/** A fake TTY drawn on a `ResizingScreen` of `kind`; `resize` resizes both, then emits `resize`. */
+/**
+ * A fake TTY drawn on a `ResizingScreen` of `kind`; `resize` resizes both, then emits `resize`. What
+ * is written while the alternate screen is up isn't drawn.
+ */
 export class ResizingOutput extends FakeOutput {
   readonly screen: ResizingScreen;
+  #alternate = false;
 
   constructor(columns: number, rows: number, kind: Kind) {
     super({ columns });
@@ -204,7 +208,10 @@ export class ResizingOutput extends FakeOutput {
   }
 
   override write(chunk: unknown, encoding?: unknown, callback?: unknown): boolean {
-    this.screen.write(String(chunk));
+    for (const part of String(chunk).split(/(\x1b\[\?1049[hl])/)) {
+      if (part.startsWith("\x1b[?1049")) this.#alternate = part.endsWith("h");
+      else if (!this.#alternate) this.screen.write(part);
+    }
     return super.write(chunk, encoding, callback);
   }
 

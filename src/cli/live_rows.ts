@@ -154,9 +154,9 @@ export class LiveRows {
   }
 
   /** `set` then `flush`. */
-  draw(lines: readonly string[], cursor: RowCursor | null, write?: (text: string) => void): void {
+  draw(lines: readonly string[], cursor: RowCursor | null): void {
     this.set(lines, cursor);
-    this.flush(write);
+    this.flush();
   }
 
   /**
@@ -231,10 +231,10 @@ export class LiveRows {
   }
 
   /**
-   * Write the rows staged and the live rows as set, in one write (through `write`, else on the
-   * output): the rows that changed, each over the old one; nothing when nothing changed.
+   * Write the rows staged and the live rows as set, in one write: the rows that changed, each over
+   * the old one; nothing when nothing changed.
    */
-  flush(write: (text: string) => void = (text) => void this.#output.write(text)): void {
+  flush(): void {
     let staged = this.#staged;
     const want = this.#want ?? { lines: this.#lines, cursor: this.#cursor };
     this.#staged = [];
@@ -328,7 +328,7 @@ export class LiveRows {
       prev = [];
       before = null;
     }
-    this.#recent.push(...staged);
+    this.#recent.push(...staged.slice(-rowsOf(this.#output)));
     this.#recent.splice(0, Math.max(0, this.#recent.length - rowsOf(this.#output)));
     const lines = want.lines;
     const tops: number[] = [];
@@ -372,7 +372,7 @@ export class LiveRows {
     if (out === "" && show === this.#visible) return;
     const hide = this.#visible ? HIDE_CURSOR : "";
     this.#visible = show;
-    write(`${SYNC_ON}${hide}${out}${show ? SHOW_CURSOR : ""}${SYNC_OFF}`);
+    this.#output.write(`${SYNC_ON}${hide}${out}${show ? SHOW_CURSOR : ""}${SYNC_OFF}`);
   }
 }
 

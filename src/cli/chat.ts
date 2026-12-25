@@ -396,13 +396,12 @@ function onStatusOf(runs: ChildFlows, id: string, listener: () => void): () => v
  * The run list under the chat's input box (`runRows` of the children still live, their times on
  * `scheduler`), drawn again each `LIST_TICK_MS` on `ticker`, and the run view Enter on a row opens:
  * the run's screen (`RunView`), read again from its log each `VIEW_TICK_MS` and as the run's status
- * changes, while the chat's view holds what it draws; the screen says when an approval or a
- * question waits behind it. What the user does there presses `owner`'s tools as `PERSON`.
+ * changes; the screen says when an approval or a question waits behind it. What the user does there
+ * presses `owner`'s tools as `PERSON`.
  */
 function runList(
   runs: ChildFlows,
   owner: ChildFlowOwner,
-  view: ChatView,
   clocks: { scheduler: Scheduler; ticker: Scheduler },
   out: ViewStream,
   env: Env,
@@ -439,22 +438,15 @@ function runList(
         out,
         env,
       );
-      view.hold(true);
-      try {
-        await terminal.showScreen({
-          draw: (columns, rows, waiting) => screen.draw(columns, rows, waiting),
-          cursor: () => screen.cursor(),
-          key: (key) => screen.key(key),
-          subscribe: (redraw) => {
-            const stop = [every(ticker, VIEW_TICK_MS, redraw), onStatusOf(runs, id, redraw), screen.subscribe(redraw)];
-            return () => stop.forEach((each) => each());
-          },
-          // What the chat drew meanwhile goes out before a prompt waiting behind the view draws.
-          onClose: () => view.hold(false),
-        });
-      } finally {
-        view.hold(false);
-      }
+      await terminal.showScreen({
+        draw: (columns, rows, waiting) => screen.draw(columns, rows, waiting),
+        cursor: () => screen.cursor(),
+        key: (key) => screen.key(key),
+        subscribe: (redraw) => {
+          const stop = [every(ticker, VIEW_TICK_MS, redraw), onStatusOf(runs, id, redraw), screen.subscribe(redraw)];
+          return () => stop.forEach((each) => each());
+        },
+      });
     },
   };
 }
@@ -1331,10 +1323,7 @@ export async function chat(
           onInterrupt: () => runs.cancelWaits(),
           by: { kind: "user", name: PERSON },
           view,
-          rows:
-            view === null
-              ? null
-              : runList(runs, owner, view, { scheduler, ticker }, out.stderrStream, env),
+          rows: view === null ? null : runList(runs, owner, { scheduler, ticker }, out.stderrStream, env),
           start,
           // `yian run --resume` refuses a chat's log: an earlier chat goes on in a new one.
           stopped: (path) =>

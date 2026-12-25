@@ -2642,10 +2642,10 @@ async function showScreenDrawsOnTheAlternateScreenAndGivesTheScreenBack(): Promi
 
 async function showScreenSaysWhenAPromptWaitsBehindItAndClosesFirst(): Promise<void> {
   const events: string[] = [];
-  const { input, terminal, view } = setup({ columns: 40, onActive: (on) => events.push(on ? "active" : "inactive") });
+  const onActive = (on: boolean, _: boolean, whole: boolean) => events.push(`${whole ? "screen" : "prompt"} ${on ? "up" : "gone"}`);
+  const { input, terminal, view } = setup({ columns: 40, onActive });
   const screenUp = terminal.showScreen({
     draw: (_columns, _rows, waiting) => [waiting ? "a prompt waits" : "nothing waits"],
-    onClose: () => events.push("closed"),
   });
   await tick();
   assert.deepEqual(view().rows, ["nothing waits"]);
@@ -2658,9 +2658,9 @@ async function showScreenSaysWhenAPromptWaitsBehindItAndClosesFirst(): Promise<v
   assert.deepEqual(view().rows, ["a prompt waits"]);
   input.write("q");
   await screenUp;
-  // The screen's owner is told it closed before the prompt behind takes the terminal.
-  assert.deepEqual(events.slice(0, 3), ["active", "closed", "inactive"]);
   await tick();
+  // The host is told the screen is gone before the prompt behind takes the terminal.
+  assert.deepEqual(events, ["screen up", "screen gone", "prompt up"]);
   input.write(ENTER);
   assert.deepEqual(await line, { value: "" });
   input.write("ada" + ENTER);

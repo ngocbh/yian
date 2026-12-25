@@ -63,9 +63,10 @@ export interface TerminalOptions {
   onStop?: (reason: "interrupt" | "eof") => void;
   /**
    * Called with true when a prompt turn takes the terminal and false when it gives it back, with
-   * `printed` true when the turn left rows on the screen (a collapsed answer, an approval's card).
+   * `printed` true when the turn left rows on the screen (a collapsed answer, an approval's card),
+   * and `screen` true for a turn of `showScreen`, which shows another screen meanwhile.
    */
-  onActive?: (active: boolean, printed: boolean) => void;
+  onActive?: (active: boolean, printed: boolean, screen: boolean) => void;
   /**
    * Write each prompt once as it opens, with no escape codes or carriage returns, and leave the
    * input in cooked mode: for an output or input that isn't a terminal.
@@ -162,8 +163,6 @@ interface Widget<T> {
   watch?(redraw: () => void): () => void;
   /** Drawn on the whole (alternate) screen, which the terminal gives back as it was. */
   screen?: boolean;
-  /** Called once the widget has left the screen, before the turn behind it can draw. */
-  closed?(): void;
   /**
    * Its rows stay drawn once it has ended, under the line it collapses to, for what draws on the
    * live rows next to repaint over rather than erase.
@@ -2116,16 +2115,15 @@ export class Terminal {
 
   /**
    * Show `draw`'s rows on the whole screen, the alternate one, until Escape, `q`, Enter or Ctrl-C,
-   * or `signal` aborts; then give back the screen as it was and call `onClose`, before any prompt
-   * queued behind takes the terminal. `draw` gets the columns, the rows and whether a prompt that
-   * wants an answer (any but a `readLine`) waits behind the screen, and is called again on each
-   * `subscribe` callback, each key, each time that changes and each resize the output tells of (and
-   * before a key once the size changed since the last frame); rows past the screen's height are
-   * left out and each is cut to the width. `cursor` places the cursor after each draw, as a
-   * prompt's frame does (its row among the rows, and the text before it there); `null` hides it.
-   * Given `key`, every key but Ctrl-C goes to it (a paste as one key), with whether a prompt waits
-   * behind, in place of the keys that close the screen; it returns whether to close it. Does
-   * nothing on a plain terminal or an input that isn't a TTY, and when the terminal is closed.
+   * or `signal` aborts; then give back the screen as it was. `draw` gets the columns, the rows and
+   * whether a prompt that wants an answer (any but a `readLine`) waits behind the screen, and is
+   * called again on each `subscribe` callback, each key, each time that changes and each resize the
+   * output tells of (and before a key once the size changed since the last frame); rows past the
+   * screen's height are left out and each is cut to the width. `cursor` places the cursor after each
+   * draw, as a prompt's frame does (its row among the rows, and the text before it there); `null`
+   * hides it. Given `key`, every key but Ctrl-C goes to it (a paste as one key), with whether a
+   * prompt waits behind, in place of the keys that close the screen; it returns whether to close it.
+   * Does nothing on a plain terminal or an input that isn't a TTY, and when the terminal is closed.
    * Ctrl-C leaves the terminal open.
    */
   async showScreen(options: {
@@ -2133,7 +2131,6 @@ export class Terminal {
     cursor?: () => { row: number; before: string } | null;
     key?: (key: Key, waiting: boolean) => boolean;
     subscribe?: (redraw: () => void) => () => void;
-    onClose?: () => void;
     signal?: AbortSignal;
   }): Promise<void> {
     if (this.#plain || this.#input.isTTY !== true || options.signal?.aborted) return;
@@ -2161,11 +2158,10 @@ export class Terminal {
           this.#onWaiting.delete(redraw);
         };
       },
-      closed: options.onClose,
     };
     try {
       // The user opened it, so no key of theirs is dropped.
-      await this.#runTurn(options.signal, (run) => run(widget), { keepOpen: true, grace: false });
+      await this.#runTurn(options.signal, (run) => run(widget), { keepOpen: true, grace: false, screen: true });
     } catch (error) {
       if (!(options.signal?.aborted && error === options.signal.reason)) throw error;
     }
@@ -2538,16 +2534,16 @@ export class Terminal {
    * A plain terminal sets raw mode only with `raw`. While it waits behind another, it counts as
    * wanting an answer (`showScreen` says so) unless `wants` is false. One that wants an answer
    * and opens over the live box or in a yielded line's place drops keys for `YIELD_GRACE_MS`
-   * unless `grace` is false.
+   * unless `grace` is false. `screen` is passed on to `onActive`.
    * Returns `fn`'s value, or the stop that ended the turn (Ctrl-C, end of input, a closed
    * terminal); throws `signal`'s reason when it aborted first, else `fn`'s error.
    */
   async #runTurn<R>(
     signal: AbortSignal | undefined,
     fn: (run: RunWidget) => Promise<R>,
-    options: { keepOpen?: boolean; raw?: boolean; wants?: boolean; grace?: boolean } = {},
+    options: { keepOpen?: boolean; raw?: boolean; wants?: boolean; grace?: boolean; screen?: boolean } = {},
   ): Promise<{ value: R } | { stop: StopReason }> {
-    const { keepOpen = false, raw = false, wants = true, grace = true } = options;
+    const { keepOpen = false, raw = false, wants = true, grace = true, screen = false } = options;
     if (this.#closed) return { stop: "closed" };
     signal?.throwIfAborted();
     const ahead = this.#tail;
@@ -2606,7 +2602,7 @@ export class Terminal {
           this.#graceUntil = this.#now() + YIELD_GRACE_MS;
         }
         this.#printed = false;
-        quietly(() => this.#onActive?.(true, false));
+        quietly(() => this.#onActive?.(true, false, screen));
         this.#attach();
         // Read at turn start: while queued, the turn ahead may still hold the terminal raw. Under a
         // watch or `holdRaw` the terminal is raw for it; the mode before is the one to restore.
@@ -2640,7 +2636,7 @@ export class Terminal {
         // above them, in one write; what it doesn't draw goes out after. The cursor shows again
         // unless the host hides it.
         this.#live.hideCursor(false);
-        quietly(() => this.#onActive?.(false, this.#printed));
+        quietly(() => this.#onActive?.(false, this.#printed, screen));
         if (!this.#plain) quietly(() => this.#live.flush());
         const cursor = this.#live.cursorHidden ? "" : SHOW_CURSOR;
         // A watch with an editor still takes pastes.
@@ -2827,7 +2823,6 @@ export class Terminal {
       quietly(unwatch);
       if (widget.screen && !this.#plain) quietly(() => output.write(ALT_OFF));
       if (widget.screen) this.#onScreen = false;
-      if (widget.closed) quietly(widget.closed);
     }
     const ended = outcome!;
     if ("value" in ended) return ended.value;

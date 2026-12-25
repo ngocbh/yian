@@ -21,6 +21,11 @@ export const SYNC_ON = `${ESC}?2026h`;
 export const SYNC_OFF = `${ESC}?2026l`;
 const SHOW_CURSOR = `${ESC}?25h`;
 const HIDE_CURSOR = `${ESC}?25l`;
+/**
+ * Clears from the start of the cursor's row down. That row goes first and the rest from its second
+ * column: from the screen's very first cell, tmux would copy the screen into the scrollback.
+ */
+const CLEAR_DOWN = `${ESC}K${ESC}2G${ESC}J\r`;
 
 /** Where the cursor goes in a frame: on line `line`, after `before`, its text before the cursor. */
 export interface RowCursor {
@@ -162,6 +167,41 @@ export class LiveRows {
     this.#lost = true;
   }
 
+  /**
+   * How many of the lines on screen, from the top, scrolled off it since they were drawn: a lower
+   * window drops the rows below the cursor first, then scrolls the top ones off. Only a line whose
+   * rows are all surely gone counts, so none does where the output tells no height.
+   */
+  scrolledOff(): number {
+    let rows = this.#leastRow() - this.#reach();
+    let count = 0;
+    for (const line of this.#lines) {
+      rows -= layout(line, this.#width ?? columnsOf(this.#output), -1).rows;
+      if (rows < 0) break;
+      count++;
+    }
+    return count;
+  }
+
+  /**
+   * The fewest rows the cursor can be below the live rows' top since a resize: a wider window may
+   * have joined the rows of a line that was wrapped. Going up further would erase rows printed for
+   * good.
+   */
+  #leastRow(): number {
+    const columns = columnsOf(this.#output);
+    const joined = this.#lines.reduce((sum, line) => {
+      const [drawn, rows] = [this.#width ?? columns, columns].map((width) => layout(line, width, -1).rows);
+      return sum + Math.max(0, drawn! - rows!);
+    }, 0);
+    return Math.max(0, this.#row - joined);
+  }
+
+  /** How many rows up the cursor can go at most: from the screen's last row to its first. */
+  #reach(): number {
+    return (this.#output.rows || Infinity) - 1;
+  }
+
   /** How many rows were printed for good above the live rows so far, those staged counted. */
   get printed(): number {
     return this.#printed;
@@ -220,8 +260,12 @@ export class LiveRows {
     let heights = prev.map((line) => layout(line, columns, -1).rows);
     // The screen rows from the live rows' top that hold what was drawn before.
     let stale = heights.reduce((sum, rows) => sum + rows, 0);
-    // The rows printed before a resize may have been reflowed, or not: where they are is unknown.
-    if (lost) this.#recent = [];
+    if (lost) {
+      // The rows printed before a resize may have been reflowed, or not: where they are is unknown.
+      this.#recent = [];
+      // Rows a lower window scrolled off stay there, even if it is high again once this frame comes.
+      row = Math.min(this.#leastRow(), this.#reach());
+    }
     if (above !== null) {
       // Only the rows above that still fit on the screen with the live rows are drawn again: the
       // cursor can't go up into the scrollback, and a frame taller than the screen would scroll
@@ -239,7 +283,7 @@ export class LiveRows {
         first--;
       }
       if (row + up > 0) out += `${ESC}${row + up}A`;
-      out += `\r${ESC}J`;
+      out += `\r${CLEAR_DOWN}`;
       row = 0;
       // Drawn again, they go back on the rows printed last with what is staged.
       staged = [...this.#recent.splice(first), ...staged];
@@ -248,7 +292,7 @@ export class LiveRows {
       stale = 0;
     } else if (lost) {
       moveTo(0);
-      out += `${ESC}J`;
+      out += CLEAR_DOWN;
       prev = [];
       heights = [];
       stale = 0;
@@ -304,7 +348,7 @@ export class LiveRows {
     // Fewer rows than before: what is left below goes.
     if (top < stale) {
       moveTo(top);
-      out += `${ESC}J`;
+      out += CLEAR_DOWN;
     }
     let placed: { row: number; col: number } | null = null;
     const cursor = want.cursor;

@@ -345,9 +345,22 @@ export class ChatView {
       // which leaves fragments above, but erasing from higher could wipe text printed for good on
       // one that cut them instead.
       this.#live.lose();
+      // A prompt that has the terminal draws itself again.
+      if (this.#paused) return;
+      this.#leave(this.#live.scrolledOff());
       this.#trim();
       this.#redraw();
     });
+  /**
+   * The live rows as last drawn, before they were cut to `width`: how many were left out above them,
+   * and those of the streaming block's unfinished line.
+   */
+  #drawn: { rows: string[]; width: number; cut: number; partial: [number, string][] } = {
+    rows: [],
+    width: 0,
+    cut: 0,
+    partial: [],
+  };
   /** What was printed last, for the blank line before the next item. */
   #last: "tool" | "text" | "other" | null = null;
   /** Whether the last row printed for good is blank, so no second blank row follows it. */
@@ -663,21 +676,47 @@ export class ChatView {
     const below = input === null ? 0 : input.lines().length;
     const keep = Math.max(1, rowsOf(this.#output) - 4 - below);
     const partial = this.#partialRows(block);
-    let excess = block.rows.length + partial.length - keep;
+    const excess = block.rows.length + partial.length - keep;
     if (excess <= 0) return false;
-    const done = block.rows.splice(0, Math.min(excess, block.rows.length));
-    excess -= done.length;
-    if (excess > 0) {
+    this.#write(this.#take(block, excess, partial));
+    this.#redraw();
+    return true;
+  }
+
+  /**
+   * The first `count` live rows scrolled off as the window got lower: those of the streaming block
+   * are printed for good there, so it goes on below them rather than showing them twice.
+   */
+  #leave(count: number): void {
+    const block = this.#block;
+    const { rows: drawn, width, cut, partial } = this.#drawn;
+    // Rows left out above were never on the screen. The unfinished line keeps its last row.
+    if (block === null || cut > 0) return;
+    // Nor was the end of a row too wide for the window, then or now: it is drawn again, whole once
+    // it is printed, and so are those below it.
+    const room = Math.min(width, this.#width());
+    const whole = drawn.findIndex((row) => cells(row) > room);
+    if (whole >= 0) count = Math.min(count, whole);
+    const rows = Math.min(count, block.rows.length + Math.max(0, partial.length - 1));
+    if (rows > 0) this.#printedRows(this.#take(block, rows, partial));
+  }
+
+  /**
+   * Take the first `count` rows off the streaming block, as printed for good: its finished rows,
+   * then those of the line still coming, which `partial` holds (`#partialRows`) and has more of.
+   */
+  #take(block: Block, count: number, partial: [number, string][]): string[] {
+    const done = block.rows.splice(0, count);
+    if (count > done.length) {
       // The line's head goes as written, never as Markdown: it is past taking back. What is left
       // stays raw, so a sequence or a `\r\n` split across chunks still reads whole.
-      const [head, rest] = this.#splitRaw(block.partial, partial[excess]![0]);
+      const [head, rest] = this.#splitRaw(block.partial, partial[count - done.length]![0]);
       done.push(...wrapLine(head, Math.max(1, this.#width() - 2)).map(([start, end]) => head.slice(start, end)));
       block.partial = rest;
     }
-    this.#write(this.#prefixed(done, block.printed));
+    const rows = this.#prefixed(done, block.printed);
     block.printed += done.length;
-    this.#redraw();
-    return true;
+    return rows;
   }
 
   /**
@@ -788,10 +827,11 @@ export class ChatView {
   #liveRows(): { rows: string[]; cursor: RowCursor | null } {
     const rows: string[] = [];
     const block = this.#block;
+    let partial: [number, string][] = [];
     if (block !== null && block.opened) {
       // The line still coming is shown as written; it is drawn as Markdown once it ends.
-      const partial = this.#partialRows(block).map(([, text]) => text);
-      rows.push(...this.#prefixed([...block.rows, ...partial], block.printed));
+      partial = this.#partialRows(block);
+      rows.push(...this.#prefixed([...block.rows, ...partial.map(([, text]) => text)], block.printed));
     }
     if (this.#turn !== null) {
       const seconds = Math.floor((this.#clock.now() - this.#turn.start) / 1000);
@@ -805,6 +845,7 @@ export class ChatView {
     // Each row fits the width, so each takes one row of the screen; and no more rows than the
     // screen has, less one, are drawn, or the cursor couldn't reach the top ones to repaint them.
     const kept = rows.slice(Math.max(0, rows.length - (rowsOf(this.#output) - 1)));
+    this.#drawn = { rows: kept, width: this.#width(), cut: rows.length - kept.length, partial };
     const shown = this.#turn === null ? null : (this.#input?.cursor() ?? null);
     const line = shown === null ? -1 : kept.length - input.length + shown.row;
     // A cursor on a row cut off the top isn't shown.
@@ -823,9 +864,14 @@ export class ChatView {
   /** Print `rows` for good above the live rows with the next draw of them (`#redraw`). */
   #write(rows: readonly string[]): void {
     if (rows.length === 0) return;
+    this.#printedRows(rows);
+    this.#live.stage(rows);
+  }
+
+  /** Note that `rows` are the last printed for good. */
+  #printedRows(rows: readonly string[]): void {
     if (this.#turn !== null) this.#turnPrinted = true;
     this.#blank = blank(rows.at(-1)!);
-    this.#live.stage(rows);
   }
 
   /**

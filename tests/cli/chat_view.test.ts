@@ -65,6 +65,7 @@ import {
 import { TypedValue } from "../../src/typesys/values.ts";
 import { ApiKeyCredentials, ConnectionStore } from "../../src/llm_clients/auth/index.ts";
 import { ModelListError } from "../../src/llm_clients/model_list.ts";
+import { type Kind, ResizingOutput } from "../helpers/resizing_screen.ts";
 import { seedLogin } from "../helpers/seed_login.ts";
 import {
   callReply,
@@ -451,7 +452,7 @@ describe("the chat's view", () => {
     output.emit("resize");
     // One row was drawn: the cursor never goes up past it, whatever the terminal did to it.
     const spin = "\x1b[36m·\x1b[0m \x1b[2mThinking… (0s · es\x1b[0m";
-    expect(output.text.slice(before)).toBe(`${SYNC_ON}\r\x1b[J\r${spin}${SYNC_OFF}`);
+    expect(output.text.slice(before)).toBe(`${SYNC_ON}\r\x1b[K\x1b[2G\x1b[J\r\r${spin}${SYNC_OFF}`);
     view.turn(false);
     // It listens only while a turn draws live rows, and not at all once closed.
     expect(output.listenerCount("resize")).toBe(0);
@@ -475,6 +476,144 @@ describe("the chat's view", () => {
     expect(ups).toEqual([1]);
     view.turn(false);
     expect(rows()).toEqual(["", "⏺ 1", "  2", "  3", "  4", "  5", "  6", "  7", "  8", "  9", "  ten!"]);
+  });
+
+  describe.each(["text", "bottom", "cut"] satisfies Kind[])("a lower window while a reply streams (%s)", (kind) => {
+    const box = ["╭────╮", "│ >  │", "╰────╯", "  hint"];
+    const line = (i: number) => `line ${i}`;
+
+    /** A turn whose reply is streaming above a box, in a window 20 rows high. */
+    function streaming(text: string, typed = 1, rows = 20, columns = COLUMNS) {
+      const output = new ResizingOutput(columns, rows, kind);
+      const view = new ChatView(output, () => undefined, manualClock());
+      const lines = box.flatMap((row, i) => (i === 1 ? Array<string>(typed).fill(row) : [row]));
+      view.input({ lines: () => lines, cursor: () => ({ row: typed, before: "│ > " }) });
+      view.turn(true);
+      view.onStream(chunk(1, text));
+      const all = () => [...output.screen.scrollback, ...output.screen.rows];
+      return { view, output, all };
+    }
+
+    test("no row of the reply shows twice and none is lost", () => {
+      const { view, output, all } = streaming(Array.from({ length: 10 }, (_, i) => `${line(i + 1)}\n`).join(""));
+      for (const [height, next] of [[12, 11], [8, 12], [16, 13], [7, 14]] as const) {
+        output.resize(COLUMNS, height);
+        const reply = Array.from({ length: next - 1 }, (_, i) => `${i === 0 ? "⏺ " : "  "}${line(i + 1)}`);
+        expect(all()).toEqual(["", ...reply, "· Thinking… (0s · esc to interrupt)", ...box]);
+        expect(output.screen.cursor.col).toBe(4);
+        expect(output.screen.rows[output.screen.cursor.row]).toBe(box[1]!);
+        view.onStream(chunk(1, `${line(next)}\n`));
+      }
+      view.input(null);
+      view.turn(false);
+      expect(all()).toEqual(["", ...Array.from({ length: 14 }, (_, i) => `${i === 0 ? "⏺ " : "  "}${line(i + 1)}`)]);
+    });
+
+    test("nor is a row lost that was drawn while another screen was up", () => {
+      const { view, output, all } = streaming(Array.from({ length: 3 }, (_, i) => `${line(i + 1)}\n`).join(""));
+      view.hold(true);
+      view.onStream(chunk(1, Array.from({ length: 9 }, (_, i) => `${line(i + 4)}\n`).join("")));
+      output.resize(COLUMNS, 9);
+      view.hold(false);
+      view.input(null);
+      view.turn(false);
+      // Writing what was held scrolls two rows more off, which then show twice.
+      const seen = all().map((row) => row.slice(2));
+      expect(seen).toHaveLength(15);
+      expect([...new Set(seen)]).toEqual(["", ...Array.from({ length: 12 }, (_, i) => line(i + 1))]);
+    });
+
+    test("nor one that a very low window had no room for", () => {
+      const { view, output, all } = streaming(Array.from({ length: 10 }, (_, i) => `${line(i + 1)}\n`).join(""));
+      for (const height of [5, 4, 3, 2]) output.resize(COLUMNS, height);
+      view.onStream(chunk(1, `${line(11)}\n`));
+      output.resize(COLUMNS, 20);
+      view.input(null);
+      view.turn(false);
+      expect(all()).toEqual(["", ...Array.from({ length: 11 }, (_, i) => `${i === 0 ? "⏺ " : "  "}${line(i + 1)}`)]);
+    });
+
+    test("nor one cut off above a tall box, which was never on the screen", () => {
+      const { view, output, all } = streaming("one\ntwo\n", 9, 14);
+      expect(all().join()).not.toContain("two");
+      output.resize(COLUMNS, 8);
+      view.input(null);
+      view.turn(false);
+      expect(all().filter((row) => /one|two/.test(row))).toEqual(["⏺ one", "  two"]);
+    });
+
+    test("nor the end of a row drawn cut, as the window had got narrower before", () => {
+      // The last window gets wider again as it gets lower.
+      for (const [width, height, last] of [[70, 9, 70], [60, 12, 60], [40, 9, 40], [40, 9, 80]] as const) {
+        const { view, output, all } = streaming("", 1, 24, 80);
+        const text = (i: number) => `line ${i} ${"word ".repeat(11)}end ${i}.`;
+        // The first line sets the reply's width.
+        view.onStream(chunk(1, `${text(1)}\n`));
+        output.resize(width, 24);
+        for (let i = 2; i <= 12; i++) view.onStream(chunk(1, `${text(i)}\n`));
+        output.resize(last, height);
+        for (let i = 13; i <= 14; i++) view.onStream(chunk(1, `${text(i)}\n`));
+        view.input(null);
+        view.turn(false);
+        const shown = all().map((row) => row.trim()).join("").replaceAll(" ", "");
+        const ends = Array.from({ length: 14 }, (_, i) => `end${i + 1}.`);
+        expect(ends.filter((end) => !shown.includes(end)), `${width}, then ${last}x${height}`).toEqual([]);
+      }
+    });
+
+    test("nor the end of one that the same resize makes too wide", () => {
+      const { view, output, all } = streaming("", 1, 20, 40);
+      const text = (i: number) => `line ${i} ${"x".repeat(24)} end ${i}.`;
+      view.onStream(chunk(1, Array.from({ length: 8 }, (_, i) => `${text(i + 1)}\n`).join("")));
+      output.resize(30, 8);
+      view.input(null);
+      view.turn(false);
+      const shown = all().map((row) => row.trim()).join("").replaceAll(" ", "");
+      for (let i = 1; i <= 8; i++) expect(shown).toContain(`end${i}.`);
+    });
+
+    test("a reply of which every row scrolled off goes on after them, or ends with its blank line", () => {
+      for (const last of ["two\n", "two"]) {
+        const { view, output, all } = streaming(`one\n${last}`, 9);
+        output.resize(COLUMNS, 6);
+        view.onStream(chunk(1, " more"));
+        view.input(null);
+        view.turn(false);
+        view.print("next\n");
+        const end = last === "two" ? "two more" : " more";
+        expect(all().slice(0, 2)).toEqual(["", "⏺ one"]);
+        expect(all().slice(-3)).toEqual([`  ${end}`.trimEnd(), "", "next"]);
+      }
+      const { view, output, all } = streaming("one\n", 9);
+      output.resize(COLUMNS, 6);
+      view.input(null);
+      view.turn(false);
+      view.print("next\n");
+      expect(all().filter((row) => !/[│╭╰·]|hint/.test(row))).toEqual(["", "⏺ one", "", "next"]);
+    });
+
+    test("nor does a row of the line still coming, whose rows go on", () => {
+      const word = (i: number) => `word${String(i).padStart(2, "0")}`;
+      const words = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => `${word(from + i)} `).join("");
+      const { view, output, all } = streaming(words(0, 90));
+      output.resize(COLUMNS, 9);
+      view.onStream(chunk(1, words(90, 99)));
+      view.input(null);
+      view.turn(false);
+      const seen = [...all().join(" ").matchAll(/word\d\d/g)].map(([each]) => each);
+      expect(seen).toEqual(Array.from({ length: 99 }, (_, i) => word(i)));
+    });
+  });
+
+  test("a resize while a prompt is up leaves the drawing to the prompt", () => {
+    const { view, output } = viewOn(20);
+    view.turn(true);
+    view.active(true);
+    liveRows(output).draw(["? Run hello.yaml", " » Approve"], null);
+    const before = output.text.length;
+    output.columns = 40;
+    output.emit("resize");
+    expect(output.text.slice(before)).toBe("");
   });
 
   test("a prompt opening while a reply streams draws over it, and gives it back", () => {
@@ -971,7 +1110,7 @@ describe("Ctrl-L", () => {
       expect(output.writes).toBe(before.writes + 1);
       expect(text.startsWith(SYNC_ON)).toBe(true);
       expect(text.endsWith(SYNC_OFF)).toBe(true);
-      expect(text).toMatch(/^\x1b\[\?2026h\x1b\[\?25l\x1b\[\d+A\r\x1b\[J/);
+      expect(text).toMatch(/^\x1b\[\?2026h\x1b\[\?25l\x1b\[\d+A\r\x1b\[K\x1b\[2G\x1b\[J/);
       expect(text).not.toContain("\x1b[2J");
       expect(text).not.toContain("\x1b[3J");
       const plain = text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");

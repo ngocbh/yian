@@ -860,7 +860,8 @@ export class LineEditor {
       border(`╭${edge(start, "↑", this.#title())}╮`),
       ...rows.slice(start, end).map((each, i) => {
         const body = each.chars.join("");
-        const pad = " ".repeat(width - cells(body));
+        // In a window of a few columns, a wide character is wider than the box.
+        const pad = " ".repeat(Math.max(0, width - cells(body)));
         return `${border("│")} ${lead(start + i)}${body}${pad} ${border("│")}`;
       }),
       border(`╰${edge(rows.length - end, "↓")}╯`),
@@ -2796,8 +2797,8 @@ export class Terminal {
         }
       };
       const stopWatch = widget.watch?.(again) ?? (() => {});
-      // A screen is drawn again as the terminal is resized, where the output says so.
-      const resizes = widget.screen && !this.#plain ? (output as Partial<Pick<NodeJS.EventEmitter, "on" | "off">>) : {};
+      // Drawn again as the terminal is resized, where the output says so.
+      const resizes = !this.#plain ? (output as Partial<Pick<NodeJS.EventEmitter, "on" | "off">>) : {};
       resizes.on?.("resize", again);
       unwatch = () => {
         stopWatch();

@@ -2751,6 +2751,74 @@ async function showScreenDrawsAgainOnAResizeAndBeforeAKeyAtANewSize(): Promise<v
   assert.deepEqual(keys, [30]);
 }
 
+async function aPromptACardAndAQuestionDrawAgainOnAResizeWithNoKey(): Promise<void> {
+  const asks: Record<string, [rows: number, ask: (terminal: Terminal) => Promise<unknown>]> = {
+    prompt: [4, (terminal) => terminal.readLine("You:", { frame: true, hint: "h", initial: "hi" })],
+    card: [4, (terminal) => terminal.approve(approval())],
+    question: [1, (terminal) => terminal.askText("Name:", { initial: "hi" })],
+  };
+  for (const [name, [rows, ask]] of Object.entries(asks)) {
+    const { input, output, terminal } = setup({ columns: 60 });
+    const listening = output.listenerCount("resize");
+    const asked = ask(terminal);
+    await tick();
+    const fresh = setup({ columns: 30 });
+    const askedFresh = ask(fresh.terminal);
+    await tick();
+    // Narrower, then only lower: drawn as in a window that was so from the start.
+    for (const height of [24, 12]) {
+      const before = output.text.length;
+      [output.columns, output.rows] = [30, height];
+      output.emit("resize");
+      assert.deepEqual(screen(output.text.slice(before), 30).rows, fresh.view().rows.slice(-rows), `${name}, ${height} high`);
+    }
+    for (const each of [input, fresh.input]) each.write(ENTER);
+    await Promise.all([asked, askedFresh]);
+    assert.equal(output.listenerCount("resize"), listening, name);
+  }
+}
+
+async function aResizeToAFewColumnsKeepsAPromptWithAWideCharacter(): Promise<void> {
+  const { input, output, terminal, view } = setup({ columns: 40 });
+  const asked = terminal.readLine("You:", { frame: true, hint: "h", initial: "漢字" });
+  await tick();
+  for (const columns of [8, 7, 6, 5, 3, 1, 40]) {
+    output.columns = columns;
+    output.emit("resize");
+    await tick();
+  }
+  assert.ok(view().rows.some((row) => row.startsWith("│ > 漢字")));
+  input.write(ENTER);
+  assert.deepEqual(await asked, { value: "漢字" });
+}
+
+async function aResizeLeavesACardsWaitAndWhatItSaysAsTheyWere(): Promise<void> {
+  let clock = 0;
+  const { input, output, terminal, view } = setup({ now: () => clock });
+  const answer = terminal.approve(approval());
+  let answered = false;
+  void answer.then(() => (answered = true));
+  const resize = async (columns: number) => {
+    output.columns = columns;
+    output.emit("resize");
+    await tick();
+  };
+  await tick();
+  clock = 600;
+  await resize(70);
+  input.write(ENTER);
+  await tick();
+  assert.equal(answered, false);
+  await resize(60);
+  assert.deepEqual(view().rows.slice(-3), [" » Approve", "   Reject", TOO_SOON]);
+  // The wait runs from the Enter, not from the resize after it.
+  clock = 1300;
+  await resize(75);
+  clock = 1350;
+  input.write(ENTER);
+  assert.equal(await answer, "Approve");
+}
+
 async function aWatchWithAnEditorTurnsBracketedPasteOnAndAPasteStaysOneLine(): Promise<void> {
   let clock = 0;
   const { input, output, terminal } = setup({ columns: 60, now: () => clock });
@@ -5697,7 +5765,7 @@ function assertOneRerender(
   const text = output.text.slice(before.text);
   assert.equal(output.writes, before.writes + 1, JSON.stringify(text));
   assert.ok(text.startsWith("\x1b[?2026h") && text.endsWith("\x1b[?2026l"), JSON.stringify(text));
-  assert.match(text, /\x1b\[\d+A\r\x1b\[J/);
+  assert.match(text, /\x1b\[\d+A\r\x1b\[K\x1b\[2G\x1b\[J/);
   assert.ok(!text.includes("\x1b[2J") && !text.includes("\x1b[3J"), JSON.stringify(text));
   assert.ok(!written(text).includes(above), JSON.stringify(text));
   assert.deepEqual(screen(output.text, output.columns).scrollback, []);
@@ -5748,7 +5816,7 @@ async function ctrlLWhileTheLiveBoxTakesKeysRedrawsTheLiveRowsInPlace(): Promise
   await tick();
   assertOneRerender(output, before);
   const text = output.text.slice(before.text);
-  assert.ok(text.includes("\x1b[2A\r\x1b[J"), JSON.stringify(text));
+  assert.ok(text.includes("\x1b[2A\r\x1b[K\x1b[2G\x1b[J"), JSON.stringify(text));
   for (const row of rows) assert.equal(text.split(row).length, 2, row);
   assert.deepEqual(view().rows, ["above", ...rows]);
   assert.deepEqual(view().cursor, { row: 3, col: 6 });
@@ -5792,7 +5860,7 @@ async function ctrlLInACardOrAQuestionRedrawsItEvenInTheGrace(): Promise<void> {
   await tick();
   assertOneRerender(output, before, collapsed);
   const text = output.text.slice(before.text);
-  assert.ok(text.includes("\x1b[1A\r\x1b[J"), JSON.stringify(text));
+  assert.ok(text.includes("\x1b[1A\r\x1b[K\x1b[2G\x1b[J"), JSON.stringify(text));
   assert.ok(written(text).includes("? Pick a name") && written(text).includes("for the run: ada"));
   assert.deepEqual(view().rows, asked);
   input.write(ENTER);
@@ -5868,7 +5936,7 @@ async function ctrlLInsideAPasteNeitherRedrawsNorAddsText(): Promise<void> {
   const before = output.text.length;
   input.write(PASTE_START + "a" + CTRL_L + "b" + PASTE_END);
   await tick();
-  assert.ok(!/\x1b\[\d+A\r\x1b\[J/.test(output.text.slice(before)));
+  assert.ok(!/\x1b\[\d+A\r\x1b\[K\x1b\[2G\x1b\[J/.test(output.text.slice(before)));
   input.write(ENTER);
   assert.deepEqual(await line, { value: "ab" });
 }
@@ -6017,6 +6085,9 @@ export const SCENARIOS: Readonly<Record<string, () => Promise<void>>> = {
     showScreenWithAKeyHookHandsItTheKeysAndPlacesTheCursor,
   "showScreen marks a key typed just after an Escape": showScreenMarksAKeyTypedJustAfterAnEscape,
   "showScreen draws again on a resize, and before a key at a new size": showScreenDrawsAgainOnAResizeAndBeforeAKeyAtANewSize,
+  "a prompt, a card and a question draw again on a resize, with no key": aPromptACardAndAQuestionDrawAgainOnAResizeWithNoKey,
+  "a resize leaves a card's wait, and what it says, as they were": aResizeLeavesACardsWaitAndWhatItSaysAsTheyWere,
+  "a resize to a few columns keeps a prompt with a wide character": aResizeToAFewColumnsKeepsAPromptWithAWideCharacter,
   "a watch with an editor turns bracketed paste on, and a paste stays one line":
     aWatchWithAnEditorTurnsBracketedPasteOnAndAPasteStaysOneLine,
   "the exit hook leaves the alternate screen": theExitHookLeavesTheAlternateScreen,

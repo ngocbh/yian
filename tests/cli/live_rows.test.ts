@@ -6,6 +6,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { layout, LiveRows, liveRows, SYNC_OFF, SYNC_ON } from "../../src/cli/live_rows.ts";
+import { type Kind, ResizingOutput } from "../helpers/resizing_screen.ts";
 import { FakeOutput, screen } from "./terminal_both_runtimes.ts";
 
 const COLUMNS = 20;
@@ -156,6 +157,80 @@ describe("after a resize", () => {
   });
 });
 
+/** The kinds of terminal, by what they do with their rows in a resize. */
+const KINDS: Kind[] = ["text", "bottom", "cut"];
+
+describe.each(KINDS)("in a lower window (%s)", (kind) => {
+  const rows = Array.from({ length: 10 }, (_, i) => `row ${i + 1}`);
+  const box = ["top", "> hi", "bottom"];
+  const cursor = (lines: string[]) => ({ line: lines.length - 2, before: "> hi" });
+
+  /** Ten rows and a box drawn in a window 14 high, under two printed rows; then one 8 high. */
+  function lowered() {
+    const output = new ResizingOutput(COLUMNS, 14, kind);
+    const live = new LiveRows(output);
+    live.stage(["printed 1", "printed 2"]);
+    live.draw([...rows, ...box], cursor([...rows, ...box]));
+    expect(live.scrolledOff()).toBe(0);
+    output.resize(COLUMNS, 8);
+    return { output, live };
+  }
+
+  test("tells how many lines the terminal scrolled off, and the next frame leaves them there", () => {
+    const { output, live } = lowered();
+    const { screen } = output;
+    // Eight rows hold the cursor's and seven above it: the first four of the twelve went.
+    expect(live.scrolledOff()).toBe(4);
+    const kept = [...rows.slice(4), ...box];
+    live.draw(kept.slice(-7), cursor(kept.slice(-7)));
+    expect(screen.scrollback).toEqual(["printed 1", "printed 2", ...rows.slice(0, 4)]);
+    expect(screen.rows).toEqual([...rows.slice(6), ...box]);
+    expect(live.scrolledOff()).toBe(0);
+  });
+
+  test("the next frame goes up only as far as the lower window reaches, should it be high again", () => {
+    const { output, live } = lowered();
+    const { screen } = output;
+    // The window is high again before the frame for the low one comes.
+    screen.resize(COLUMNS, 14);
+    live.draw(box, cursor(box));
+    const all = [...screen.scrollback, ...screen.rows];
+    expect(all).toEqual(["printed 1", "printed 2", ...rows.slice(0, 4), ...box]);
+  });
+});
+
+test("an output that tells no height has no line scrolled off", () => {
+  const { output, live, draw } = setup();
+  draw(Array.from({ length: 40 }, (_, i) => `${i}`));
+  output.columns = 10;
+  expect(live.scrolledOff()).toBe(0);
+});
+
+test("a line of which only some rows scrolled off isn't counted", () => {
+  const output = new ResizingOutput(COLUMNS, 10, "cut");
+  const live = new LiveRows(output);
+  // Two rows each, the cursor on the last.
+  live.draw(["a", "b", "c"].map((char) => char.repeat(COLUMNS + 1)), { line: 2, before: "c".repeat(COLUMNS + 1) });
+  output.resize(COLUMNS, 3);
+  expect(live.scrolledOff()).toBe(1);
+});
+
+test.each(KINDS)("a question that a wider window joins again keeps each row above it (%s)", (kind) => {
+  const output = new ResizingOutput(COLUMNS, 6, kind);
+  const { screen } = output;
+  const live = new LiveRows(output);
+  live.stage(["printed 1", "printed 2"]);
+  // Two rows, then one; and the next question three, then two.
+  const all = () => [...screen.scrollback, ...screen.rows];
+  for (const [question, columns] of [["q".repeat(30), 40], ["r".repeat(90), 50]] as const) {
+    live.draw([question], { line: 0, before: question });
+    output.resize(columns, 6);
+    live.draw([question], { line: 0, before: question });
+    expect(all().slice(0, 2)).toEqual(["printed 1", "printed 2"]);
+    expect(all().slice(-Math.ceil(question.length / columns)).join("")).toBe(question);
+  }
+});
+
 describe("after a rerender", () => {
   test("the next frame goes up to the live rows' top, clears below and draws every row", () => {
     const { output, live, draw, view, writes } = setup();
@@ -164,7 +239,7 @@ describe("after a rerender", () => {
     live.rerender();
     const text = draw(["reply", "spin", "box"], { line: 2, before: "b" });
     expect(writes).toHaveLength(2);
-    expect(text.startsWith(`${SYNC_ON}\x1b[?25l\x1b[2A\r\x1b[J`)).toBe(true);
+    expect(text.startsWith(`${SYNC_ON}\x1b[?25l\x1b[2A\r\x1b[K\x1b[2G\x1b[J`)).toBe(true);
     expect(text).not.toContain("\x1b[2J");
     expect(text).not.toContain("\x1b[3J");
     expect(text).not.toContain("printed for good");
@@ -185,7 +260,7 @@ describe("after a rerender", () => {
     const before = output.text.length;
     live.flush();
     const text = output.text.slice(before);
-    expect(text).toContain("\x1b[2A\r\x1b[J");
+    expect(text).toContain("\x1b[2A\r\x1b[K\x1b[2G\x1b[J");
     expect(text).not.toContain("above");
     for (const row of ["card", "one", "two"]) expect(text.split(row)).toHaveLength(2);
     expect(view().rows).toEqual(["above", "card", "one", "two"]);
@@ -224,7 +299,7 @@ describe("after a rerender", () => {
     const before = output.text.length;
     live.flush();
     const text = output.text.slice(before);
-    expect(text).toContain("\x1b[1A\r\x1b[J");
+    expect(text).toContain("\x1b[1A\r\x1b[K\x1b[2G\x1b[J");
     expect(text).not.toContain("card");
     expect(view().rows).toEqual(["card", "one", "two"]);
     // A frame at the new width doesn't make them safe to draw again either.
@@ -250,7 +325,7 @@ describe("after a rerender", () => {
     const before = output.text.length;
     live.flush();
     const text = output.text.slice(before);
-    expect(text).toContain("\x1b[1A\r\x1b[J");
+    expect(text).toContain("\x1b[1A\r\x1b[K\x1b[2G\x1b[J");
     expect(text).not.toContain("card");
   });
 
@@ -263,7 +338,7 @@ describe("after a rerender", () => {
     const before = output.text.length;
     live.flush();
     const text = output.text.slice(before);
-    expect(text).toContain("\x1b[2A\r\x1b[J");
+    expect(text).toContain("\x1b[2A\r\x1b[K\x1b[2G\x1b[J");
     expect(text).not.toContain("c1");
     for (const row of ["c2", "c3", "a"]) expect(text.split(row)).toHaveLength(2);
   });

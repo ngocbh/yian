@@ -330,8 +330,11 @@ export interface InboxChatView {
   onStream(chunk: StreamChunk): void;
   /** A turn starts (`true`) or ends. */
   turn(active: boolean): void;
-  /** A prompt takes the terminal (`true`) or gives it back, having left rows when `printed`. */
-  active(active: boolean, printed: boolean): void;
+  /**
+   * A prompt takes the terminal (`true`) or gives it back, having left rows when `printed`; with
+   * `screen`, it shows another screen meanwhile.
+   */
+  active(active: boolean, printed: boolean, screen: boolean): void;
   /** The output of a node named `reply`, as text. */
   reply(text: string): void;
   /** `text`, whole lines of the chat's own notes, styled. */
@@ -970,7 +973,7 @@ export async function inboxChat(
     onStop: (reason) => {
       if (log !== null) stop.abort(reason === "interrupt" ? new HostStop("SIGINT") : new TerminalStopped("eof"));
     },
-    onActive: view === null ? undefined : (active, printed) => view.active(active, printed),
+    onActive: view === null ? undefined : (...told) => view.active(...told),
     noColor: Boolean(io.env("NO_COLOR")),
     typed: host.typed,
   });

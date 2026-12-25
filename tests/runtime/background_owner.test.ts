@@ -333,6 +333,22 @@ test("a label is numbered past the calls of every stem that reads as its own, wi
   expect(log.claimLabel("coder", map, "coder", "coder", LABELS).label).toBe("coder 901");
 });
 
+test("a label is numbered past a number of any length", () => {
+  const log = owners().owners.forLog(LOG, SEGMENT);
+  const long: [number: string, next: string][] = [
+    ["9007199254740993", "9007199254740994"],
+    ["123456789012345678901234567890", "123456789012345678901234567891"],
+  ];
+  for (const [number, next] of long) {
+    const map = mapWith([`build ${number}`]);
+    const first = log.claimLabel("build", map, "build", "build", LABELS);
+    expect(first.label).toBe(`build ${next}`);
+    // The claim held, as by a call that yields beside it.
+    expect(log.claimLabel("Build", map, "build", "Build", LABELS).label).toBe(`Build ${BigInt(next) + 1n}`);
+    first.drop();
+  }
+});
+
 test("a fallback label is checked against the run's people and reserved stems too", () => {
   const log = owners().owners.forLog(LOG, SEGMENT);
   const map = mapWith(["build 1"]);

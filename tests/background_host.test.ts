@@ -302,6 +302,21 @@ test("an open call keeps its label beside a child's that reads as it, and can en
   expect(sendsOf(log).at(-1)).toMatchObject({ value: { author: "build 1" }, background: { handle: calls[0]!.handle, outcome: "done" } });
 });
 
+test("a resumed run whose call a hook labelled with a very long number numbers its next call past it", async () => {
+  for (const number of ["9007199254740993", "123456789012345678901234567890"]) {
+    const labels = [`build ${number}`];
+    const build = slowTool({ wait: 0, onYield: () => ({ label: labels.shift() }) });
+    const first = new ScriptedModel([callReply(["build", {}, "c1"]), textReply("started")], CONFIG);
+    const { log, env, drive } = await chat(chatLoop(), { tools: { build: build.tool }, models: serving(first) }, "go");
+    await disposeBackground(log);
+    await send(log, "m", userText("go on"), { env });
+    const second = new ScriptedModel([callReply(["build", {}, "c2"]), textReply("started")], CONFIG);
+    expect((await advance({ ...drive, models: serving(second) })).status).toBe("waiting");
+    expect(backgroundCalls(log).at(-1)!.label).toBe(`build ${BigInt(number) + 1n}`);
+    await disposeBackground(log);
+  }
+});
+
 test("a run's moved call is adopted by this process, and its end note reaches the agent's inbox", async () => {
   const scheduler = virtualScheduler(Date.parse("2026-01-01T00:00:00Z"));
   const build = slowTool({ wait: 0 });

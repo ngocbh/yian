@@ -613,15 +613,17 @@ export class LogOwner {
       if (signer !== undefined) return `a background call's label \`${candidate}\` reads as \`${signer}\`, another sender's`;
       return toolLabelRefusal(candidate, tool, labels);
     };
+    // Counted as a bigint, as a label may end in a number of any length.
+    const larger = (one: bigint, other: bigint) => (one > other ? one : other);
     /** The highest number the run's labels of each stem end in. */
-    const highest = new Map<string, number>();
+    const highest = new Map<string, bigint>();
     for (const other of used) {
       const of = labelStem(other);
-      highest.set(of, Math.max(highest.get(of) ?? 0, Number(other.slice(of.length + 1))));
+      highest.set(of, larger(highest.get(of) ?? 0n, BigInt(other.slice(of.length + 1))));
     }
     /** `base` and its first number above the run's labels of the stems that read as it that `fits`. */
     const numbered = (base: string, fits: (candidate: string) => boolean) => {
-      let k = 1 + Math.max(0, ...[...highest].filter(([of]) => alike(base)(of)).map(([, number]) => number));
+      let k = 1n + [...highest].filter(([of]) => alike(base)(of)).reduce((most, [, number]) => larger(most, number), 0n);
       while (!fits(`${base} ${k}`)) k++;
       return `${base} ${k}`;
     };

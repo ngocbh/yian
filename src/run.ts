@@ -111,6 +111,7 @@ import {
 } from "./events.ts";
 import { ExpressionError } from "./expr/expressions.ts";
 import { checkTemplateCalls } from "./expr/template.ts";
+import { checkedNames } from "./labels.ts";
 import type { ConnectionFaultCode } from "./llm_clients/auth/common.ts";
 import { ConnectionStore } from "./llm_clients/auth/store.ts";
 import { credentialFieldError } from "./llm_clients/config.ts";
@@ -330,7 +331,6 @@ import {
   FileRef,
   fromHost,
   isInboxType,
-  isList,
   isMemoryType,
   isRecord,
   listKindForElement,
@@ -1279,7 +1279,10 @@ export interface RunFlowOptions {
  * Their labels are checked against them when a run starts or resumes.
  */
 export interface BackgroundRunOptions {
-  /** The names the host signs people's messages with, which no label may read as (default `["the user"]`). */
+  /**
+   * The names the host signs people's messages with, which no label may read as (default
+   * `["the user"]`): each non-empty text, which needn't be a label `labelRefusal` takes.
+   */
   people?: readonly string[] | null;
   /** Label stems kept for the tools listed by the name the model sees, as `{shell: ["terminal_run"]}`. */
   reserved?: Readonly<Record<string, readonly string[]>> | null;
@@ -1525,17 +1528,15 @@ function backgroundLabels(options: BackgroundRunOptions | null): BackgroundLabel
     const hook = given[name] ?? null;
     if (hook !== null && typeof hook !== "function") throw new YianTypeError(`background.${name} must be a function or null`);
   }
-  const names = (value: unknown): value is string[] => isList(value) && value.every((name) => typeof name === "string" && name);
-  const { people = null, reserved = null } = given;
-  if (people !== null && !names(people)) throw new YianTypeError("background.people must be a list of names");
+  const { people: listed = null, reserved = null } = given;
+  const people = listed === null ? DEFAULT_PEOPLE : checkedNames(listed, "background.people");
   if (reserved !== null && !isRecord(reserved)) throw new YianTypeError("background.reserved must be an object or null");
   const stems = Object.entries(reserved ?? {}).map(([stem, tools]) => {
-    if (!names(tools)) throw new YianTypeError(`background.reserved[${reprText(stem)}] must be a list of tool names`);
-    return [stem, Object.freeze([...tools])] as const;
+    return [stem, Object.freeze(checkedNames(tools, `background.reserved[${reprText(stem)}]`, "tool names"))] as const;
   });
   const signers = (given["signers"] ?? null) as BackgroundLabels["signers"];
   return {
-    people: Object.freeze([...(people ?? DEFAULT_PEOPLE)]),
+    people: Object.freeze(people),
     // `Object.fromEntries` defines own data properties, so a `__proto__` stem stays a key.
     reserved: Object.freeze(Object.fromEntries(stems)),
     signers,

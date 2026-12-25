@@ -6,14 +6,15 @@
  * Unicode's confusables (UTS #39), or by those skeletons once small capitals, what separates the
  * words and punctuation at the end don't count. `labelClashes` finds each label of a list that reads
  * as an earlier one, in linear time. `checkedLabel` throws for a label refused alone, as yian refuses
- * one a host gives it.
+ * one a host gives it. `checkedNames` checks a list of names no label may read as.
  *
- * Knows about: Unicode's confusables, and yian's errors and how they quote text.
+ * Knows about: Unicode's confusables, what a list is, and yian's errors and how they quote text.
  */
 
 import { CONFUSABLES } from "./confusables.ts";
 import { reprText } from "./diagnostics.ts";
 import { YianRangeError, YianTypeError } from "./typesys/errors.ts";
+import { isList } from "./typesys/values.ts";
 
 /** Why yian refuses a label alone (`labelRefusal`). */
 export type LabelRefusalCode =
@@ -167,6 +168,22 @@ export function checkedLabel(label: unknown, what: string): string {
   if (refusal?.code === "empty") throw new YianRangeError(`${what} must be a non-empty string`);
   if (refusal !== null) throw new YianRangeError(`${what} ${reprText(label)} ${refusal.reason}`);
   return label;
+}
+
+/**
+ * A copy of `names`, a list of names such as a run's people, which no label may read as. A name
+ * needn't be a label: it signs nothing by being listed, so a person may be called `Via Smith`, as no
+ * label may. `what` names the list in the error, and `kind` what it holds.
+ *
+ * @throws {TypeError} When it isn't a list, or an entry isn't non-empty text, as a hole isn't.
+ */
+export function checkedNames(names: unknown, what: string, kind = "names"): string[] {
+  // Copied first: `every` passes over a hole, which the copy holds as `undefined`.
+  const copy: unknown[] | null = isList(names) ? [...names] : null;
+  if (copy === null || !copy.every((name) => typeof name === "string" && name !== "")) {
+    throw new YianTypeError(`${what} must be a list of ${kind}`);
+  }
+  return copy as string[];
 }
 
 /** The first form (`LabelForm`) in which `label` and `other` read alike, or `null` for none. */

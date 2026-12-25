@@ -83,7 +83,7 @@ import {
   signedRefusal,
   type SigningRefusal,
 } from "./flow_inputs.ts";
-import { checkedLabel, labelClashes, labelRefusal, labelsAlike } from "./labels.ts";
+import { checkedLabel, checkedNames, labelClashes, labelRefusal, labelsAlike } from "./labels.ts";
 import { ConnectionFault, type ConnectionFaultCode } from "./llm_clients/auth/common.ts";
 import { type ConnectionStore, isStorageError } from "./llm_clients/auth/store.ts";
 import { credentialFieldError } from "./llm_clients/config.ts";
@@ -1106,13 +1106,14 @@ export function shownStatus(status: ChildStatus): Record<string, unknown> {
  * another person's. The first person refused names the error, each checked alone, then against the
  * owner, then against the people before them.
  *
- * @throws {TypeError} When a label isn't a string.
+ * @throws {TypeError} When `people` isn't a list of names (`checkedNames`).
  * @throws {RangeError} When one is refused.
  */
-function checkedPeople(people: readonly unknown[], label: string): string[] {
+function checkedPeople(people: unknown, label: string): string[] {
+  const names = checkedNames(people, "an owner's people");
   // Each check looks only at the people before the first the check above it refuses.
-  const alone = people.findIndex((each) => typeof each !== "string" || labelRefusal(each) !== null);
-  const fine = (alone < 0 ? people : people.slice(0, alone)) as readonly string[];
+  const alone = names.findIndex((each) => labelRefusal(each) !== null);
+  const fine = alone < 0 ? names : names.slice(0, alone);
   const owner = fine.findIndex((person) => labelsAlike(person, label) !== null);
   const clash = labelClashes(owner < 0 ? fine : fine.slice(0, owner))[0];
   const as = (person: string, whose: string) =>
@@ -1121,7 +1122,7 @@ function checkedPeople(people: readonly unknown[], label: string): string[] {
     throw as(fine[clash.index]!, `the person ${reprText(fine[clash.readsAs]!)}`);
   }
   if (owner >= 0) throw as(fine[owner]!, `the owner's, ${reprText(label)}`);
-  return people.map((each) => checkedLabel(each, "a person's label"));
+  return names.map((each) => checkedLabel(each, "a person's label"));
 }
 
 /**
@@ -1257,7 +1258,7 @@ export class ChildFlows {
   /**
    * A handle on run `options.runId`'s hold on the children it starts (`ChildFlowOwner`).
    *
-   * @throws {TypeError} When a label isn't a string.
+   * @throws {TypeError} When a label isn't a string, or `people` isn't a list of names.
    * @throws {RangeError} When it has no label, a label is refused (`ChildFlowOwnerOptions.label`),
    *   the label differs from the one this driver gave the run, the inbox or the log isn't a
    *   non-empty string or `null`, or it has an inbox and no log.

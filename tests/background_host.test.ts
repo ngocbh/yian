@@ -12,8 +12,10 @@ import { dirname, join } from "node:path";
 
 import { loadFlow } from "../src/compose/loader.ts";
 import { withEnv } from "../src/defaults.ts";
+import { reprText } from "../src/diagnostics.ts";
 import { NodeSucceeded, type RunEvent, ToolCallStarted } from "../src/events.ts";
 import type { ChatModel } from "../src/llm/events.ts";
+import { labelRefusal } from "../src/labels.ts";
 import { type ScriptedReply, ScriptedModel } from "../src/llm/testing.ts";
 import { ApiKeyCredentials, ConnectionStore } from "../src/llm_clients/auth/index.ts";
 import { toolLimitText } from "../src/nodes/agent/results.ts";
@@ -64,6 +66,7 @@ import { FunctionTool, tool } from "../src/tools/function_tools.ts";
 import type { BeforeToolCall, GatedCall } from "../src/tools/gate.ts";
 import { mcpServer } from "../src/tools/mcp.ts";
 import { type ToolEntry, toolGroups } from "../src/tools/registry.ts";
+import { YianTypeError } from "../src/typesys/errors.ts";
 import type { JsonObject } from "../src/typesys/json.ts";
 import {
   type BackgroundCancelled,
@@ -165,13 +168,17 @@ test("a resume checks the labels with its own people, before it appends", async 
 test("background options are checked", async () => {
   const flow = await loadFlow(chatLoop());
   const options = { env, log: freshLog(), tools: { build: slowTool().tool }, models: serving(model) };
-  await expect(runFlow(flow, {}, { ...options, background: { people: "Ada" } as never })).rejects.toThrow(
-    "background.people must be a list of names",
-  );
+  for (const people of ["Ada", new Set(["Ada"]), [""], ["Ada", 1], ["Ada", null], [, "Ada"], Array(1)]) {
+    const error = await rejected(runFlow(flow, {}, { ...options, background: { people } as never }));
+    expect(error).toEqual(new YianTypeError("background.people must be a list of names"));
+  }
   await expect(runFlow(flow, {}, { ...options, background: { later: true } as never })).rejects.toThrow(
     "background has an unknown option 'later'",
   );
   await expect(runFlow(flow, {}, { ...options, background: { reserved: { shell: "run" } } as never })).rejects.toThrow(
+    "background.reserved['shell'] must be a list of tool names",
+  );
+  await expect(runFlow(flow, {}, { ...options, background: { reserved: { shell: [, "run"] } } as never })).rejects.toThrow(
     "background.reserved['shell'] must be a list of tool names",
   );
   await expect(runFlow(flow, {}, { ...options, background: { onNote: "later" } as never })).rejects.toThrow(
@@ -180,6 +187,24 @@ test("background options are checked", async () => {
   await expect(runFlow(flow, {}, { ...options, background: { signers: ["build 1"] } as never })).rejects.toThrow(
     "background.signers must be a function or null",
   );
+});
+
+test("a person may have a name no label may, and no label reads as it", async () => {
+  // Names `labelRefusal` refuses: a Persian one holds U+200C, and an emoji U+FE0F.
+  const people = ["Yian", "Via Smith", "Paul R2", "\u0639\u0644\u06cc\u200c\u0631\u0636\u0627", "Bo \u2764\ufe0f", "ada ", "Minh  Tran"];
+  for (const name of people) expect([name, labelRefusal(name)?.code]).not.toEqual([name, undefined]);
+  const flow = await loadFlow(chatLoop());
+  const start = (label: string, log = freshLog()) =>
+    runFlow(flow, {}, { env, log, tools: { build: slowTool({ label }).tool }, models: serving(model), background: { people } });
+  for (const [label, person] of [["Ada", "ada "], ["minh_tran", "Minh  Tran"], ["bo \u2764", "Bo \u2764\ufe0f"], ["\u0639\u0644\u06cc\u0631\u0636\u0627", people[3]]]) {
+    await expect(start(label!)).rejects.toThrow(`tool \`build\`'s label \`${label}\` reads as ${reprText(person!)}, one of the people`);
+  }
+  const log = freshLog();
+  expect((await start("build", log)).status).toBe("waiting");
+  // A resume takes them too, whatever people the run started with.
+  await send(log, "m", userText("go"), { env });
+  const resumed = { log, env, tools: { build: slowTool({ label: "build" }).tool }, models: serving(new ScriptedModel([textReply("hi")], CONFIG)) };
+  expect((await advance({ ...resumed, background: { people: [...people, "The User."] } })).status).toBe("waiting");
 });
 
 test("labels: a stem, and the default people", () => {
@@ -299,6 +324,7 @@ test("signers that throw, or give no list, are a host's bug: the claim warns, av
   const broken = [
     [() => { throw new Error("host bug"); }, "a host's background.signers threw (host bug)"],
     [() => new Set(["build 1"]), "a host's background.signers must give a list of labels, got Set"],
+    [() => [, "build 1"], "a host's background.signers must give a list of labels, got Array"],
   ] as const;
   for (const [signers, why] of broken) {
     const build = slowTool({ wait: 0 });

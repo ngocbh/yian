@@ -77,6 +77,7 @@ import { FunctionTool, tool } from "../src/tools/function_tools.ts";
 import { mcpServer, type McpServerOptions } from "../src/tools/mcp.ts";
 import { registerTool, TOOL_REGISTRY, toolGroups } from "../src/tools/registry.ts";
 import { BackgroundDetached, isBackgroundCancelled } from "../src/tools/background.ts";
+import { YianTypeError } from "../src/typesys/errors.ts";
 import type { JsonObject } from "../src/typesys/json.ts";
 import { renderValuePath, TypedValue } from "../src/typesys/values.ts";
 import { withAppendHook } from "./helpers/append_hook.ts";
@@ -4393,6 +4394,11 @@ describe("labels", () => {
     expect(() => owner("yian-chat", ["Chen", "\u03f9hen"])).toThrow("'\u03f9hen' reads as the person 'Chen'");
     expect(() => owner("yian-chat", ["shell l", "shell \ufe31"])).toThrow("'shell \ufe31' reads as the person");
     expect(owner("Olivia").label).toBe("Olivia");
+    // A list of names, as a run's people are; each signs the person's presses, so it must be a label too.
+    for (const people of ["Ada", [""], [1], [, "Ada"], ["Ada", , "Bo"]]) {
+      expect(() => owner("yian-chat", people as string[])).toThrow(new YianTypeError("an owner's people must be a list of names"));
+    }
+    expect(() => owner("yian-chat", ["Via Smith"])).toThrow("a person's label 'Via Smith' reads as a relay");
     const made = owner("yian-chat", ["the user"]);
     expect([made.label, made.people, made.inbox]).toEqual(["yian-chat", ["the user"], null]);
   });

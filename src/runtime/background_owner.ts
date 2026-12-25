@@ -358,7 +358,9 @@ function signerLabels(signers: (() => readonly string[]) | null): readonly strin
     }
     return bug(`threw (${why})`);
   }
-  if (isList(given) && given.every((label) => typeof label === "string")) return given;
+  // Copied first: `every` passes over a hole, which the copy holds as `undefined`.
+  const labels: unknown[] | null = isList(given) ? [...given] : null;
+  if (labels?.every((label) => typeof label === "string")) return labels as string[];
   return bug(`must give a list of labels, got ${jsTypeName(given)}`);
 }
 

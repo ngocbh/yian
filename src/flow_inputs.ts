@@ -26,7 +26,7 @@ import { ComposedFlow } from "./compose/build/pipeline.ts";
 import { memoryGrantTools, memoryTypeTools } from "./compose/helpers/memory.ts";
 import { current, type Env, processEnv, withEnv } from "./defaults.ts";
 import { compareCodeUnits, reprText } from "./diagnostics.ts";
-import { checkedLabel, labelsAlike } from "./labels.ts";
+import { checkedLabel, checkedNames, labelsAlike } from "./labels.ts";
 import type { MemoryContract } from "./memory/base.ts";
 import { FileMemory } from "./memory/file.ts";
 import { VectorDBMemory } from "./memory/vectordb.ts";
@@ -53,7 +53,6 @@ import {
   fromHost,
   isDictType,
   isInboxType,
-  isList,
   isListKind,
   isMemoryType,
   isPlainObject,
@@ -120,7 +119,10 @@ export type SignInputsOptions = SignerOptions &
 
 /** What `signInputs` takes whoever gave the inputs. */
 interface SignerOptions {
-  /** The run's people, as `runFlow`'s `background.people` gives them; `null` (the default) for `["the user"]`. */
+  /**
+   * The run's people, as `runFlow`'s `background.people` gives them; `null` (the default) for
+   * `["the user"]`. Each is a name of non-empty text, which needn't be a label `labelRefusal` takes.
+   */
   people?: readonly string[] | null;
   /**
    * The environment whose `YIAN_*` values the walk reads: the `env` the run gets, so it reads as many
@@ -324,9 +326,7 @@ function signerOf({ author, person, people = null }: SignInputsOptions): string 
     throw new YianTypeError("signInputs takes an author or a person, not both");
   }
   const label = person === undefined ? checkedLabel(author, "an author") : checkedLabel(person, "a person");
-  const names = isList(people) && people.every((name) => typeof name === "string" && name !== "");
-  if (people !== null && !names) throw new YianTypeError("people must be a list of names");
-  const listed = people ?? DEFAULT_PEOPLE;
+  const listed = people === null ? DEFAULT_PEOPLE : checkedNames(people, "people");
   if (person !== undefined) {
     if (!listed.includes(label)) throw new YianRangeError(`${reprText(label)} isn't one of the run's people`);
     return label;
